@@ -11,7 +11,8 @@ param(
     [string]$BuildProject = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.vcxproj'),
     [string]$OutputDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) ('tmp/tests/' + [guid]::NewGuid().ToString('N'))),
     [string]$VcVars64,
-    [string]$ResumeSoftwareAll,
+    [string[]]$ResumeSoftwareAll,
+    [switch]$OrdinaryAllOnly,
     [string]$DetoursLibrary,
     [string]$PythonExecutable,
     [ValidateSet('Auto','Quick','Full','None')][string]$UiPreview = 'Auto',
@@ -204,6 +205,17 @@ $sceneSuites = $sceneLiveSuites + @($legacyScene.Keys) + @('scene-engine','scene
 $layerViewSuites = @('layer-view','layer-view-native','layer-view-consumed','layer-view-fg-observation')
 $macroSuites = $layerViewSuites + $crossApiSuites + $sceneSuites + @('ui-controller-input','fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $isAllRequest = $Suite.Count -eq 1 -and $Suite[0] -ceq 'all'
+# All is the complete software regression entry. The preflight calls this
+# same runner for its ordinary component and consumes its exact receipts.
+if ($isAllRequest -and $SoftwareOnly -and !$OrdinaryAllOnly -and !$BuildOnly -and
+    !$NativeCase.Count -and !$BridgeCase.Count -and $DevControlMode -in @('Auto','Off') -and
+    $SourceRoot -ieq $repositoryRoot -and $HostRoot -ieq (Join-Path $repositoryRoot '.local/renodx')) {
+    $full = @{Mode='Software';OutputDirectory=$OutputDirectory;BuildProject=$BuildProject;ShaderIncludeDirectory=$ShaderIncludeDirectory
+        PythonExecutable=$PythonExecutable;VulkanIncludeDirectory=$VulkanIncludeDirectory}
+    if ($ResumeSoftwareAll) { $full.ResumeFrom=$ResumeSoftwareAll; $full.RefreshChangedAll=$true }
+    & (Join-Path $PSScriptRoot 'run-release-preflight.ps1') @full
+    return
+}
 if ($SceneHardware -and ($SoftwareOnly -or @($Suite | Where-Object { $_ -notin ($sceneLiveSuites + @('temporal-submission')) }).Count)) {
     throw '-SceneHardware requires explicitly selecting scene-composition-dx12, scene-layers-dx12 or temporal-submission, without -SoftwareOnly.'
 }
@@ -335,6 +347,10 @@ if ($VulkanCase -eq 'sr-provider-vk') {
     }
 } elseif ($VulkanFfxDirectory) { throw '-VulkanFfxDirectory requires -VulkanCase sr-provider-vk.' }
 $bridgeCases = if ($BridgeCase.Count) { $BridgeCase }
+        elseif ($SoftwareOnly -and $isAllRequest) {
+        $corePlan = & (Join-Path $PSScriptRoot 'ci-core.ps1') -PlanOnly
+        @(@('', 'ordinary-present-prequeue') + @($corePlan.bridgeCases) | Select-Object -Unique)
+    }
     elseif ($SoftwareOnly) { @('', 'ordinary-present-prequeue') }
     else { @('') }
 $bridgeNativeNgx = @($bridgeCases | Where-Object { $_ -in @('adaptive-native-ngx','adaptive-native-snippet','sr-runtime-dx11','sr-runtime-dx11-single') }).Count -gt 0
@@ -462,19 +478,66 @@ $includes = @($SourceRoot, "$HostRoot/src", "$HostRoot/src/addons/dlss5",
     "$HostRoot/external/Detours/src", "$HostRoot/external/reshade", "$HostRoot/external/Streamline/include")
 if ($VulkanIncludeDirectory) { $includes += $VulkanIncludeDirectory }
 $libraries = @($DetoursLibrary,'uuid.lib','advapi32.lib','d3d11.lib','d3d12.lib','dxgi.lib','dxguid.lib')
-function Use-CompletedReleaseSuite([string]$Name) {
-    $source = Read-ReleaseAllPassedSuite $partialAll $Name $partialVerified
+function Get-RequestedSuiteCases([string]$item) {
+    switch ($item) {
+        'fg-native' {
+            if ($NativeCase.Count) { $NativeCase }
+            else { 'test', 'f5-mixed', 'control-mask', 'adaptive-fg-service', 'adaptive-inline', 'present-guide-models', 'late-bridge-ownership' }
+        }
+        'temporal-submission' {
+            if (!$SceneHardware) { 'test' }
+            if ($TemporalCompanionPath) {
+                if ($SceneHardware) { 'resolved-depth-hardware' } else { 'resolved-depth' }
+            }
+            if ($NvofSupplement) { 'nvof-supplement' }
+        }
+        'scene-vulkan-estimator' { $vulkanEstimatorCases.Keys }
+        'bridge-motion' { $bridgeCases }
+        'dx11-present-native' { 'neutral', 'missing-marker', 'guided' }
+        'vulkan-control-mask' {
+            if (-not $VulkanCase) { 'test', 'evaluate-recovery', 'evaluate-recovery-hdr', 'foveated-upscaled', 'mixed-present', 'render-stage' }
+            elseif (-not $vulkanSr -and $VulkanCase -ne 'uniform-cost') { $VulkanCase }
+            if ($VulkanNativeNgx) {
+                if ($VulkanCase -eq 'uniform-cost') { 'native-ngx-uniform-100', 'native-ngx-uniform-75', 'native-ngx-uniform-67', 'native-ngx-uniform-100-return' }
+                elseif ($vulkanSr) { $VulkanCase }
+                else { 'native-ngx' }
+            }
+        }
+        default { 'test' }
+    }
+}
+. (Join-Path $testRoot 'test-inputs.ps1')
+function Use-CompletedReleaseSuite([string]$Name, [string[]]$Arguments, [string]$Directory, [string[]]$InputPaths, [string[]]$Cases, [string[]]$DispatchInputs) {
+    if (!$partialAll) { return $false }
+    $request = @{}
+    if ($Arguments) { $request.Arguments=$Arguments; $request.Directory=$Directory; $request.InputPaths=$InputPaths; $request.Cases=$Cases }
+    if ($DispatchInputs) { $request.DispatchInputs=$DispatchInputs }
+    $source = Read-ReleaseAllPassedSuite $partialAll $Name $partialVerified @request
     if (!$source) { return $false }
     $partialSuites[$Name] = $source
-    @{checkpoint=[IO.Path]::GetFullPath($ResumeSoftwareAll);suites=$partialSuites} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'resumed-suites.json') -Encoding utf8
+    @{checkpoint=$ResumeSoftwareAll[0];checkpoints=@($ResumeSoftwareAll);suites=$partialSuites} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'resumed-suites.json') -Encoding utf8
     Write-Host "Software All reused previously passed $Name from $source"
     return $true
 }
 foreach ($item in $Suite) {
     $directory = Join-Path $OutputDirectory $item
-    if ($partialAll -and $item -cne 'presets' -and (Use-CompletedReleaseSuite $item)) { continue }
+    # Only delegated suites can be considered before their own compiled plan.
+    $delegate = switch ($item) {
+        'update' { 'run-update-tests.ps1' }
+        'update-lifecycle' { 'run-update-lifecycle-tests.ps1' }
+        'scene-upstream' { 'run-scene-feed-upstream-tests.ps1' }
+        'ui-controller-input' { 'run-ui-controller-input-tests.ps1' }
+        'unicode-input' { 'run-unicode-input-tests.ps1' }
+        'report' { 'run-report-tests.ps1' }
+        'config' { 'run-present-restore-configuration-tests.ps1' }
+        'constants' { 'run-present-hdr-runtime-constants-tests.ps1' }
+        'lifecycle' { 'run-fg-lifecycle-tests.ps1' }
+        'ui' { 'run-ui-layout-tests.ps1' }
+        'dev-control' { 'run-ui-layout-tests.ps1' }
+    }
+    if ($delegate -and (Use-CompletedReleaseSuite $item -DispatchInputs @((Join-Path $testRoot $delegate),(Join-Path $testRoot 'test-support.ps1')))) { continue }
     if ($item -in @('update','update-lifecycle')) {
-        $updateEntry = if ($item -eq 'update') { 'run-update-tests.ps1' } else { 'run-update-lifecycle-tests.ps1' }
+        $updateEntry = $delegate
         $updateInputs = @{}
         if ($item -eq 'update-lifecycle') {
             $updateInputs.BuildProject = $BuildProject
@@ -501,27 +564,20 @@ foreach ($item in $Suite) {
         continue
     }
     if ($item -eq 'presets') {
-        if (!$partialAll -or !(Use-CompletedReleaseSuite 'presets')) {
+        if (!$partialAll -or !(Use-CompletedReleaseSuite 'presets' -DispatchInputs @((Join-Path $testRoot 'run-preset-store-tests.ps1'),(Join-Path $testRoot 'test-support.ps1')))) {
             & (Join-Path $testRoot 'run-preset-store-tests.ps1') -SourceRoot $SourceRoot -HostRoot $HostRoot -OutputDirectory $directory -VcVars64 $VcVars64
         }
-        if (!$partialAll -or !(Use-CompletedReleaseSuite 'profiles')) {
+        if (!$partialAll -or !(Use-CompletedReleaseSuite 'profiles' -DispatchInputs @((Join-Path $testRoot 'run-profile-store-tests.ps1'),(Join-Path $testRoot 'test-support.ps1')))) {
             & (Join-Path $testRoot 'run-profile-store-tests.ps1') -SourceRoot $SourceRoot -HostRoot $HostRoot -OutputDirectory (Join-Path $OutputDirectory 'profiles') -VcVars64 $VcVars64
         }
-        if (!$partialAll -or !(Use-CompletedReleaseSuite 'preset-dialog')) {
+        if (!$partialAll -or !(Use-CompletedReleaseSuite 'preset-dialog' -DispatchInputs @((Join-Path $testRoot 'run-preset-dialog-tests.ps1'),(Join-Path $testRoot 'test-support.ps1')))) {
             & (Join-Path $testRoot 'run-preset-dialog-tests.ps1') -OutputDirectory (Join-Path $OutputDirectory 'preset-dialog') -VcVars64 $VcVars64
         }
         continue
     }
     if ($item -in @('report','config','constants','lifecycle','ui','dev-control')) {
         if ($BuildOnly) { throw '-BuildOnly is supported for native/policy/scope/fg-xefg/fg-native/bridge-motion; select these explicitly.' }
-        $entry = switch ($item) {
-            report { 'run-report-tests.ps1' }
-            config { 'run-present-restore-configuration-tests.ps1' }
-            constants { 'run-present-hdr-runtime-constants-tests.ps1' }
-            lifecycle { 'run-fg-lifecycle-tests.ps1' }
-            ui { 'run-ui-layout-tests.ps1' }
-            'dev-control' { 'run-ui-layout-tests.ps1' }
-        }
+        $entry = $delegate
         if ($item -eq 'report') {
             & (Join-Path $testRoot $entry) @parameters -OutputDirectory $directory -PythonExecutable $PythonExecutable
         } elseif ($item -eq 'dev-control') {
@@ -532,10 +588,7 @@ foreach ($item in $Suite) {
         }
         continue
     }
-    $directory = Initialize-TestOutput $directory
-    if ($item -eq 'branding') {
-        & (Join-Path $testRoot 'run-branding-check-tests.ps1') -OutputDirectory $directory
-    }
+    $auditShaderJob = $null
     $name = $sources[$item]
     # Standalone fixtures resolve production headers relative to their source file.
     $sourceFile = if ($item -in $crossApiSuites) { Join-Path $SourceRoot "tests/cross_api/$name.cpp" }
@@ -603,19 +656,22 @@ foreach ($item in $Suite) {
         $auditInputs = @($fxc, $embed, (Join-Path $upstream 'compose.hlsl'), (Join-Path $upstream 'compose_layout.hlsli'),
                          (Join-Path $SourceRoot 'shaders/scene_audit_phase.hlsli'),
                          (Join-Path $SourceRoot 'shaders/scene_depth_camera.hlsli'))
-        $headers = Join-Path $directory 'embed'
-        [void][IO.Directory]::CreateDirectory($headers)
-        foreach ($shader in 'scene_audit_decode','scene_audit_luma','scene_audit_motion','scene_depth_ms') {
-            $hlsl = Join-Path $SourceRoot "shaders/$shader.cs_5_0.hlsl"
-            $cso = Join-Path $directory "$shader.cso"
-            $header = Join-Path $headers "$shader.h"
-            Register-TestDisposable -Directory $directory -Path $cso
-            & $fxc $hlsl /T cs_5_0 /D __SHADER_TARGET_MAJOR=5 /D __SHADER_TARGET_MINOR=0 /Gec /nologo /O3 /Qstrip_reflect /E main /Fo $cso
-            if ($LASTEXITCODE) { throw "Scene audit shader compilation failed: $shader" }
-            & $embed $cso $header
-            if ($LASTEXITCODE -or !(Test-Path -LiteralPath $header -PathType Leaf)) { throw "Scene audit embedding failed: $shader" }
-            $auditInputs += $hlsl
+        $auditShaderJob = {
+            $headers = Join-Path $directory 'embed'
+            [void][IO.Directory]::CreateDirectory($headers)
+            foreach ($shader in 'scene_audit_decode','scene_audit_luma','scene_audit_motion','scene_depth_ms') {
+                $hlsl = Join-Path $SourceRoot "shaders/$shader.cs_5_0.hlsl"
+                $cso = Join-Path $directory "$shader.cso"
+                $header = Join-Path $headers "$shader.h"
+                Register-TestDisposable -Directory $directory -Path $cso
+                & $fxc $hlsl /T cs_5_0 /D __SHADER_TARGET_MAJOR=5 /D __SHADER_TARGET_MINOR=0 /Gec /nologo /O3 /Qstrip_reflect /E main /Fo $cso
+                if ($LASTEXITCODE) { throw "Scene audit shader compilation failed: $shader" }
+                & $embed $cso $header
+                if ($LASTEXITCODE -or !(Test-Path -LiteralPath $header -PathType Leaf)) { throw "Scene audit embedding failed: $shader" }
+            }
         }
+        $auditInputs += @('scene_audit_decode','scene_audit_luma','scene_audit_motion','scene_depth_ms') |
+            ForEach-Object { Join-Path $SourceRoot "shaders/$_.cs_5_0.hlsl" }
         $arguments += "/I$directory"
     }
     if ($item -in @('cross-api-color','cross-api-sr','cross-api-source-tuning','temporal-ffx-vulkan','sr-policy','sr-driver')) { $link = @() }
@@ -742,14 +798,26 @@ foreach ($item in $Suite) {
     if ($item -eq 'branding') { $arguments += '/DRENODX_DLSS5_DEBUG' }
     $arguments += @($sourceFile, "/Fo$directory/$name.obj", "/Fe$exe",
         '/sourceDependencies', "$directory/dependencies.json", '/link', '/OPT:REF', '/OPT:ICF') + $link
+    $requestedCases = @(Get-RequestedSuiteCases $item)
+    $resolvedLinkInputs = @(Get-ReleaseTestLinkInputs $link)
+    $requestedInputs = @($sourceFile) + $auditInputs + @($resolvedLinkInputs)
+    if ($item -eq 'branding') { $requestedInputs += @((Join-Path $testRoot 'run-branding-check-tests.ps1'),(Join-Path $PSScriptRoot 'check-branding.ps1')) }
+    if (Use-CompletedReleaseSuite $item -Arguments $arguments -Directory $directory -InputPaths $requestedInputs -Cases $requestedCases) { continue }
+    $directory = Initialize-TestOutput $directory
+    if ($item -eq 'branding') {
+        & (Join-Path $testRoot 'run-branding-check-tests.ps1') -OutputDirectory $directory
+    }
+    if ($auditShaderJob) { & $auditShaderJob }
     $arguments | ConvertTo-Json | Set-Content -LiteralPath "$directory/arguments.json" -Encoding utf8
     Register-TestCompilerOutput $directory -ObjectPath @(Join-Path $directory "$name.obj") -ExecutablePath $exe
     if ($item -in $vulkanSceneSuites -or $item -in $legacyScene.Keys) { Register-TestDisposable $directory $exe 'fixture-executable' }
     & $compiler @arguments *> "$directory/compile.log"
     if ($LASTEXITCODE -ne 0) { throw "Compile/link failed: $item; see $directory/compile.log" }
-    if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
+    $recordIdentity = $explicitMode -or ($SoftwareOnly -and $DevControlMode -eq 'Off')
+    if ($recordIdentity) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
-    $inputPaths = @($sourceFile, $PSCommandPath) + $auditInputs
+    $inputPaths = @($sourceFile, $PSCommandPath, (Join-Path $testRoot 'test-support.ps1'), (Join-Path $testRoot 'test-inputs.ps1')) + $auditInputs + $resolvedLinkInputs
+    if ($item -eq 'branding') { $inputPaths += @((Join-Path $testRoot 'run-branding-check-tests.ps1'),(Join-Path $PSScriptRoot 'check-branding.ps1')) }
     if ($item -in $vulkanSceneSuites -or $item -in $legacyScene.Keys) { $inputPaths += $exe }
     if ($TemporalCompanionPath -and ($item -in 'temporal-submission','scene-vulkan-estimator' -or ($item -eq 'vulkan-control-mask' -and $vulkanGuideReturn))) {
         $inputPaths += @($TemporalCompanionPath, $temporalGuidesShader)
@@ -1373,43 +1441,20 @@ foreach ($item in $Suite) {
         }
     }
     $result = @{suite=$item; build='passed'; run=$(if ($BuildOnly -or $skipVulkanRun) { 'not_run' } else { 'passed' })}
-    if ($explicitMode) {
+    if ($recordIdentity) {
         if ((Get-FileHash -LiteralPath $exe).Hash -cne $executableHash) { throw "Test EXE changed: $exe" }
-        $cases = switch ($item) {
-            'fg-native' {
-                if ($NativeCase.Count) { $NativeCase }
-                else { 'test', 'f5-mixed', 'control-mask', 'adaptive-fg-service', 'adaptive-inline', 'present-guide-models', 'late-bridge-ownership' }
-            }
-            'temporal-submission' {
-                if (!$SceneHardware) { 'test' }
-                if ($TemporalCompanionPath) {
-                    if ($SceneHardware) { 'resolved-depth-hardware' } else { 'resolved-depth' }
-                }
-                if ($NvofSupplement) { 'nvof-supplement' }
-            }
-            'scene-vulkan-estimator' { $vulkanEstimatorCases.Keys }
-            'bridge-motion' { $bridgeCases }
-            'dx11-present-native' { $dx11Cases }
-            'vulkan-control-mask' {
-                if (-not $VulkanCase) { 'test', 'evaluate-recovery', 'evaluate-recovery-hdr', 'foveated-upscaled', 'mixed-present', 'render-stage' }
-                elseif (-not $vulkanSr -and $VulkanCase -ne 'uniform-cost') { $VulkanCase }
-                if ($VulkanNativeNgx) {
-                    if ($VulkanCase -eq 'uniform-cost') { 'native-ngx-uniform-100', 'native-ngx-uniform-75', 'native-ngx-uniform-67', 'native-ngx-uniform-100-return' }
-                    elseif ($vulkanSr) { $VulkanCase }
-                    else { 'native-ngx' }
-                }
-            }
-            default { 'test' }
-        }
+        $cases = @(Get-RequestedSuiteCases $item)
         $result['buildIdentity'] = [ordered]@{
             mode=$DevControlMode; source=$parityInputs; compiler=$compiler
             compilerSha256=(Get-FileHash -LiteralPath $compiler).Hash
-            compilerEnvironment=@{CL=$env:CL; _CL_=$env:_CL_}
+            compilerEnvironment=@{CL=$env:CL; _CL_=$env:_CL_; INCLUDE=$env:INCLUDE; LIB=$env:LIB}
             argumentsSha256=(Get-FileHash -LiteralPath (Join-Path $directory 'arguments.json')).Hash
             inputsSha256=(Get-FileHash -LiteralPath (Join-Path $directory 'inputs.json')).Hash
             dependenciesSha256=(Get-FileHash -LiteralPath $dependencyFile).Hash
             executableSha256=$executableHash; executable=[IO.Path]::GetFileName($exe)
             softwareOnly=[bool]$SoftwareOnly; cases=@($cases)
+            runtimeEnvironment=@(Get-ChildItem Env:NR_NEXUS_TEST_* | Where-Object Name -NotIn @('NR_NEXUS_TEST_RETENTION','NR_NEXUS_TEST_KEEP_RAW') |
+                Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" })
         }
     }
     if ($item -in $dependencyCheckedSuites) { $result.dependency_policy = 'passed' }
