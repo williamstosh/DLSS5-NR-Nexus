@@ -557,8 +557,11 @@ void RunMonitorHudCases(const Check& check) {
                     && (window->Flags & ImGuiWindowFlags_NoInputs) == ImGuiWindowFlags_NoInputs,
                 "every metric supports independent 10/30/60 second passive trends at each background opacity");
           bool text_opaque = false, curve_opaque = false, background_present = false;
-          const ImU32 text_color = ImGui::ColorConvertFloat4ToU32(ui::CurrentTheme().text_primary);
-          const ImU32 curve_color = ImGui::ColorConvertFloat4ToU32(ui::CurrentTheme().accent);
+          // Monitor text stays white in every theme; the selected trend keeps its own theme colour.
+          const ImU32 text_color = ImGui::ColorConvertFloat4ToU32(ui::kMonitorValueInk);
+          const ImVec4 curve_colors[] = {theme.accent, theme.good, theme.accent, theme.good, theme.warn,
+                                        theme.text_primary, theme.text_secondary, theme.warn, theme.accent};
+          const ImU32 curve_color = ImGui::ColorConvertFloat4ToU32(curve_colors[metric]);
           ImVec4 background = ui::CurrentTheme().bg_card;
           background.w = opacity;
           const ImU32 background_color = ImGui::ColorConvertFloat4ToU32(background);
