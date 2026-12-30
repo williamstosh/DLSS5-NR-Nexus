@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'test-support.ps1')
 . (Join-Path $PSScriptRoot 'test-inputs.ps1')
+. (Join-Path $PSScriptRoot 'test-compiler-receipt.ps1')
 $OutputDirectory = Initialize-TestOutput $OutputDirectory
 Initialize-TestBuild $VcVars64
 $sourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -30,12 +31,13 @@ if ($LASTEXITCODE -ne 0) {
     Get-Content -LiteralPath $compileLog
     throw 'Preset dialog compilation failed.'
 }
-$actualInputs = @(Get-ReleaseTestInputHashes (@((Join-Path $PSScriptRoot 'test-support.ps1'),(Join-Path $PSScriptRoot 'test-inputs.ps1')) +
+$actualInputs = @(Get-ReleaseTestInputHashes (@((Join-Path $PSScriptRoot 'test-support.ps1'),(Join-Path $PSScriptRoot 'test-inputs.ps1'),(Join-Path $PSScriptRoot 'test-compiler-receipt.ps1')) +
     (Get-ReleaseTestCompilerInputs @($dependencyLog)) + (Get-ReleaseTestLinkInputs $libraries)))
 foreach ($input in $actualInputs) {
     if (!$hashes.ContainsKey($input.path)) { $hashes[$input.path] = $input.sha256; $inputs += $input.path }
 }
 $hashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'input-hashes.json') -Encoding utf8
+Write-ReleaseTestCompilerReceipt (Join-Path $OutputDirectory 'compiler-inputs.json') $inputs @($dependencyLog) @((Join-Path $OutputDirectory 'arguments.json'))
 Invoke-TestProcess -Executable $executable -Directory $OutputDirectory -Name 'preset-dialog'
 foreach ($inputPath in $inputs) {
     if ((Get-FileHash -LiteralPath $inputPath -Algorithm SHA256).Hash -ne $hashes[$inputPath]) {
