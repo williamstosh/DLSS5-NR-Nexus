@@ -2571,6 +2571,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(has_welcome_text(feature), "the welcome submits each of the seven approved feature descriptions");
       }
       check(has_welcome_text(ui::text::kWelcomeStart), "the welcome includes the Balanced recommendation and User Guide");
+      const auto reveal_welcome_action = [&](const char* key) {
+        auto item = find(key);
+        auto* scroller = menu_settings_window();
+        const auto visible = [&] {
+          const auto center = item.rect.GetCenter();
+          return scroller->InnerClipRect.Contains(center) && item.window->InnerClipRect.Contains(center);
+        };
+        // The card is auto-height and belongs to the surrounding settings
+        // scroller. At large font sizes its link/button starts below the
+        // viewport; scrolling the card itself cannot reveal them.
+        if (!visible()) {
+          const auto center = item.rect.GetCenter();
+          ImGui::SetScrollY(scroller, scroller->Scroll.y + center.y - scroller->InnerClipRect.GetCenter().y);
+          frame(); frame();
+          item = find(key);
+        }
+        check(visible(), "the real welcome action can be revealed in its settings scroller");
+        return item;
+      };
       // The real link dispatches the official Wiki URL off the render thread.
       // Replace the existing shell endpoint, never open a browser from a test.
       namespace dialogs = renodx::addons::dlss5::presets::dialogs;
@@ -2582,13 +2601,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && std::wstring_view(target) == L"https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide" ? 1 : -1;
         return reinterpret_cast<HINSTANCE>(33);
       };
-      click(find("welcome_user_guide"));
+      click(reveal_welcome_action("welcome_user_guide"));
       const auto guide_deadline = GetTickCount64() + 5000;
       while (guide_open.load() == 0 && GetTickCount64() < guide_deadline) Sleep(1);
       dialogs::internal::shell_execute = previous_shell;
       check(guide_open.load() == 1 && !runtime::ReadWelcomeCompletion(),
             "actual User Guide link opens the official Wiki without dismissing the welcome");
-      click(find("welcome_done"));
+      click(reveal_welcome_action("welcome_done"));
       frame(); frame();
       check(runtime::ui_welcomed.load() && runtime::ReadWelcomeCompletion(),
             "the actual Start playing button completes the shared user guide");
