@@ -3800,13 +3800,21 @@ int main() {
       check(items.contains(header_id), "General owns the monitor layout controls");
       if ((items.at(header_id).status & ImGuiItemStatusFlags_Opened) == 0) click(items.at(header_id));
       click(find("layout_edit"));
-      check(runtime::ui_monitor_edit_requested && runtime::ui_monitor_was_interactive
+      check(runtime::ui_monitor_layout_session.open && !runtime::ui_monitor_layout_session.position_preview
+                && std::ranges::none_of(items, [](const auto& entry) {
+                     return entry.second.label.find("###status_open_diagnostics") != std::string::npos;
+                   }),
+            "General opens the DIY card editor without an interactive monitor window");
+      click(find("monitor_layout_position_preview"));
+      check(runtime::ui_monitor_layout_session.position_preview
+                && runtime::ui_monitor_edit_requested && runtime::ui_monitor_was_interactive
                 && !find("status_open_diagnostics").disabled,
-            "explicit General layout editing enables monitor toolbar and diagnostics");
+            "explicit window position preview enables monitor toolbar and diagnostics");
     }
     {
       namespace timers = renodx::addons::dlss5::gpu_timers;
-      if (!runtime::ui_runtime_monitor_state.detailed) click(find("monitor_details"));
+      // Position preview intentionally has its own custom draft and no Details
+      // toggle. The following synthetic monitor fixture selects Details directly.
       const auto stage = static_cast<size_t>(runtime::RequestedStagePlan().effective[0]);
       constexpr std::array paths{"preSR", "postSR", "present"};
       auto& sample = timers::stage_stats[stage];
@@ -3861,8 +3869,11 @@ int main() {
       frame();
     }
     click(find("status_open_diagnostics"));
-    check(runtime::ui_menu_page == 2, "status details did not navigate to Diagnostics");
-    check(!runtime::ui_monitor_edit_requested, "the diagnostics action returns the monitor to passive display");
+    check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS),
+          "status details did not navigate to Diagnostics");
+    check(!runtime::ui_monitor_edit_requested && !runtime::ui_monitor_layout_session.position_preview
+              && !runtime::ui_monitor_was_interactive,
+          "the diagnostics action returns the monitor to passive display");
     click(find("Overview"));
     if (runtime::monitor_requested.load()) click(find("status_details"));
     const bool enabled_before = runtime::enabled.load();
