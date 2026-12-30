@@ -555,9 +555,18 @@ try {
                 evidenceSha256=(Get-FileHash -LiteralPath $resultPath).Hash})
         }
         $core = Join-Path $OutputDirectory 'ci-core'
+        # The just-verified complete All may itself be an older orchestration
+        # source. Carry its actual origin as well as every reused child origin.
+        $coreAllCheckpoints = @($partialAllCheckpoint)
+        $currentAllCheckpoint = Split-Path -Parent $all
+        $currentAllOriginFile = Join-Path $currentAllCheckpoint 'all-origin.json'
+        if ((Test-Path -LiteralPath $currentAllOriginFile -PathType Leaf) -and
+            (Get-Content -LiteralPath $currentAllOriginFile -Raw | ConvertFrom-Json).directory -ieq $all) {
+            $coreAllCheckpoints = @(@($currentAllCheckpoint) + $coreAllCheckpoints | Where-Object { $_ } | Select-Object -Unique)
+        }
         & (Join-Path $PSScriptRoot 'ci-core.ps1') -OutputDirectory $core -ReusableSuites $reusableSuites `
             -ReusableIndependentCases $reusableCases -UiRefreshOriginCommit $(if ($uiOrigin) { $uiOrigin.commit }) `
-            -PartialAllCheckpoint $partialAllCheckpoint -PartialAllSetup $setup -PartialAllProofs $partialAllProofs `
+            -PartialAllCheckpoint $coreAllCheckpoints -VerifiedAllDirectory $all -VerifiedAllCommit $allState.sourceCommit -PartialAllSetup $setup -PartialAllProofs $partialAllProofs `
             -RefreshChangedInputs:$RefreshChangedAll -ResumeFrom @($resumeCandidates | ForEach-Object { Join-Path $_ "ci-core" }) -PythonExecutable $PythonExecutable -VulkanIncludeDirectory $VulkanIncludeDirectory @compileInputs
         $corePath = Join-Path $core 'result.json'
         $coreResult = Get-Content -LiteralPath $corePath -Raw | ConvertFrom-Json -AsHashtable

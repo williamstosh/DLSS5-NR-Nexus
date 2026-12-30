@@ -12,6 +12,8 @@ param(
     [switch]$RefreshChangedInputs,
     [string]$UiRefreshOriginCommit,
     [string[]]$PartialAllCheckpoint,
+    [string]$VerifiedAllDirectory,
+    [string]$VerifiedAllCommit,
     [hashtable]$PartialAllSetup = @{},
     [hashtable]$PartialAllProofs = @{},
     [string]$ReShadeArchivePath,
@@ -491,6 +493,19 @@ try {
     if ($PartialAllCheckpoint) {
         $partialAll = Get-ReleaseAllResumeOrigin $PartialAllCheckpoint $repo $PartialAllSetup
     }
+    if ($VerifiedAllDirectory) {
+        Assert-TestArtifactPath $VerifiedAllDirectory
+        $allState = Get-Content -LiteralPath (Join-Path $VerifiedAllDirectory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($allState.status -cne 'Passed' -or $allState.sourceCommit -cne $VerifiedAllCommit) { throw 'Verified All receipt differs.' }
+        & git --no-optional-locks -C $repo merge-base --is-ancestor $VerifiedAllCommit $summary.sourceCommit
+        if ($LASTEXITCODE -ne 0) { throw 'Verified All source is not an ancestor.' }
+        & git --no-optional-locks -C $repo diff --quiet $VerifiedAllCommit $summary.sourceCommit -- tools/run-tests.ps1 tests/test-support.ps1
+        if ($LASTEXITCODE -ne 0) { throw 'Verified All execution runner differs.' }
+    }
+    function Is-VerifiedAllSuite([string]$Suite,[string]$Directory,[string]$Commit) {
+        return ($VerifiedAllDirectory -and $Commit -ceq $VerifiedAllCommit -and
+            $Directory -ieq (Join-Path $VerifiedAllDirectory $Suite))
+    }
     # Profile persistence uses a second process to verify the saved slots.
     # Keep these CPU receipts separate from the two monitor-session builds.
     $profileDirectory = $ReusableSuites['profiles']
@@ -606,7 +621,8 @@ try {
             $verifiedPartialSuite = $false
             if (!$sourceMatched -and $partialAll -and $ReusableSuites[$suite] -ieq $directory -and ($suiteOrigin = @($partialAll | Where-Object { (Join-Path $_.path $suite) -ieq $directory } | Select-Object -First 1))) {
                 $suiteOrigin = $suiteOrigin[0]
-                if (!$PartialAllProofs[$suite] -or $directory -ine (Read-ReleaseAllPassedSuite -Origin $partialAll -Suite $suite -Verified $partialVerified -Proof $PartialAllProofs[$suite] -SelectedPath $directory)) { continue }
+                if (!(Is-VerifiedAllSuite $suite $directory $state.sourceCommit) -and
+                    (!$PartialAllProofs[$suite] -or $directory -ine (Read-ReleaseAllPassedSuite -Origin $partialAll -Suite $suite -Verified $partialVerified -Proof $PartialAllProofs[$suite] -SelectedPath $directory))) { continue }
                 if ($state.sourceCommit -cne $suiteOrigin.commit) { throw "Unverified partial suite source: $suite." }
                 $priorTree = (& git --no-optional-locks -C $repo rev-parse "$($suiteOrigin.commit)^{tree}").Trim()
                 $buildEvidenceContext = Get-ReleaseUiPriorBuildContext $buildContext @{commit=$suiteOrigin.commit;tree=$priorTree}
