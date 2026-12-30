@@ -470,6 +470,9 @@ int main() {
       check(ImGui::GetItemID() == ImGui::GetID("###status_warnings"), "real compact warning is the separate heading action");
       const auto* window = ImGui::GetCurrentWindow();
       check(window->DC.CursorMaxPos.x <= window->WorkRect.Max.x + 1.f, "Overview metrics remain within available width");
+      // The Overview submits its next core feature after the badge. Model that item
+      // before ending this isolated fixture, without changing the badge hit target.
+      ImGui::Dummy(ImVec2(0.f, 0.f));
     }
     ImGui::End();
     ImGui::Render();
