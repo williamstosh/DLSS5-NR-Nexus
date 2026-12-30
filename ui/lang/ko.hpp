@@ -3126,6 +3126,7 @@ inline constexpr Translation kKo[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "폭넓은 호환성: 고전 게임을 포함한 다양한 DirectX, Vulkan, OpenGL 게임을 지원합니다."},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "자유로운 제어: 맞춤 프리셋, 실시간 성능 모니터, 키보드·마우스·컨트롤러 조작을 지원합니다."},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "시작하기: 균형 프리셋을 권장합니다. 언제든 기능을 조절하거나 사용자 가이드에서 자세히 알아보세요."},
+    {"Open User Guide", "사용자 가이드 열기"},
     {"Monitor shortcut: %s or %s.", "모니터 단축키: %s 또는 %s."},
     {"Monitor shortcut: %s.", "모니터 단축키: %s."},
     {"Set a monitor shortcut in General.", "일반에서 모니터 단축키를 설정하세요."},

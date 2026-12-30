@@ -3136,6 +3136,7 @@ inline constexpr Translation kZhHans[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "广泛兼容：支持多种 DirectX、Vulkan 和 OpenGL 游戏，包括许多经典游戏。"},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "自由掌控：自定义方案、实时性能监视器，以及完整的键鼠和手柄操作。"},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "开始体验：推荐从「均衡」方案开始。你可以随时调整各项功能，或打开使用指南了解更多。"},
+    {"Open User Guide", "打开使用指南"},
     {"Monitor shortcut: %s or %s.", "监视器快捷键：%s 或 %s。"},
     {"Monitor shortcut: %s.", "监视器快捷键：%s。"},
     {"Set a monitor shortcut in General.", "在通用页设置监视器快捷键。"},

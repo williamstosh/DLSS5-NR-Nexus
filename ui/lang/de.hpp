@@ -3126,6 +3126,7 @@ inline constexpr Translation kDe[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "Breite Kompatibilität: Unterstützt viele DirectX-, Vulkan- und OpenGL-Spiele, auch Klassiker."},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "Volle Kontrolle: Eigene Profile, Echtzeit-Leistungsmonitor und vollständige Bedienung per Tastatur, Maus und Controller."},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "Erste Schritte: Wir empfehlen das ausgewogene Profil. Funktionen lassen sich jederzeit anpassen; mehr dazu im Benutzerhandbuch."},
+    {"Open User Guide", "Benutzerhandbuch öffnen"},
     {"Monitor shortcut: %s or %s.", "Monitor-Tastenkürzel: %s oder %s."},
     {"Monitor shortcut: %s.", "Monitor-Tastenkürzel: %s."},
     {"Set a monitor shortcut in General.", "Lege in Allgemein ein Monitor-Tastenkürzel fest."},

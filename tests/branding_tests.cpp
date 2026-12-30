@@ -92,7 +92,7 @@ int main() {
       "Bridge receives the final image. Choose Present for NR.",
       text::kSceneDataTip, text::kWelcomeFeatures[0], text::kWelcomeFeatures[1], text::kWelcomeFeatures[2],
       text::kWelcomeFeatures[3], text::kWelcomeFeatures[4], text::kWelcomeFeatures[5],
-      text::kWelcomeFeatures[6], text::kWelcomeStart,
+      text::kWelcomeFeatures[6], text::kWelcomeStart, "Open User Guide",
       "Choose when NR runs. Each pass keeps the same scene data settings.",
       "Scene data was unavailable for this frame",
       "Bridge has no game FG input. Select Nexus FG to process the final image.",

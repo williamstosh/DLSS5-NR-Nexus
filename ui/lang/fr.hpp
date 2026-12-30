@@ -3126,6 +3126,7 @@ inline constexpr Translation kFr[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "Large compatibilité : prend en charge de nombreux jeux DirectX, Vulkan et OpenGL, dont des classiques."},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "Contrôle total : profils personnalisés, moniteur de performances en temps réel et prise en charge du clavier, de la souris et de la manette."},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "Premiers pas : nous recommandons le profil équilibré. Ajustez les fonctions à tout moment ou consultez le guide d’utilisation."},
+    {"Open User Guide", "Ouvrir le guide d’utilisation"},
     {"Monitor shortcut: %s or %s.", "Raccourci du moniteur : %s ou %s."},
     {"Monitor shortcut: %s.", "Raccourci du moniteur : %s."},
     {"Set a monitor shortcut in General.", "Définissez un raccourci du moniteur dans Général."},

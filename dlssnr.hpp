@@ -45472,19 +45472,30 @@ inline std::string BuildSupportReport(reshade::api::effect_runtime* runtime = nu
   return BuildSupportReport(CaptureReportDiagnostics(runtime));
 }
 
-// Open log folder: ShellExecute loads shell extensions into the game, so it
-// runs on a thread of its own - never under runtime_mutex, never inside the
-// overlay's present.  The thread holds a reference on this module and ends
-// through FreeLibraryAndExitThread, so an unload cannot pull the code out
-// from under it.  ReShade writes ReShade.log beside ReShade.ini, in its base
-// path - not the addon's folder when an AddonPath is set (ENV-12).
-inline DWORD WINAPI OpenLogFolderMain(void* module) {
+// ShellExecute loads shell extensions into the game. Open explicit player
+// links off the render thread and hold the module until the worker exits.
+inline constexpr wchar_t kUserGuideUrl[] = L"https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide";
+template <bool UserGuide>
+inline DWORD WINAPI OpenOverlayShellMain(void* module) {
   const HRESULT com =
       CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-  ShellExecuteW(nullptr, L"open", ReShadeBaseDirectory().c_str(), nullptr, nullptr,
-                SW_SHOWNORMAL);
+  {
+    // ReShade.log is beside ReShade.ini, not the addon's AddonPath (ENV-12).
+    const std::wstring target = UserGuide ? kUserGuideUrl : ReShadeBaseDirectory().wstring();
+    presets::dialogs::internal::shell_execute(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  }
   if (SUCCEEDED(com)) CoUninitialize();
   FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
+}
+
+inline void OpenOverlayShell(LPTHREAD_START_ROUTINE worker) {
+  HMODULE self = nullptr;
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                         reinterpret_cast<LPCWSTR>(worker), &self)) {
+    HANDLE thread = CreateThread(nullptr, 0, worker, self, 0, nullptr);
+    if (thread != nullptr) CloseHandle(thread);
+    else FreeLibrary(self);
+  }
 }
 
 // Color encodings describe the pixels; the format describes the actual texture.
@@ -45970,16 +45981,7 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
     ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr(ui::text::kOpenLogFolder)).x
                        + ImGui::GetStyle().FramePadding.x * 2.f);
     if (ui::ActionButton(ui::Tr(ui::text::kOpenLogFolder))) {
-      HMODULE self = nullptr;
-      if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                             reinterpret_cast<LPCWSTR>(&OpenLogFolderMain), &self)) {
-        HANDLE thread = CreateThread(nullptr, 0, OpenLogFolderMain, self, 0, nullptr);
-        if (thread != nullptr) {
-          CloseHandle(thread);
-        } else {
-          FreeLibrary(self);
-        }
-      }
+      OpenOverlayShell(&OpenOverlayShellMain<false>);
     }
     if (copied_ns != 0 && SteadyNowNs() - copied_ns < 4'000'000'000LL) {
       ImGui::TextColored(ui::CurrentTheme().good, "%s", ui::Tr(ui::text::kReportCopied));
@@ -46560,6 +46562,9 @@ inline bool DrawWelcomeCard() {
     }
     ui::SectionGap();
     ImGui::TextWrapped("%s", ui::Tr(ui::text::kWelcomeStart));
+    const std::string guide_link = std::string(ui::Tr("Open User Guide")) + "###welcome_user_guide";
+    if (ImGui::TextLink(guide_link.c_str())) OpenOverlayShell(&OpenOverlayShellMain<true>);
+    ui::controller::Track("welcome_user_guide");
     // The guide deliberately shows both actual bindings, irrespective of the
     // most recent device. Ordinary shortcut labels still follow the device.
     DrawMenuOpenHint();

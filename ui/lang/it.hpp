@@ -3126,6 +3126,7 @@ inline constexpr Translation kIt[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "Ampia compatibilità: supporta molti giochi DirectX, Vulkan e OpenGL, inclusi i classici."},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "Pieno controllo: profili personalizzati, monitor delle prestazioni in tempo reale e supporto completo per tastiera, mouse e controller."},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "Per iniziare: consigliamo il profilo bilanciato. Puoi regolare le funzioni in ogni momento o consultare la guida utente."},
+    {"Open User Guide", "Apri la guida utente"},
     {"Monitor shortcut: %s or %s.", "Scorciatoia del monitor: %s o %s."},
     {"Monitor shortcut: %s.", "Scorciatoia del monitor: %s."},
     {"Set a monitor shortcut in General.", "Imposta una scorciatoia del monitor in Generali."},

@@ -3126,6 +3126,7 @@ inline constexpr Translation kTh[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "รองรับเกมหลากหลาย: รองรับเกม DirectX, Vulkan และ OpenGL มากมาย รวมถึงเกมคลาสสิก"},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "ควบคุมได้เต็มที่: พรีเซ็ตที่ปรับแต่งได้ จอวัดประสิทธิภาพแบบเรียลไทม์ และรองรับคีย์บอร์ด เมาส์ และคอนโทรลเลอร์"},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "เริ่มต้นใช้งาน: แนะนำพรีเซ็ตสมดุล ปรับคุณสมบัติได้ทุกเมื่อ หรือเปิดคู่มือผู้ใช้เพื่อเรียนรู้เพิ่มเติม"},
+    {"Open User Guide", "เปิดคู่มือผู้ใช้"},
     {"Monitor shortcut: %s or %s.", "ปุ่มลัดมอนิเตอร์: %s หรือ %s"},
     {"Monitor shortcut: %s.", "ปุ่มลัดมอนิเตอร์: %s"},
     {"Set a monitor shortcut in General.", "ตั้งค่าปุ่มลัดมอนิเตอร์ในเมนูทั่วไป"},

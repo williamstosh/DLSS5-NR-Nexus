@@ -3126,6 +3126,7 @@ inline constexpr Translation kBg[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "Широка съвместимост: Поддържа много игри с DirectX, Vulkan и OpenGL, включително класики."},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "Пълен контрол: Персонални профили, мониторинг на производителността в реално време и пълно управление с клавиатура, мишка и контролер."},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "Първи стъпки: Препоръчваме балансирания профил. Настройвайте функциите по всяко време или отворете ръководството за повече информация."},
+    {"Open User Guide", "Отваряне на ръководството"},
     {"Monitor shortcut: %s or %s.", "Пряк път за монитора: %s или %s."},
     {"Monitor shortcut: %s.", "Пряк път за монитора: %s."},
     {"Set a monitor shortcut in General.", "Задайте пряк път за монитора в Общи."},

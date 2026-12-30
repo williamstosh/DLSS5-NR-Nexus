@@ -3126,6 +3126,7 @@ inline constexpr Translation kPtBr[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "Ampla compatibilidade: oferece suporte a muitos jogos DirectX, Vulkan e OpenGL, incluindo clássicos."},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "Controle total: predefinições personalizadas, monitor de desempenho em tempo real e suporte a teclado, mouse e controle."},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "Primeiros passos: recomendamos a predefinição equilibrada. Ajuste os recursos quando quiser ou consulte o guia do usuário."},
+    {"Open User Guide", "Abrir guia do usuário"},
     {"Monitor shortcut: %s or %s.", "Atalho do monitor: %s ou %s."},
     {"Monitor shortcut: %s.", "Atalho do monitor: %s."},
     {"Set a monitor shortcut in General.", "Defina um atalho do monitor em Geral."},

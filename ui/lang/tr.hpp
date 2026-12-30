@@ -3126,6 +3126,7 @@ inline constexpr Translation kTr[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "Geniş uyumluluk: Klasikler dahil birçok DirectX, Vulkan ve OpenGL oyununu destekler."},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "Tam kontrol: Özel ön ayarlar, gerçek zamanlı performans monitörü ve tam klavye, fare ve kontrolcü desteği."},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "Başlangıç: Dengeli ön ayarı öneririz. İşlevleri istediğiniz zaman ayarlayın veya daha fazla bilgi için kullanıcı kılavuzunu açın."},
+    {"Open User Guide", "Kullanıcı kılavuzunu aç"},
     {"Monitor shortcut: %s or %s.", "Monitör kısayolu: %s veya %s."},
     {"Monitor shortcut: %s.", "Monitör kısayolu: %s."},
     {"Set a monitor shortcut in General.", "Genel bölümünde monitör kısayolu ayarlayın."},

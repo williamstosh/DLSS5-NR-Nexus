@@ -3126,6 +3126,7 @@ inline constexpr Translation kRu[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "Широкая совместимость: Поддерживает многие игры DirectX, Vulkan и OpenGL, включая классические."},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "Полный контроль: Свои профили, монитор производительности в реальном времени и полное управление с клавиатуры, мыши и контроллера."},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "Начало работы: Рекомендуем сбалансированный профиль. Настраивайте функции в любое время или откройте руководство пользователя."},
+    {"Open User Guide", "Открыть руководство"},
     {"Monitor shortcut: %s or %s.", "Клавиша монитора: %s или %s."},
     {"Monitor shortcut: %s.", "Клавиша монитора: %s."},
     {"Set a monitor shortcut in General.", "Задайте клавишу монитора в разделе «Общие»."},

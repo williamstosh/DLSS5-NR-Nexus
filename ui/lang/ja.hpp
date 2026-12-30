@@ -3126,6 +3126,7 @@ inline constexpr Translation kJa[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "幅広い互換性：名作を含む多くの DirectX、Vulkan、OpenGL ゲームに対応します。"},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "自由な操作：カスタムプリセット、リアルタイム性能モニター、キーボード・マウス・コントローラーの完全対応。"},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "はじめに：バランス重視のプリセットがおすすめです。各機能はいつでも調整でき、詳細はユーザーガイドで確認できます。"},
+    {"Open User Guide", "ユーザーガイドを開く"},
     {"Monitor shortcut: %s or %s.", "モニターのショートカット：%s または %s。"},
     {"Monitor shortcut: %s.", "モニターのショートカット：%s。"},
     {"Set a monitor shortcut in General.", "一般設定でモニターのショートカットを設定できます。"},

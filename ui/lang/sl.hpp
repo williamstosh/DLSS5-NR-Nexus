@@ -3126,6 +3126,7 @@ inline constexpr Translation kSl[] = {
     {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "Široka združljivost: Podpira številne igre DirectX, Vulkan in OpenGL, tudi klasične."},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "Popoln nadzor: Lastne prednastavitve, sprotni monitor zmogljivosti ter popolno upravljanje s tipkovnico, miško in igralnim ploščkom."},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "Začetek: Priporočamo uravnoteženo prednastavitev. Funkcije lahko prilagodite kadar koli ali preberete uporabniški priročnik."},
+    {"Open User Guide", "Odpri uporabniški priročnik"},
     {"Monitor shortcut: %s or %s.", "Bližnjica monitorja: %s ali %s."},
     {"Monitor shortcut: %s.", "Bližnjica monitorja: %s."},
     {"Set a monitor shortcut in General.", "Nastavite bližnjico monitorja v Splošno."},

@@ -2565,6 +2565,23 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(has_welcome_text(feature), "the welcome submits each of the seven approved feature descriptions");
       }
       check(has_welcome_text(ui::text::kWelcomeStart), "the welcome includes the Balanced recommendation and User Guide");
+      // The real link dispatches the official Wiki URL off the render thread.
+      // Replace the existing shell endpoint, never open a browser from a test.
+      namespace dialogs = renodx::addons::dlss5::presets::dialogs;
+      static std::atomic_int guide_open{0};
+      guide_open = 0;
+      const auto previous_shell = dialogs::internal::shell_execute;
+      dialogs::internal::shell_execute = +[](HWND, LPCWSTR verb, LPCWSTR target, LPCWSTR, LPCWSTR, INT) -> HINSTANCE {
+        guide_open = verb && std::wstring_view(verb) == L"open" && target
+                && std::wstring_view(target) == L"https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide" ? 1 : -1;
+        return reinterpret_cast<HINSTANCE>(33);
+      };
+      click(find("welcome_user_guide"));
+      const auto guide_deadline = GetTickCount64() + 5000;
+      while (guide_open.load() == 0 && GetTickCount64() < guide_deadline) Sleep(1);
+      dialogs::internal::shell_execute = previous_shell;
+      check(guide_open.load() == 1 && !runtime::ReadWelcomeCompletion(),
+            "actual User Guide link opens the official Wiki without dismissing the welcome");
       click(find("welcome_done"));
       frame(); frame();
       check(runtime::ui_welcomed.load() && runtime::ReadWelcomeCompletion(),
