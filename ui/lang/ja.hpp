@@ -3123,7 +3123,7 @@ inline constexpr Translation kJa[] = {
     {"Frame Generation (FG): Increases the displayed frame rate while balancing smoothness and latency.", "フレーム生成（FG）：滑らかさと遅延のバランスを保ち、表示フレームレートを高めます。"},
     {"Scene Feed: Automatically identifies game rendering data and uses the shared knowledge base to improve visuals and compatibility.", "Scene Feed：ゲームのレンダリングデータを自動認識し、共有知識ベースで画質と互換性を向上します。"},
     {"SDR to HDR: Brings richer brightness and colours to SDR games.", "SDR から HDR：SDR ゲームの明暗と色彩をより豊かにします。"},
-    {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "幅広い互換性：名作を含む多くの DirectX、Vulkan、OpenGL ゲームに対応します。"},
+    {"Cross-API compatibility: DirectX, Vulkan and OpenGL, plus DirectDraw and Glide games through compatibility layers, spanning 32-bit and 64-bit titles from 1990s classics to modern games.", "クロス API 互換性：DirectX、Vulkan、OpenGL、および互換レイヤー経由の DirectDraw、Glide に対応。1990年代の名作から現代のタイトルまで、32 ビット・64 ビットのゲームをカバーします。"},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "自由な操作：カスタムプリセット、リアルタイム性能モニター、キーボード・マウス・コントローラーの完全対応。"},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "はじめに：バランス重視のプリセットがおすすめです。各機能はいつでも調整でき、詳細はユーザーガイドで確認できます。"},
     {"Open User Guide", "ユーザーガイドを開く"},

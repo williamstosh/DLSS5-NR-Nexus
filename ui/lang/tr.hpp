@@ -3123,7 +3123,7 @@ inline constexpr Translation kTr[] = {
     {"Frame Generation (FG): Increases the displayed frame rate while balancing smoothness and latency.", "Kare oluşturma (FG): Akıcılık ile gecikmeyi dengeleyerek görüntülenen kare hızını artırır."},
     {"Scene Feed: Automatically identifies game rendering data and uses the shared knowledge base to improve visuals and compatibility.", "Scene Feed: Oyun işleme verilerini otomatik tanır ve görüntü ile uyumluluğu iyileştirmek için ortak bilgi tabanını kullanır."},
     {"SDR to HDR: Brings richer brightness and colours to SDR games.", "SDR'den HDR'ye: SDR oyunlarına daha zengin parlaklık ve renkler kazandırır."},
-    {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "Geniş uyumluluk: Klasikler dahil birçok DirectX, Vulkan ve OpenGL oyununu destekler."},
+    {"Cross-API compatibility: DirectX, Vulkan and OpenGL, plus DirectDraw and Glide games through compatibility layers, spanning 32-bit and 64-bit titles from 1990s classics to modern games.", "API'ler arası uyumluluk: DirectX, Vulkan ve OpenGL'in yanı sıra uyumluluk katmanları üzerinden DirectDraw ve Glide; 1990'ların klasiklerinden modern 32 ve 64 bit oyunlara kadar."},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "Tam kontrol: Özel ön ayarlar, gerçek zamanlı performans monitörü ve tam klavye, fare ve kontrolcü desteği."},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "Başlangıç: Dengeli ön ayarı öneririz. İşlevleri istediğiniz zaman ayarlayın veya daha fazla bilgi için kullanıcı kılavuzunu açın."},
     {"Open User Guide", "Kullanıcı kılavuzunu aç"},

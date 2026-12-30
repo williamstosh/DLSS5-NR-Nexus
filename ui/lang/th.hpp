@@ -3123,7 +3123,7 @@ inline constexpr Translation kTh[] = {
     {"Frame Generation (FG): Increases the displayed frame rate while balancing smoothness and latency.", "การสร้างเฟรม (FG): เพิ่มอัตราเฟรมที่แสดงผล โดยคำนึงถึงความลื่นไหลและความหน่วง"},
     {"Scene Feed: Automatically identifies game rendering data and uses the shared knowledge base to improve visuals and compatibility.", "Scene Feed: ตรวจจับข้อมูลการเรนเดอร์เกมโดยอัตโนมัติ และใช้ฐานความรู้ร่วมเพื่อปรับปรุงภาพและความเข้ากันได้"},
     {"SDR to HDR: Brings richer brightness and colours to SDR games.", "SDR เป็น HDR: เพิ่มช่วงความสว่างและสีสันให้เกม SDR"},
-    {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "รองรับเกมหลากหลาย: รองรับเกม DirectX, Vulkan และ OpenGL มากมาย รวมถึงเกมคลาสสิก"},
+    {"Cross-API compatibility: DirectX, Vulkan and OpenGL, plus DirectDraw and Glide games through compatibility layers, spanning 32-bit and 64-bit titles from 1990s classics to modern games.", "รองรับหลาย API: DirectX, Vulkan และ OpenGL รวมถึง DirectDraw และ Glide ผ่านเลเยอร์ความเข้ากันได้ สำหรับเกม 32 บิตและ 64 บิต ตั้งแต่เกมคลาสสิกยุค 1990 จนถึงเกมสมัยใหม่"},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "ควบคุมได้เต็มที่: พรีเซ็ตที่ปรับแต่งได้ จอวัดประสิทธิภาพแบบเรียลไทม์ และรองรับคีย์บอร์ด เมาส์ และคอนโทรลเลอร์"},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "เริ่มต้นใช้งาน: แนะนำพรีเซ็ตสมดุล ปรับคุณสมบัติได้ทุกเมื่อ หรือเปิดคู่มือผู้ใช้เพื่อเรียนรู้เพิ่มเติม"},
     {"Open User Guide", "เปิดคู่มือผู้ใช้"},

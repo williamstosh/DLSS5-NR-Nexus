@@ -3133,7 +3133,7 @@ inline constexpr Translation kZhHans[] = {
     {"Frame Generation (FG): Increases the displayed frame rate while balancing smoothness and latency.", "帧生成：提高显示帧率，兼顾流畅度和延迟。"},
     {"Scene Feed: Automatically identifies game rendering data and uses the shared knowledge base to improve visuals and compatibility.", "场景感知：自动识别游戏渲染数据，利用共享知识库改善画面效果和兼容性。"},
     {"SDR to HDR: Brings richer brightness and colours to SDR games.", "SDR 转 HDR：为 SDR 游戏带来更丰富的亮度和色彩。"},
-    {"Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.", "广泛兼容：支持多种 DirectX、Vulkan 和 OpenGL 游戏，包括许多经典游戏。"},
+    {"Cross-API compatibility: DirectX, Vulkan and OpenGL, plus DirectDraw and Glide games through compatibility layers, spanning 32-bit and 64-bit titles from 1990s classics to modern games.", "跨 API 兼容：支持 DirectX、Vulkan、OpenGL，以及通过兼容层运行的 DirectDraw 和 Glide 游戏，涵盖 32 位与 64 位，从 1990 年代经典到现代大作。"},
     {"Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.", "自由掌控：自定义方案、实时性能监视器，以及完整的键鼠和手柄操作。"},
     {"Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.", "开始体验：推荐从「均衡」方案开始。你可以随时调整各项功能，或打开使用指南了解更多。"},
     {"Open User Guide", "打开使用指南"},
