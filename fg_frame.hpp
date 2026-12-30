@@ -83,6 +83,12 @@ struct FrameInput {
   // Borrowed from this frame's SDK tag command list when it exposes a native device.
   ID3D12Device* native_tag_recording_device = nullptr;
   bool position_jitter_known = false;
+  // XeFG tags may use independent rasters. Older callers supply one guide extent.
+  uint32_t depth_width = 0;
+  uint32_t depth_height = 0;
+
+  uint32_t DepthWidth() const noexcept { return depth_width != 0 ? depth_width : guide_width; }
+  uint32_t DepthHeight() const noexcept { return depth_height != 0 ? depth_height : guide_height; }
 };
 
 using Service = Result (*)(const FrameInput&) noexcept;

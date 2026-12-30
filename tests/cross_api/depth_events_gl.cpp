@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "gl_api.hpp"
 
@@ -215,12 +216,20 @@ void CheckEvidence() {
   f.Start();
   p.Clear(TEXTURE, state, .5f);
   p.Draw(state);
-  f.Reject("noncanonical clear");
+  const auto inferred = p.Seal(f.scope);
+  Check(inferred.generation && !inferred.reversed, "a depth-writing comparison supplies missing clear direction");
   for (auto op : {GL_EQUAL, GL_NOTEQUAL, GL_ALWAYS, GL_GREATER, GL_GEQUAL}) {
     f.Start();
     p.Clear(TEXTURE, state, 1);
     p.Draw(state);
     p.Draw(State(TEXTURE, op));
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto& r = p.observed;
+    const bool opposite = op == GL_GREATER || op == GL_GEQUAL;
+    Check(!std::strcmp(r.reject, opposite ? "direction" : "comparison") && r.expected == 1
+              && r.comparison == static_cast<GLenum>(op) && r.clears == 1 && r.writes == 1,
+          "comparison failure retains the first whole draw and opening direction");
+#endif
     f.Reject("untrusted or inconsistent depth comparison");
   }
   f.Start();
@@ -232,6 +241,10 @@ void CheckEvidence() {
   p.Clear(TEXTURE, state, 1);
   p.Draw(state);
   p.Clear(TEXTURE, state, 1);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(!std::strcmp(p.observed.reject, "late_clear") && p.observed.clears == 2 && p.observed.writes == 1,
+        "late clear after a whole draw");
+#endif
   f.Reject("late clear");
   f.Start();
   p.Clear(TEXTURE, State(BUFFER), 1);
@@ -401,10 +414,56 @@ void CheckHostHandles() {
   Check(!depth::NativeEquals(rc, 0x20000), "foreign WGL context");
 }
 
+void CheckCopyCallbacks() {
+  Fixture f;
+  const auto device = reinterpret_cast<api::device*>(&f.keys[6]);
+  auto& owner = d::devices.emplace(device, d::Device{}).first->second;
+  owner.Queue(f.scope.queue, f.scope.list);
+  owner.Chain(f.scope.chain, true);
+  owner.pick.Init(TEXTURE, Desc(TEXTURE));
+  auto* foreign = reinterpret_cast<api::command_list*>(&f.keys[7]);
+  const auto callbacks = [](api::command_list* list, unsigned kind) {
+    const api::resource dst{TEXTURE};
+    switch (kind) {
+      case 0: return d::Copy(list, {}, dst);
+      case 1: return d::Region(list, {}, 0, nullptr, dst, 0, nullptr, api::filter_mode::min_mag_mip_point);
+      case 2: return d::Resolve(list, {}, 0, nullptr, dst, 0, 0, 0, 0, api::format::unknown);
+      case 3: return d::BufferUpload(list, {}, 0, 0, 0, dst, 0, nullptr);
+      default: std::abort();
+    }
+  };
+  d::Refresh();
+  Check(!d::observing.load(), "cold copy events have no GL owner");
+  for (unsigned kind = 0; kind < 4; ++kind) {
+    Check(!callbacks(nullptr, kind) && !callbacks(foreign, kind) && !callbacks(f.scope.list, kind),
+          "inactive copy events do not touch the callback identity");
+  }
+  owner.pick.Seal(f.scope);
+  d::Refresh();
+  for (unsigned kind = 0; kind < 4; ++kind) {
+    Check(owner.pick.Request(f.scope), "registered GL observer");
+    d::Refresh();
+    owner.pick.Clear(TEXTURE, State(), 1);
+    Check(owner.pick.Draw(State()), "GL depth chosen");
+    Check(!callbacks(nullptr, kind) && !callbacks(foreign, kind), "foreign events stay transparent");
+    Check(owner.pick.Seal(f.scope).kind == depth::Kind::TEXTURE_2D_D24S8,
+          "foreign copies do not retire valid GL depth");
+    Check(owner.pick.Request(f.scope), "next registered GL interval");
+    d::Refresh();
+    owner.pick.Clear(TEXTURE, State(), 1);
+    Check(owner.pick.Draw(State()), "GL depth chosen again");
+    Check(!callbacks(f.scope.list, kind), "the game copy always runs");
+    Check(owner.pick.Seal(f.scope).kind == depth::Kind::NONE, "a real GL copy still retires the written depth");
+  }
+  d::devices.clear();
+  d::Refresh();
+}
+
 void CheckNative() {
   Fixture f;
   f.scope.thread = GetCurrentThreadId();
-  const d::Native native{mock::Attachment, mock::Status, mock::Read, f.scope.context, true};
+  f.pick.Seal(f.scope);
+  const d::Native native{mock::Attachment, mock::Status, mock::Read, f.scope.context};
   auto& gl = mock::state;
   gl.rc = f.scope.context;
   gl.read = gl.dc = f.scope.dc;
@@ -419,7 +478,7 @@ void CheckNative() {
   Check(read().handle == BUFFER && read(true).whole, "renderbuffer class");
   gl.fbo = 0;
   Check(read().handle == DEFAULT && read(true).whole, "implicit back depth");
-  for (int mode = 0; mode < 12; ++mode) {
+  for (int mode = 0; mode < 13; ++mode) {
     gl = original;
     switch (mode) {
       case 0: gl.test = false; break;
@@ -430,13 +489,56 @@ void CheckNative() {
       case 5: gl.layered = 1; break;
       case 6: gl.scissor = true; --gl.rect[2]; break;
       case 7: gl.viewport[1] = .5f; break;
-      case 8: gl.range[1] = .98; break;
+      case 8: gl.range[1] = .0625; break;
       case 9: gl.origin = 0x8CA2; break;
       case 10: gl.clip = 0x935F; break;
       case 11: gl.type = GL_NONE; break;
+      case 12: gl.range[0] = 1; gl.range[1] = 0; break;
     }
-    Check(!read().whole, "unsupported draw state");
-    const bool clear_ok = mode == 0 || mode == 3 || (mode >= 7 && mode <= 10);
+    const auto draw = read();
+    const bool whole = mode == 9 || mode == 10 || mode == 12;
+    Check(draw.whole == whole, "draw coverage is independent of the clip convention");
+    if (whole) {
+      f.Start();
+      f.pick.Clear(TEXTURE, State(), 1.f);
+      Check(f.pick.Draw(draw) && f.pick.Seal(f.scope).kind == depth::Kind::TEXTURE_2D_D24S8,
+            "stored device Z survives origin, clip depth and reversed range");
+    } else if (mode >= 6 && mode <= 8) {
+      Check(draw.local_write, "local write on the same depth surface");
+      f.Start();
+      f.pick.Clear(TEXTURE, State(), 1.f);
+      Check(f.pick.Draw(State()) && !f.pick.Draw(draw), "local draw reuses the scene");
+      Check(f.pick.Seal(f.scope).kind == depth::Kind::TEXTURE_2D_D24S8, "device depth survives local writes");
+      f.Start();
+      f.pick.Clear(TEXTURE, State(), 1.f);
+      Check(!f.pick.Draw(draw), "local draw does not claim the full scene");
+      f.pick.Clear(DEFAULT, State(DEFAULT), 1.f);
+      Check(f.pick.Draw(State(DEFAULT)) && f.pick.Seal(f.scope).kind == depth::Kind::DEFAULT_D24S8,
+            "local offscreen draw does not veto the scene");
+      f.Start();
+      f.pick.Clear(TEXTURE, State(), 1.f);
+      f.pick.Draw(State());
+      auto opposite = draw;
+      opposite.comparison = GL_GEQUAL;
+      f.pick.Draw(opposite);
+      f.Reject("opposite depth comparison on the same image");
+    } else if (mode == 4 || mode == 5) {
+      f.Start();
+      f.pick.Clear(TEXTURE, State(), 1.f);
+      Check(f.pick.Draw(State()) && !f.pick.Draw(draw), "incomplete draw after a whole draw");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      f.pick.Reject("later");
+      const auto& r = f.pick.observed;
+      Check(!std::strcmp(r.reject, "partial_draw") && !std::strcmp(r.limit.kind, "subresource")
+                && r.handle == TEXTURE && r.fbo == 3 && r.comparison == GL_LESS && r.expected == 1
+                && r.writes == 1 && r.clears == 1, "first rejected draw preserved");
+#endif
+      f.Reject("partial draw still rejects the frame");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Check(!f.pick.observed.writes && !std::strcmp(f.pick.observed.reject, "none"), "seal resets the frame evidence");
+#endif
+    }
+    const bool clear_ok = mode == 0 || mode == 3 || (mode >= 7 && mode <= 10) || mode == 12;
     Check(read(true).whole == clear_ok, "state that applies to clears");
   }
   gl = original;
@@ -478,6 +580,7 @@ int main() {
   CheckIdentity();
   CheckScope();
   CheckHostHandles();
+  CheckCopyCallbacks();
   CheckNative();
   std::printf("PASS case=depth-events-gl evidence=CPU+MOCK bits=%zu dev=%d\n", sizeof(void*) * 8,
 #if defined(NR_NEXUS_DEV_CONTROL)

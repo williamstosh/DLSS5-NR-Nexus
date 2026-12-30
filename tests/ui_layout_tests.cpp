@@ -21,10 +21,19 @@
 #include "runtime_monitor_cases.hpp"
 #include "monitor_history_cases.hpp"
 #include "monitor_hud_cases.hpp"
+#include "monitor_layout_cases.hpp"
+#include "monitor_layout_editor_cases.hpp"
+#include "monitor_layout_storage_cases.hpp"
 #include "notice_position_cases.hpp"
 #include "frame_metrics_cases.hpp"
 
 namespace ui = renodx::addons::dlss5::ui;
+static_assert(ui::menu_navigation::PageAt(ui::menu_navigation::PagePosition(ui::menu_navigation::Page::GENERAL)) == ui::menu_navigation::Page::GENERAL);
+static_assert(ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::GENERAL) == ui::menu_navigation::kResetGeneral);
+static_assert(!ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::DIAGNOSTICS));
+static_assert(!ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::OVERVIEW));
+static_assert(ui::menu_navigation::kPageOrder.size() == 6);
+static_assert(ui::menu_navigation::PagePosition(ui::menu_navigation::Page::UPSCALING) == 2);
 
 int main() {
   IMGUI_CHECKVERSION();
@@ -67,8 +76,12 @@ int main() {
   const ui::ThemeId expected_ids[] = {ui::ThemeId::CYBER_NEON, ui::ThemeId::NEXUS_DARK,
                                     ui::ThemeId::FLUENT_LIGHT, ui::ThemeId::MIDNIGHT_OLED,
                                     ui::ThemeId::NEON_VIOLET, ui::ThemeId::TACTICAL_AMBER,
-                                    ui::ThemeId::AURORA_GLASS};
-  check(ui::kThemes.size() == 7, "seven public themes are available");
+                                    ui::ThemeId::AURORA_GLASS, ui::ThemeId::OBSIDIAN};
+  check(ui::kThemes.size() == 8, "eight public themes are available");
+  check(static_cast<unsigned>(ui::ThemeId::CYBER_NEON)==0 && static_cast<unsigned>(ui::ThemeId::AURORA_GLASS)==6
+            && static_cast<unsigned>(ui::ThemeId::CANDIDATE_NEON_VIOLET)==7
+            && static_cast<unsigned>(ui::ThemeId::CANDIDATE_AURORA_GLASS)==11,
+        "adding Obsidian retains the original public and historical candidate IDs");
   for (size_t index = 0; index < ui::kThemes.size(); ++index) {
     const auto& palette = ui::kThemes[index];
     check(palette.id == expected_ids[index], "theme IDs retain their public order");
@@ -90,6 +103,19 @@ int main() {
     }
     check(contrast(palette.text_primary, palette.node_selected) >= 4.5f,
           "selected processing node retains readable text");
+    check(palette.control_rounding == ui::tokens::kRadiusControl
+          && palette.card_rounding == ui::tokens::kRadiusCard
+          && palette.row_gap == ui::tokens::kRowGap,
+          "the eight public themes share geometry");
+    for (float game_luma : {0.f, 1.f}) {
+      const float alpha = palette.bg_window.w;
+      const ImVec4 composite(palette.bg_window.x * alpha + game_luma * (1.f - alpha),
+                             palette.bg_window.y * alpha + game_luma * (1.f - alpha),
+                             palette.bg_window.z * alpha + game_luma * (1.f - alpha), 1.f);
+      check(contrast(palette.text_primary, composite) >= 4.5f
+            && contrast(palette.text_secondary, composite) >= 4.5f,
+            "the translucent base retains both text roles over black and white");
+    }
     for (const ImVec4 background : {palette.bg_window, palette.bg_card}) {
       check(contrast(palette.MetricValueColor(), background) >= 4.5f,
             "theme-tinted monitor digits retain normal-text contrast on panels and cards");
@@ -125,6 +151,10 @@ int main() {
                 && ImGui::GetStyle().Colors[ImGuiCol_FrameBgActive].y == palette.bg_control_active.y
                 && ImGui::GetStyle().Colors[ImGuiCol_FrameBgActive].z == palette.bg_control_active.z,
             "active frame uses its own palette token");
+      check(std::memcmp(&ImGui::GetStyle().Colors[ImGuiCol_TitleBg], &palette.bg_control, sizeof(ImVec4)) == 0
+                && std::memcmp(&ImGui::GetStyle().Colors[ImGuiCol_TitleBgActive], &palette.bg_control_hover, sizeof(ImVec4)) == 0
+                && std::memcmp(&ImGui::GetStyle().Colors[ImGuiCol_TitleBgCollapsed], &palette.bg_control, sizeof(ImVec4)) == 0,
+            "floating and monitor title chrome uses the same public theme tokens");
       const float alpha = ImGui::GetStyle().Alpha;
       ImGui::BeginDisabled();
       check(ImGui::GetStyle().Alpha < alpha && context.DisabledStackSize > 0,
@@ -275,13 +305,13 @@ int main() {
             ImGui::BeginDisabled(state == 5);
             auto* draw = ImGui::GetWindowDrawList();
             const int first_vertex = draw->VtxBuffer.Size;
-            ui::ProfileSlotButton("##slot", "Slot", ImVec2(180.f, 0.f), selected);
+            ui::ProfileSlotButton("##slot", "Slot", ImVec2(180.f, 0.f), selected, true);
             const auto center = ImVec2((ImGui::GetItemRectMin().x + ImGui::GetItemRectMax().x) * 0.5f,
                                         (ImGui::GetItemRectMin().y + ImGui::GetItemRectMax().y) * 0.5f);
             const bool hovered = ImGui::IsItemHovered();
             const bool held = ImGui::IsItemActive() && hovered;
-            const ImU32 text = ImGui::GetColorU32(selected ? palette.on_accent : palette.text_primary);
-            const ImVec4 background = (selected ? (held ? palette.accent_active : hovered ? palette.accent_hover : palette.accent)
+            const ImU32 text = ImGui::GetColorU32(palette.text_primary);
+            const ImVec4 background = (selected ? (held ? palette.node_selected : palette.SelectedSurface())
                                                 : (held ? palette.bg_control_active : hovered ? palette.bg_control_hover : palette.bg_control));
             bool has_text = false, has_background = false;
             for (int vertex = first_vertex; vertex < draw->VtxBuffer.Size; ++vertex) {
@@ -295,6 +325,11 @@ int main() {
               if (state == 1 || state == 2 || state == 3) check(hovered, "slot hover test reaches the real button");
               if (state == 2) check(held, "slot active test holds the real button");
               if (state == 4) check(ImGui::IsItemFocused(), "slot accepts keyboard focus");
+              const float official_height = ImGui::GetItemRectSize().y;
+              ui::ProfileSlotButton("##custom", "Custom", ImVec2(180.f, 0.f), false);
+              check(official_height >= ImGui::GetItemRectSize().y * 1.30f,
+                    "official presets have a larger real hit region than custom slots");
+
             }
             ImGui::EndDisabled();
             if (state == 1 || state == 2 || state == 3) io.AddMousePosEvent(center.x, center.y);
@@ -309,6 +344,139 @@ int main() {
   }
   io.AddMouseButtonEvent(0, false);
   io.AddMousePosEvent(-100.f, -100.f);
+  // Movement is cosmetic: time-based, reversible, and explicitly retired.
+  ui::SetInteractionMotionAllowed(true);
+  ui::ResetInteractionMotion();
+  constexpr ImGuiID motion_id = 1234u;
+  const auto motion = [&](bool before, bool target, bool pressed, int tick, double time) {
+    return ui::SwitchVisualPosition(motion_id, before, target, pressed, tick, time);
+  };
+  check(motion(false, true, true, 10, 1.) == 0.f, "switch begins from its previous value");
+  check(std::abs(motion(true, true, false, 11, 1.06) - .5f) < .001f,
+        "switch transition follows elapsed time, not frame count");
+  check(std::abs(motion(true, false, true, 11, 1.06) - .5f) < .001f,
+        "reversing a live switch continues from its visible position");
+  check(std::abs(motion(false, false, false, 12, 1.12) - .25f) < .001f,
+        "reversed animation converges without a position jump");
+  check(motion(false, false, false, 13, 1.22) == 0.f && ui::switch_motion.empty(),
+        "completed animations leave no retained entry");
+  motion(false, true, true, 20, 2.);
+  ui::PruneInteractionMotion(22);
+  check(ui::switch_motion.empty(), "hidden controls retire their motion state within visible frames");
+  ui::SetInteractionMotionAllowed(false);
+  check(motion(false, true, true, 30, 3.) == 1.f && ui::switch_motion.empty(),
+        "reduced motion makes cosmetic transitions immediate");
+  ui::SetInteractionMotionAllowed(true);
+  motion(false, true, true, 31, 3.1);
+  ui::ResetInteractionMotion();
+  check(ui::switch_motion.empty(), "menu closure releases every transition");
+  const auto tab = [&](int selected, float x, float y, int frame, double time) {
+    return ui::NavigationVisualLine(1234u, 3, 300.f, 44.f, selected,
+        {.x = x, .y = y, .width = 80.f}, frame, time);
+  };
+  check(tab(0, 0.f, 44.f, 1, 4.).x == 0.f, "first tab has its immediate underline");
+  check(tab(1, 100.f, 44.f, 2, 4.01).x == 0.f,
+        "selection indicator starts at the old underline, not the new hit target");
+  check(std::abs(tab(1, 100.f, 44.f, 3, 4.07).x - 50.f) < .001f,
+        "tab underline slides in actual elapsed time");
+  check(std::abs(tab(0, 0.f, 44.f, 3, 4.07).x - 50.f) < .001f,
+        "a quick reversal resumes from the visible indicator");
+  check(tab(0, 0.f, 44.f, 4, 4.20).x == 0.f && !ui::tab_motion.animating,
+        "tab underline settles without extra motion work");
+  const auto wrap = tab(4, 100.f, 90.f, 5, 4.21);
+  check(wrap.x == 100.f && wrap.y == 90.f && wrap.alpha == 0.f,
+        "moving across narrow rows has a destination fade instead of a diagonal path");
+  check(std::abs(tab(4, 100.f, 90.f, 6, 4.27).alpha - .5f) < .001f,
+        "cross-row indicator fades during the short transition");
+  check(tab(4, 100.f, 90.f, 7, 4.34).alpha == 1.f && !ui::tab_motion.animating,
+        "cross-row indicator settles at full contrast");
+  namespace pad = ui::controller;
+  check(pad::FocusFeedbackOpacity(100u, 1, 5.) == 1.f
+            && std::abs(pad::FocusFeedbackOpacity(100u, 2, 5.06) - .5f) < .001f
+            && pad::FocusFeedbackOpacity(100u, 3, 5.13) == 0.f
+            && !pad::focus_feedback.animating,
+        "native focus feedback appears immediately and retires after 120ms");
+  check(pad::FocusFeedbackOpacity(101u, 4, 5.14) == 1.f,
+        "the next real native focus starts a fresh peripheral tick");
+  ui::SetInteractionMotionAllowed(false);
+  check(tab(1, 100.f, 44.f, 8, 5.15).x == 100.f
+            && pad::FocusFeedbackOpacity(102u, 5, 5.15) == 0.f
+            && ui::tab_motion.owner == 0 && !pad::focus_feedback.animating,
+        "the existing reduced-motion preference disables tabs, focus and switches");
+  ui::SetInteractionMotionAllowed(true);
+  ui::ResetInteractionMotion();
+  bool switch_value = false;
+  ImVec2 switch_center;
+  bool pressed = false;
+  for (int tick = 0; tick < 5; ++tick) {
+    if (tick > 0) io.AddMousePosEvent(switch_center.x, switch_center.y);
+    if (tick == 2) io.AddMouseButtonEvent(0, true);
+    if (tick == 3) io.AddMouseButtonEvent(0, false);
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0.f, 0.f));
+    ImGui::SetNextWindowSize(ImVec2(500.f, 250.f));
+    ImGui::Begin("actual animated switch", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar);
+    {
+      ui::StyleScope theme;
+      ui::PushPanelTheme(theme);
+      const bool changed = ui::Switch("##animated", &switch_value);
+      const auto lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+      switch_center = ImVec2((lo.x + hi.x) * .5f, (lo.y + hi.y) * .5f);
+      if (changed) {
+        pressed = true;
+        check(switch_value && ui::switch_motion.contains(ImGui::GetItemID()),
+              "the native switch updates actual value on the input frame, while its thumb animates");
+      }
+      check(std::abs(hi.y - lo.y - ImGui::GetFrameHeight()) <= 1.f, "animation never changes the real hit region");
+    }
+    ImGui::End();
+    ImGui::Render();
+  }
+  check(pressed && switch_value, "the actual widget accepts the synthetic click");
+  ui::ResetInteractionMotion();
+  io.AddMousePosEvent(-100.f, -100.f);
+
+  // Exercise the actual Overview metrics with distinct receipt sources and missing data.
+  ui::SetTheme(ui::ThemeId::NEON_VIOLET);
+  ui::SelectLanguage(0);
+  for (float panel_width : {220.f, 450.f, 1000.f}) {
+    ImGui::GetStyle().FontSizeBase = 20.f;
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0.f, 0.f));
+    ImGui::SetNextWindowSize(ImVec2(panel_width, 800.f));
+    ImGui::Begin("overview metrics receipt", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar);
+    {
+      ui::StyleScope theme;
+      ui::PushPanelTheme(theme);
+      ui::StatusSummaryFields fields;
+      fields.fps_label = "Submitted FPS";
+      fields.fps = "116";
+      fields.base = "39";
+      fields.fg = "3x";
+      fields.pcl = "—";
+      ImGui::LogToBuffer();
+      const float available = ImGui::GetContentRegionAvail().x;
+      ui::DrawOverviewMetrics(fields, available);
+      ui::SectionCaption("Core features", nullptr, false, true);
+      ui::OverviewWarningBadge(2);
+      const std::string output = ImGui::GetCurrentContext()->LogBuffer.c_str();
+      ImGui::LogFinish();
+      check(output.find("Submitted FPS") != std::string::npos
+                && output.find("116") != std::string::npos && output.find("39") == std::string::npos
+                && output.find("FG multiplier") != std::string::npos && output.find("×") != std::string::npos
+                && output.find("Latency (PCL)") != std::string::npos
+                && output.find("—") != std::string::npos && output.find("Displayed output FPS") == std::string::npos,
+            "Overview uses actual receipt source and multiplier, not base FPS or fabricated display FPS/PCL");
+      check(ImGui::GetItemID() == ImGui::GetID("###status_warnings"), "real compact warning is the separate heading action");
+      const auto* window = ImGui::GetCurrentWindow();
+      check(window->DC.CursorMaxPos.x <= window->WorkRect.Max.x + 1.f, "Overview metrics remain within available width");
+      // The Overview submits its next core feature after the badge. Model that item
+      // before ending this isolated fixture, without changing the badge hit target.
+      ImGui::Dummy(ImVec2(0.f, 0.f));
+    }
+    ImGui::End();
+    ImGui::Render();
+  }
   const auto frame = [&](const ui::StatusCard& card, float panel_width, float font,
                          unsigned warnings, bool summary, bool popup) {
     ImGui::GetStyle().FontSizeBase = font;
@@ -466,6 +634,9 @@ int main() {
   RunFrameMetricsCases(check);
   RunNoticePositionCases(check);
   RunMonitorHudCases(check);
+  RunMonitorLayoutCases(check);
+  RunMonitorLayoutEditorCases(check);
+  RunMonitorLayoutStorageCases(check);
   std::printf("summary scenarios=%u languages=%d max_delta_y=%.3f px checks=%u failures=%u\n",
               scenarios, ui::kLanguageCount, max_delta, checks, failures);
   ImGui::DestroyContext();

@@ -1,5 +1,6 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
-#include "../../bridge/depth_convert_dx11.hpp"
+#include "../../bridge/depth_send_dx11.hpp"
+#include "../../bridge/depth_send_dx12.hpp"
 
 #include <d3d11sdklayers.h>
 #include <d3d12sdklayers.h>
@@ -346,13 +347,335 @@ void RejectInvalid(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Tex
   }
 }
 
-void Gpu(bool hardware, UINT vendor, bool debug) {
+// A local recipient exercises the actual duplicated NT handle. Only the
+// producer and recipient processes are collapsed into this test executable.
+void SharedDepth12(d3d12_test::Gpu& gpu) {
+  namespace bridge = renodx::addons::dlss5::bridge;
+  bridge::Channel channel;
+  auto* address = MapViewOfFile(channel.mapping.get(), FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, sizeof(bridge::Session));
+  Check(address != nullptr, "map DX12 producer session");
+  channel.session.reset(::new (address) bridge::Session{});
+  auto& route = channel.session->route;
+  route.api = bridge::Api::D3D12;
+  route.depth_enabled = 1;
+  route.width = WIDTH;
+  route.height = HEIGHT;
+  channel.depth_recipient.store(GetCurrentProcess());
+  bridge::ScenePlaneExports planes;
+  bridge::DepthSend12 writer;
+  const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
+  ComPtr<ID3D12DescriptorHeap> views;
+  Require(gpu.device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&views)), "DX12 depth views");
+  const auto dsv = views->GetCPUDescriptorHandleForHeapStart();
+
+  // Copy both planes explicitly. The D24 stencil subresource is a separate
+  // byte plane, not the high byte of the depth readback's typeless footprint.
+  const auto snapshot = [&](ID3D12Resource* image, bool stencil, D3D12_RESOURCE_STATES initial) {
+    const auto desc = image->GetDesc();
+    std::array<d3d12_test::TextureTransfer, 2> result;
+    gpu.Transition(image, initial, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    for (UINT plane = 0; plane < (stencil ? 2u : 1u); ++plane) {
+      auto& copy = result[plane];
+      gpu.device->GetCopyableFootprints(&desc, plane, 1, 0, &copy.footprint, &copy.rows, &copy.row_bytes,
+                                        &copy.allocation_bytes);
+      Check(copy.rows == HEIGHT && copy.row_bytes == WIDTH * (plane ? 1u : 4u), "DX12 source plane footprint");
+      copy.readback = gpu.Buffer(copy.allocation_bytes, D3D12_HEAP_TYPE_READBACK);
+      const D3D12_TEXTURE_COPY_LOCATION src{.pResource = image,
+          .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = plane};
+      const D3D12_TEXTURE_COPY_LOCATION dst{.pResource = copy.readback.Get(),
+          .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = copy.footprint};
+      gpu.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    gpu.Transition(image, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    return result;
+  };
+
+  constexpr UINT SLOT = 1;
+  uint64_t generation = 0;
+  std::array<bridge::OwnedHandle, 2> recipients;
+  std::array<bridge::ScenePlaneExports, bridge::MOTION_FORMATS.size()> velocities;
+  bridge::OwnedHandle known_recipient;
+  ComPtr<ID3D12Resource> known_image;
+  for (const auto motion_format : bridge::MOTION_FORMATS) {
+    const bool full = motion_format == DXGI_FORMAT_R32G32_FLOAT;
+    const bool wide = motion_format == DXGI_FORMAT_R16G16B16A16_SNORM || motion_format == DXGI_FORMAT_R16G16B16A16_UNORM;
+    const bool packed_motion = !full && motion_format != DXGI_FORMAT_R16G16_FLOAT;
+    const bool depth_full = full || planes.FullPrecision();
+    const auto format = depth_full ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
+    const auto demand = full ? bridge::DepthDemand::FLOAT32 : bridge::DepthDemand::AUTO;
+    auto& recipient = recipients[depth_full ? 1 : 0];
+    ComPtr<ID3D12Resource> imported, imported_motion;
+    auto& motion_planes = velocities.at(bridge::MotionFormatIndex(motion_format));
+    bridge::OwnedHandle motion_recipient;
+    const auto typeless = wide ? DXGI_FORMAT_R16G16B16A16_TYPELESS
+                                 : full ? DXGI_FORMAT_R32G32_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS;
+    for (const bool reversed : {false, true}) {
+      const auto depth = reversed ? FORMATS[4] : FORMATS[0];  // R32/D32 or R24G8/D24S8
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = WIDTH, .Height = HEIGHT,
+          .DepthOrArraySize = 1, .MipLevels = 1, .Format = depth.source, .SampleDesc = {1, 0},
+          .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      ComPtr<ID3D12Resource> image;
+      Require(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                                   nullptr, IID_PPV_ARGS(&image)), "create borrowed depth");
+      const D3D12_DEPTH_STENCIL_VIEW_DESC view{.Format = depth.dsv, .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D};
+      gpu.device->CreateDepthStencilView(image.Get(), &view, dsv);
+      const auto flags = reversed ? D3D12_CLEAR_FLAG_DEPTH : D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
+      const auto z = reversed ? std::array{1.f, 1.f - FAR_DELTA, FAR_DELTA, 0.f} : std::array{0.f, 0.2f, 0.8f, 1.f};
+      for (UINT i = 0; i < 4; ++i) {
+        const D3D12_RECT rect{static_cast<LONG>(i * 3), 0, static_cast<LONG>(i == 3 ? WIDTH : (i + 1) * 3), HEIGHT};
+        const auto stencil = static_cast<uint8_t>(reversed ? 0u : 0x17u + i);
+        gpu.list->ClearDepthStencilView(dsv, flags, z[i], stencil, 1, &rect);
+      }
+      const auto before = snapshot(image.Get(), !reversed, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+      const bool concurrent = full && reversed;
+      const auto read_mask = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+      if (concurrent) {
+        gpu.Transition(image.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, read_mask);
+        gpu.Submit();
+      }
+      const auto frame = writer.Record(channel, planes, gpu.device.Get(), gpu.list.Get(), SLOT, demand,
+                                       image.Get(), ++generation, reversed);
+      Check(bridge::ValidDepth(route, frame) && frame.format == format && frame.reversed == static_cast<uint8_t>(reversed)
+                && frame.resource_generation == generation, "valid DX12 export for the actual source");
+      if (!recipient) recipient.reset(bridge::Inherited(frame.texture));
+      Check(planes.FullPrecision() == depth_full && (!depth_full || recipient != recipients[0]), "in-slot precision promotion");
+      Check(recipient.get() == bridge::Inherited(frame.texture), "slot reuses the shared plane across source changes");
+      d3d12_test::TextureTransfer parallel;
+      if (concurrent) {
+        // As in MFG Unlocker's readDepthTwice: order both readers after
+        // the draw, but never put a wait between the two SRV dispatches.
+        const D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE};
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> compute;
+        ComPtr<ID3D12Fence> done;
+        Require(gpu.device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)), "async queue");
+        Require(gpu.device->CreateCommandAllocator(queue_desc.Type, IID_PPV_ARGS(&allocator)), "async allocator");
+        Require(gpu.device->CreateCommandList(0, queue_desc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&compute)), "async list");
+        Require(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done)), "async fence");
+        const D3D12_RESOURCE_BARRIER wildcard{.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+        compute->ResourceBarrier(1, &wildcard);
+        const auto second = writer.Record(channel, planes, gpu.device.Get(), compute.Get(), 0, demand,
+                                          image.Get(), generation, reversed);
+        const bridge::OwnedHandle handle(bridge::Inherited(second.texture));
+        Check(bridge::ValidDepth(route, second) && second.texture != frame.texture, "independent async output");
+        Require(compute->Close(), "close async read");
+        Require(queue->Wait(gpu.fence.Get(), gpu.serial), "order async read after draw");
+        ID3D12CommandList* lists[]{compute.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        Require(queue->Signal(done.Get(), 1), "signal async read");
+        gpu.Submit();
+        Require(gpu.queue->Wait(done.Get(), 1), "join readers before changing source state");
+        auto* plane = planes.Get12(channel, gpu.device.Get(), 0, full).image;
+        parallel = gpu.CreateTextureTransfer(plane);
+        gpu.Transition(plane, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(plane, parallel);
+        gpu.Transition(plane, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        gpu.Transition(image.Get(), read_mask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        gpu.Submit();
+        writer.Release(0);
+      }
+      // The motion image uses the same color slot and can have a smaller row stride.
+      const UINT width = reversed ? WIDTH - 3 : WIDTH, height = reversed ? HEIGHT - 2 : HEIGHT;
+      const size_t pixel_bytes = (full || wide) ? 8 : 4;
+      std::vector<uint8_t> vectors(width * height * pixel_bytes);
+      for (UINT y = 0; y < height; ++y) {
+        for (UINT x = 0; x < width; ++x) {
+          const float u = x || y ? static_cast<float>(x + generation) / 256.f : 0.f;
+          const float v = x || y ? -static_cast<float>(y + generation) / 128.f : 0.f;
+          auto* pixel = vectors.data() + (y * width + x) * pixel_bytes;
+          if (packed_motion) {
+            const std::array<int16_t, 4> packed{static_cast<int16_t>(x),
+                                                static_cast<int16_t>(x || y ? -1 - static_cast<int>(y) : 0), -32768, 32767};
+            std::memcpy(pixel, packed.data(), pixel_bytes);
+          } else if (full) {
+            const std::array pair{u, v};
+            std::memcpy(pixel, pair.data(), pixel_bytes);
+          } else {
+            const std::array pair{XMConvertFloatToHalf(u), XMConvertFloatToHalf(v)};
+            std::memcpy(pixel, pair.data(), pixel_bytes);
+          }
+        }
+      }
+      auto motion = gpu.Texture(width, height, reversed ? motion_format : typeless, D3D12_RESOURCE_STATE_COPY_DEST);
+      auto borrowed = gpu.CreateTextureTransfer(motion.Get());
+      gpu.UploadTexture(motion.Get(), borrowed, vectors.data(), vectors.size(), width * pixel_bytes);
+      constexpr auto STATE = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, STATE);
+      const auto field = writer.RecordMotion(channel, motion_planes, gpu.device.Get(), gpu.list.Get(), SLOT,
+                                             motion.Get(), STATE, motion_format, width, height, generation + 10, generation + 20);
+      Check(bridge::ValidCandidate(route, field) && field.key == generation + 10 && field.reference == generation + 20
+                && field.width == width && field.height == height && field.format == motion_format
+                && field.texture != frame.texture, "independent motion and depth in a single DX12 slot");
+      if (!motion_recipient) motion_recipient.reset(bridge::Inherited(field.texture));
+      Check(motion_recipient.get() == bridge::Inherited(field.texture), "reuse same-format motion plane");
+      // Same production queue, slot and source as raw copy and depth.
+      // No audit is needed for a declared FSR scale and UV cancellation.
+      constexpr std::array<float, 2> scale{.5f, -.25f};
+      const std::array<float, 2> cancellation = reversed ? std::array<float, 2>{} : std::array{.03125f, -.0625f};
+      const bool yz = wide && !reversed;
+      const auto known = writer.RecordKnownMotion(channel, gpu.device.Get(), gpu.list.Get(), SLOT,
+          motion.Get(), STATE, motion_format, width, height, scale, cancellation, generation + 10, generation + 20, {}, yz);
+      Check(known && known != field.texture && known != frame.texture, "separate decoded UV handle");
+      if (!known_recipient) known_recipient.reset(bridge::Inherited(known));
+      Check(known_recipient.get() == bridge::Inherited(known), "normalized plane reuses the fence-protected slot");
+      // The debug layer verifies the writer restored the exact game state.
+      gpu.Transition(motion.Get(), STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(motion.Get(), borrowed);
+      gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, STATE);
+      const auto after = snapshot(image.Get(), !reversed, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      gpu.Submit();
+      // Submit retired the fixture's temporary references. The slot must
+      // still retain both borrowed images until its explicit Release below.
+      Check(image.Reset() != 0 && motion.Reset() != 0, "DX12 slot retains depth and motion independently");
+      Check(gpu.ReadTexture(borrowed) == vectors, "borrowed game motion unchanged");
+
+      if (!imported) Require(gpu.device->OpenSharedHandle(recipient.get(), IID_PPV_ARGS(&imported)), "open DX12 depth");
+      const auto output = imported->GetDesc();
+      Check(output.Width == WIDTH && output.Height == HEIGHT && output.Format == format
+                && !(output.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE), "imported DX12 plane layout");
+      if (!imported_motion) {
+        Require(gpu.device->OpenSharedHandle(motion_recipient.get(), IID_PPV_ARGS(&imported_motion)), "open DX12 motion");
+      }
+      const auto motion_desc = imported_motion->GetDesc();
+      Check(motion_desc.Width == WIDTH && motion_desc.Height == HEIGHT && motion_desc.Format == motion_format
+                && !(motion_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE), "imported DX12 motion layout");
+      const auto motion_transfer = gpu.CreateTextureTransfer(imported_motion.Get());
+      gpu.Transition(imported_motion.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(imported_motion.Get(), motion_transfer);
+      gpu.Transition(imported_motion.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      if (!known_image) Require(gpu.device->OpenSharedHandle(known_recipient.get(), IID_PPV_ARGS(&known_image)), "open decoded FSR vectors");
+      Check(known_image->GetDesc().Format == DXGI_FORMAT_R16G16_FLOAT, "normalized Bridge wire format");
+      const auto known_transfer = gpu.CreateTextureTransfer(known_image.Get());
+      gpu.Transition(known_image.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(known_image.Get(), known_transfer);
+      gpu.Transition(known_image.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      const auto transfer = gpu.CreateTextureTransfer(imported.Get());
+      gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(imported.Get(), transfer);
+      gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      gpu.Submit();
+      const auto shared = gpu.ReadTexture(transfer);
+      if (concurrent) {
+        Check(gpu.ReadTexture(parallel) == shared, "async and Direct reads of the same D32 produce identical FP32 pixels");
+        std::cout << "DX12 depth async compute + Direct, nameless alias and combined read mask passed\n";
+      }
+      const auto delivered = gpu.ReadTexture(motion_transfer);
+      Check(delivered.size() == WIDTH * HEIGHT * pixel_bytes, "shared DX12 motion plane size");
+      for (UINT y = 0; y < height; ++y) {
+        Check(!std::memcmp(vectors.data() + y * width * pixel_bytes, delivered.data() + y * WIDTH * pixel_bytes,
+                           width * pixel_bytes), "exact raw motion pixels in the active top-left region");
+      }
+      const auto normalized = gpu.ReadTexture(known_transfer);
+      Check(normalized.size() == WIDTH * HEIGHT * 4, "decoded UV output size");
+      for (UINT y = 0; y < height; ++y) {
+        for (UINT x = 0; x < width; ++x) {
+          const auto* source = vectors.data() + (y * width + x) * pixel_bytes;
+          std::array<float, 2> raw{};
+          if (full) {
+            std::memcpy(raw.data(), source, sizeof(raw));
+          } else if (packed_motion) {
+            const bool snorm = motion_format == DXGI_FORMAT_R16G16_SNORM || motion_format == DXGI_FORMAT_R16G16B16A16_SNORM;
+            for (size_t axis = 0; axis < 2; ++axis) {
+              uint16_t packed = 0;
+              std::memcpy(&packed, source + (axis + yz) * 2, 2);
+              raw[axis] = snorm ? (std::max)(-1.f, static_cast<float>(std::bit_cast<int16_t>(packed)) / 32767.f)
+                                : static_cast<float>(packed) / 65535.f;
+            }
+          } else {
+            for (size_t axis = 0; axis < 2; ++axis) {
+              uint16_t packed = 0;
+              std::memcpy(&packed, source + axis * 2, 2);
+              raw[axis] = XMConvertHalfToFloat(packed);
+            }
+          }
+          std::array<uint16_t, 2> actual{};
+          std::memcpy(actual.data(), normalized.data() + (y * WIDTH + x) * 4, 4);
+          for (size_t axis = 0; axis < 2; ++axis) {
+            const float expected = raw[axis] * scale[axis] - cancellation[axis];
+            Check(std::abs(XMConvertHalfToFloat(actual[axis]) - expected) < .0005f, "FSR UV scale and cancellation");
+          }
+        }
+      }
+      const auto original = gpu.ReadTexture(before[0]);
+      const auto remaining = gpu.ReadTexture(after[0]);
+      std::vector<uint8_t> stencil;
+      if (!reversed) {
+        stencil = gpu.ReadTexture(before[1]);
+        Check(stencil == gpu.ReadTexture(after[1]), "borrowed D24 stencil unchanged");
+      }
+      const size_t stride = depth_full ? 4 : 2;
+      Check(shared.size() == WIDTH * HEIGHT * stride, "DX12 readback size");
+      for (size_t p = 0; p < WIDTH * HEIGHT; ++p) {
+        const auto band = std::min<size_t>((p % WIDTH) / 3, 3);
+        uint32_t a = 0, b = 0, pixel = 0;
+        std::memcpy(&a, original.data() + 4 * p, 4);
+        std::memcpy(&b, remaining.data() + 4 * p, 4);
+        std::memcpy(&pixel, shared.data() + stride * p, stride);
+        if (reversed) {
+          Check(a == std::bit_cast<uint32_t>(z[band]) && b == a, "borrowed D32 unchanged");
+        } else {
+          constexpr uint32_t MASK = 0xffffff;
+          const auto code = static_cast<uint32_t>(std::lround(static_cast<double>(z[band]) * MASK));
+          Check((a & MASK) == code && (b & MASK) == code && stencil[p] == 0x17 + band, "borrowed D24S8 unchanged");
+        }
+        const float reference = Range{}.Reference(z[band], reversed);
+        if (depth_full) {
+          const auto tolerance = reversed ? 0.f : 1.f / 16777215.f;
+          Check(std::abs(std::bit_cast<float>(pixel) - reference) <= tolerance, "shared DX12 near=1 FP32 depth");
+        } else {
+          Check(pixel == StoreHalf(reference), "shared DX12 near=1 FP16 depth");
+        }
+      }
+      writer.Release(SLOT);
+      std::cout << "DX12 motion format=" << motion_format << " active=" << width << 'x' << height
+                << " shared slot, raw and normalized " << (yz ? "YZ" : "XY") << " UV pixels passed\n";
+      std::cout << "DX12 depth source=" << depth.source << " reversed=" << reversed << " format=" << format
+                << " generation=" << generation << " borrowed planes unchanged, shared near=1 pixels passed\n";
+    }
+  }
+  // The decoder can consume a known packed colour-compatible SRV without
+  // enabling such images in the raw motion discovery/transport list.
+  constexpr auto rgba = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  Check(!bridge::MotionFormat(rgba), "FP16 scene colour is not a generic raw motion candidate");
+  auto packed = gpu.Texture(WIDTH, HEIGHT, rgba, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto copy = gpu.CreateTextureTransfer(packed.Get());
+  const std::vector<std::array<uint16_t, 4>> values(WIDTH * HEIGHT, {0, 0x3400, 0xb000, 0});
+  gpu.UploadTexture(packed.Get(), copy, reinterpret_cast<const uint8_t*>(values.data()), values.size() * 8, WIDTH * 8);
+  constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+  gpu.Transition(packed.Get(), D3D12_RESOURCE_STATE_COPY_DEST, common);
+  const auto handle = writer.RecordKnownMotion(channel, gpu.device.Get(), gpu.list.Get(), SLOT,
+      packed.Get(), common, rgba, WIDTH, HEIGHT, {.5f, -.5f}, {}, generation + 10, generation + 20, {}, true);
+  Check(handle && bridge::Inherited(handle) == known_recipient.get(), "packed FP16 uses the same normalized plane");
+  const auto transfer = gpu.CreateTextureTransfer(known_image.Get());
+  gpu.Transition(known_image.Get(), common, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(known_image.Get(), transfer);
+  gpu.Transition(known_image.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, common);
+  gpu.Submit();
+  uint32_t decoded{};
+  std::memcpy(&decoded, gpu.ReadTexture(transfer).data(), sizeof(decoded));
+  Check(decoded == 0x2c003000u, "packed FP16 YZ NDC to signed UV");
+  writer.Release(SLOT);
+}
+
+void Gpu(bool hardware, UINT vendor, bool debug, bool dx12_only = false) {
   if (debug) {
     ComPtr<ID3D12Debug> layer;
     Require(D3D12GetDebugInterface(IID_PPV_ARGS(&layer)), "D3D12 debug layer");
     layer->EnableDebugLayer();
   }
   d3d12_test::Gpu gpu(hardware, WIDTH, HEIGHT, &D3D12CreateDevice, D3D12_COMMAND_LIST_TYPE_DIRECT, vendor);
+  SharedDepth12(gpu);
+  if (dx12_only) {
+    if (debug) {
+      ComPtr<ID3D12InfoQueue> info;
+      Require(gpu.device.As(&info), "D3D12 debug messages");
+      CheckDebug(info.Get(), D3D12_MESSAGE{});
+    }
+    std::cout << "WARP DX12 normalized and raw motion plus depth passed arch=" << sizeof(void*) * 8 << '\n';
+    return;
+  }
   ComPtr<IDXGIAdapter1> adapter;
   const auto luid = gpu.device->GetAdapterLuid();
   Require(gpu.factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)), "match D3D11 adapter");
@@ -387,6 +710,103 @@ void Gpu(bool hardware, UINT vendor, bool debug) {
     Check(opened->GetCompletedValue() == serial, "fence completion");
     return gpu.ReadTexture(slot.transfer);
   };
+  {
+    namespace bridge = renodx::addons::dlss5::bridge;
+    bridge::Channel channel;
+    auto* address = MapViewOfFile(channel.mapping.get(), FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, sizeof(bridge::Session));
+    Check(address != nullptr, "map DX11 layer session");
+    channel.session.reset(::new (address) bridge::Session{});
+    channel.depth_recipient.store(GetCurrentProcess());
+    auto& route = channel.session->route;
+    route.api = bridge::Api::D3D11;
+    route.width = WIDTH;
+    route.height = HEIGHT;
+    route.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    {
+      bridge::DepthSend11 sender;
+      std::array<uint32_t, WIDTH * HEIGHT> vectors{};
+      std::array<uint8_t, WIDTH * HEIGHT> coverage{};
+      for (UINT i = 0; i < vectors.size(); ++i) {
+        vectors[i] = i % 4 < 2 ? 0 : 0x3000u;
+        coverage[i] = i % 4 == 0 ? 0 : i % 4 == 2 ? 1 : 2;
+      }
+      const auto create = [&](Slot& out, auto& pixels, DXGI_FORMAT format) {
+        const D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+            .Format = format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+        const D3D11_SUBRESOURCE_DATA data{pixels.data(), WIDTH * UINT(sizeof(pixels[0])), 0};
+        Require(base->CreateTexture2D(&desc, &data, &out.texture), "DX11 decoded input");
+      };
+      Slot motion, mask;
+      create(motion, vectors, DXGI_FORMAT_R16G16_FLOAT);
+      create(mask, coverage, DXGI_FORMAT_R8_UINT);
+      uint64_t published = 0;
+      const auto velocity = sender.RecordMotion(channel, 1, base.Get(), immediate.Get(), motion.texture.Get(),
+                                                mask.texture.Get(), &published);
+      Check(velocity && published && velocity != published, "independent shared UV and R8 planes");
+      bridge::OwnedHandle first(bridge::Inherited(velocity)), second(bridge::Inherited(published));
+      Require(context->Signal(ready.Get(), ++serial), "one DX11 motion slot signal");
+      context->Flush();
+      Require(gpu.queue->Wait(opened.Get(), serial), "one DX12 motion slot wait");
+      const auto queue_read = [&](Slot& slot, HANDLE handle) {
+        Require(gpu.device->OpenSharedHandle(handle, IID_PPV_ARGS(&slot.opened)), "open DX11 scene plane");
+        slot.transfer = gpu.CreateTextureTransfer(slot.opened.Get());
+        gpu.Transition(slot.opened.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(slot.opened.Get(), slot.transfer);
+        gpu.Transition(slot.opened.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      };
+      queue_read(motion, first.get());
+      queue_read(mask, second.get());
+      gpu.Submit();
+      const auto uv = gpu.ReadTexture(motion.transfer), tags = gpu.ReadTexture(mask.transfer);
+      Check(uv.size() == sizeof(vectors) && !std::memcmp(uv.data(), vectors.data(), uv.size())
+                && tags.size() == sizeof(coverage) && !std::memcmp(tags.data(), coverage.data(), tags.size()),
+            "DX11 to DX12 preserves holes, stationary game pixels, reconstructed and moving game pixels");
+      Check(sender.RecordMotion(channel, 1, base.Get(), immediate.Get(), motion.texture.Get(), nullptr, &published) == velocity
+                && !published, "the slot can offer the same UV without yesterday's coverage");
+    }
+    bridge::ScenePlaneExports layers;
+    std::array<uint32_t, WIDTH * HEIGHT> pixels{};
+    for (UINT i = 0; i < pixels.size(); ++i) pixels[i] = 0xff804000u + i;
+    const D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+    const D3D11_SUBRESOURCE_DATA data{pixels.data(), WIDTH * 4, 0};
+    Slot slot;
+    Require(base->CreateTexture2D(&desc, &data, &slot.texture), "DX11 pre-UI source");
+    const auto publish = [&] { return layers.CopyHudless11(channel, 0, base.Get(), immediate.Get(), slot.texture.Get()); };
+    Check(!publish(), "no layer transport without a reader");
+    channel.session->discover_requested = TRUE | bridge::Session::HUDLESS;
+    const auto recipient = publish();
+    Check(recipient != 0, "publish DX11 pre-UI plane without motion or depth");
+    bridge::OwnedHandle imported(bridge::Inherited(recipient));
+    Require(gpu.device->OpenSharedHandle(imported.get(), IID_PPV_ARGS(&slot.opened)), "open DX11 pre-UI on DX12");
+    slot.transfer = gpu.CreateTextureTransfer(slot.opened.Get());
+    const auto delivered = read(slot);
+    Check(slot.opened->GetDesc().Format == route.format && delivered.size() == sizeof(pixels)
+              && !std::memcmp(delivered.data(), pixels.data(), sizeof(pixels)),
+          "BGRA sRGB storage survives the existing slot and ready fence");
+    UINT levels = 0;
+    if (SUCCEEDED(base->CheckMultisampleQualityLevels(desc.Format, 4, &levels)) && levels) {
+      auto render = desc;
+      render.BindFlags = D3D11_BIND_RENDER_TARGET;
+      ComPtr<ID3D11Texture2D> resolve, msaa;
+      ComPtr<ID3D11RenderTargetView> target;
+      Require(base->CreateTexture2D(&render, nullptr, &resolve), "sRGB resolve scratch");
+      render.SampleDesc.Count = 4;
+      Require(base->CreateTexture2D(&render, nullptr, &msaa), "multisampled pre-UI source");
+      Require(base->CreateRenderTargetView(msaa.Get(), nullptr, &target), "multisampled source view");
+      const float blue[]{0.f, 0.f, 1.f, 1.f};
+      immediate->ClearRenderTargetView(target.Get(), blue);
+      Check(layers.CopyHudless11(channel, 0, base.Get(), immediate.Get(), msaa.Get(), resolve.Get()) == recipient,
+            "the same layer slot accepts a multisampled swap image");
+      const auto resolved = read(slot);
+      pixels.fill(0xff0000ffu);
+      Check(resolved.size() == sizeof(pixels) && !std::memcmp(resolved.data(), pixels.data(), sizeof(pixels)),
+            "typed sRGB resolve preserves the pre-UI BGRA color");
+    }
+    channel.session->discover_requested = FALSE;
+    Check(!publish(), "withdrawn reader cannot publish a stale plane");
+  }
   for (const auto format : {DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R32_FLOAT}) {
     Quantization stats;
     std::array<Slot, SLOT_COUNT> slots;
@@ -472,8 +892,8 @@ int main(int argc, char** argv) try {
   Cpu();
   const std::string_view mode(argv[1]);
   if (mode == "CPU") return 0;
-  Check(mode == "NATIVE_GPU" || mode == "WARP", "invalid test mode");
-  Gpu(mode == "NATIVE_GPU", static_cast<UINT>(std::stoul(argv[2])), std::string_view(argv[3]) == "1");
+  Check(mode == "NATIVE_GPU" || mode == "WARP" || mode == "WARP_DX12", "invalid test mode");
+  Gpu(mode == "NATIVE_GPU", static_cast<UINT>(std::stoul(argv[2])), std::string_view(argv[3]) == "1", mode == "WARP_DX12");
   return 0;
 } catch (const std::exception& error) {
   std::cerr << "Depth conversion failed: " << error.what() << '\n';

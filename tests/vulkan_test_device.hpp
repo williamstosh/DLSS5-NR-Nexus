@@ -293,17 +293,25 @@ inline VkFormat ToVkFormat(reshade::api::format value) {
   switch (value) {
     case format::r8g8b8a8_unorm: return VK_FORMAT_R8G8B8A8_UNORM;
     case format::r10g10b10a2_unorm: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case format::b10g10r10a2_unorm: return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     case format::r16_float: return VK_FORMAT_R16_SFLOAT;
     case format::r16g16_float: return VK_FORMAT_R16G16_SFLOAT;
     case format::r16g16b16a16_float: return VK_FORMAT_R16G16B16A16_SFLOAT;
     case format::r32_uint: return VK_FORMAT_R32_UINT;
     case format::r32_float: return VK_FORMAT_R32_SFLOAT;
+    case format::d16_unorm: return VK_FORMAT_D16_UNORM;
+    case format::d24_unorm_s8_uint: return VK_FORMAT_D24_UNORM_S8_UINT;
+    case format::d32_float: return VK_FORMAT_D32_SFLOAT;
     case format::r32g32_float: return VK_FORMAT_R32G32_SFLOAT;
     case format::r32g32b32a32_float: return VK_FORMAT_R32G32B32A32_SFLOAT;
     case format::r32g32b32a32_uint: return VK_FORMAT_R32G32B32A32_UINT;
     default: throw std::runtime_error("test Vulkan adapter format unsupported: "
                                       + std::to_string(static_cast<uint32_t>(value)));
   }
+}
+
+constexpr bool IsDepthFormat(VkFormat format) noexcept {
+  return format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT;
 }
 
 class Device final : public DeviceApiStubs {
@@ -333,9 +341,41 @@ class Device final : public DeviceApiStubs {
   }
   reshade::api::device_api get_api() const override { return reshade::api::device_api::vulkan; }
 
+  bool check_format_support(reshade::api::format value, reshade::api::resource_usage usage) const override {
+    if (usage != reshade::api::resource_usage::unordered_access) return DeviceApiStubs::check_format_support(value, usage);
+    VkFormatProperties properties{};
+    context->InstanceProc<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties")(
+        context->physical, ToVkFormat(value), &properties);
+    return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+  }
+
   bool create_resource(const reshade::api::resource_desc& desc,
                        const reshade::api::subresource_data*, reshade::api::resource_usage,
                        reshade::api::resource* output, void** = nullptr) override {
+    using Usage = reshade::api::resource_usage;
+    const auto transfer = Usage::copy_source | Usage::copy_dest;
+    if (desc.type == reshade::api::resource_type::buffer
+        && (desc.usage == transfer || desc.usage == (transfer | Usage::unordered_access))) {
+      VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = desc.buffer.size,
+          .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+      if (desc.usage != transfer) info.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+      VkBuffer buffer = VK_NULL_HANDLE;
+      if (context->DeviceProc<PFN_vkCreateBuffer>("vkCreateBuffer")(context->device, &info, nullptr, &buffer) != VK_SUCCESS) return false;
+      VkMemoryRequirements needs{};
+      context->DeviceProc<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context->device, buffer, &needs);
+      VkDeviceMemory memory = VK_NULL_HANDLE;
+      const VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = needs.size,
+          .memoryTypeIndex = context->MemoryType(needs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+      if (context->DeviceProc<PFN_vkAllocateMemory>("vkAllocateMemory")(context->device, &allocation, nullptr, &memory) != VK_SUCCESS
+          || context->DeviceProc<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context->device, buffer, memory, 0) != VK_SUCCESS) {
+        context->DeviceProc<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context->device, buffer, nullptr);
+        if (memory) context->DeviceProc<PFN_vkFreeMemory>("vkFreeMemory")(context->device, memory, nullptr);
+        return false;
+      }
+      output->handle = ApiHandle(buffer);
+      transfers.emplace(output->handle, Transfer{buffer, memory, desc});
+      return true;
+    }
     if (desc.type != reshade::api::resource_type::texture_2d) return false;
     const VkFormat format = ToVkFormat(desc.texture.format);
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -346,8 +386,12 @@ class Device final : public DeviceApiStubs {
     info.arrayLayers = std::max(1u, static_cast<uint32_t>(desc.texture.depth_or_layers));
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT
-        | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (IsDepthFormat(format)) {
+      info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    } else if ((desc.usage & Usage::unordered_access) != Usage::undefined) {
+      info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     if ((desc.usage & reshade::api::resource_usage::render_target) != reshade::api::resource_usage::undefined) {
       info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
@@ -384,6 +428,12 @@ class Device final : public DeviceApiStubs {
   }
 
   void destroy_resource(reshade::api::resource resource) override {
+    if (const auto field = transfers.find(resource.handle); field != transfers.end()) {
+      context->DeviceProc<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context->device, field->second.buffer, nullptr);
+      context->DeviceProc<PFN_vkFreeMemory>("vkFreeMemory")(context->device, field->second.memory, nullptr);
+      transfers.erase(field);
+      return;
+    }
     const auto found = images.find(resource.handle);
     if (found == images.end()) return;
     context->DeviceProc<PFN_vkDestroyImage>("vkDestroyImage")(context->device, found->second.image, nullptr);
@@ -392,6 +442,7 @@ class Device final : public DeviceApiStubs {
   }
 
   reshade::api::resource_desc get_resource_desc(reshade::api::resource resource) const override {
+    if (const auto field = transfers.find(resource.handle); field != transfers.end()) return field->second.desc;
     const auto found = images.find(resource.handle);
     return found == images.end() ? reshade::api::resource_desc{} : found->second.desc;
   }
@@ -430,6 +481,7 @@ class Device final : public DeviceApiStubs {
     info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, desc.texture.first_level,
                              std::max(1u, desc.texture.level_count), desc.texture.first_layer,
                              std::max(1u, desc.texture.layer_count)};
+    if (IsDepthFormat(info.format)) info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
     VkImageView view = VK_NULL_HANDLE;
     if (context->DeviceProc<PFN_vkCreateImageView>("vkCreateImageView")(
             context->device, &info, nullptr, &view) != VK_SUCCESS) return false;
@@ -463,6 +515,8 @@ class Device final : public DeviceApiStubs {
           VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
           if (range.type == reshade::api::descriptor_type::texture_unordered_access_view) {
             type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+          } else if (range.type == reshade::api::descriptor_type::shader_storage_buffer) {
+            type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
           }
           // Only the first ReShade binding is an array. The rest use consecutive bindings.
           const uint32_t array_size = std::min(range.array_size, range.count);
@@ -579,6 +633,7 @@ class Device final : public DeviceApiStubs {
             context->device, entry.second.set_layout, nullptr);
       }
     }
+    while (!transfers.empty()) destroy_resource({transfers.begin()->first});
     for (const auto& entry : views) {
       context->DeviceProc<PFN_vkDestroyImageView>("vkDestroyImageView")(
           context->device, entry.second, nullptr);
@@ -596,6 +651,8 @@ class Device final : public DeviceApiStubs {
   struct Layout { VkPipelineLayout layout; VkDescriptorSetLayout set_layout; };
   VulkanContext* context;
   std::vector<std::pair<std::array<uint8_t, 16>, uint64_t>> private_data;
+  struct Transfer { VkBuffer buffer; VkDeviceMemory memory; reshade::api::resource_desc desc; };
+  std::unordered_map<uint64_t, Transfer> transfers;
   std::unordered_map<uint64_t, Image> images;
   std::unordered_map<uint64_t, VkImageView> views;
   std::unordered_map<uint64_t, uint64_t> view_resources;
@@ -622,6 +679,19 @@ class CommandList final : public CommandListApiStubs {
   }
   void push_descriptors(reshade::api::shader_stage, reshade::api::pipeline_layout layout,
                         uint32_t param, const reshade::api::descriptor_table_update& update) override {
+    const auto push = context->DeviceProc<PFN_vkCmdPushDescriptorSetKHR>("vkCmdPushDescriptorSetKHR");
+    if (update.type == reshade::api::descriptor_type::shader_storage_buffer) {
+      const auto* ranges = static_cast<const reshade::api::buffer_range*>(update.descriptors);
+      std::vector<VkDescriptorBufferInfo> buffers(update.count);
+      for (uint32_t i = 0; i < update.count; ++i) {
+        buffers[i] = {NativeHandle<VkBuffer>(ranges[i].buffer.handle), ranges[i].offset, ranges[i].size};
+      }
+      const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = update.binding,
+          .dstArrayElement = update.array_offset, .descriptorCount = update.count,
+          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = buffers.data()};
+      push(context->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, NativeHandle<VkPipelineLayout>(layout.handle), param, 1, &write);
+      return;
+    }
     const auto* views = static_cast<const reshade::api::resource_view*>(update.descriptors);
     std::vector<VkDescriptorImageInfo> image_infos(update.count);
     for (uint32_t i = 0; i < update.count; ++i) {
@@ -636,7 +706,6 @@ class CommandList final : public CommandListApiStubs {
     write.descriptorType = update.type == reshade::api::descriptor_type::texture_unordered_access_view
         ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     write.pImageInfo = image_infos.data();
-    const auto push = context->DeviceProc<PFN_vkCmdPushDescriptorSetKHR>("vkCmdPushDescriptorSetKHR");
     push(context->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
          NativeHandle<VkPipelineLayout>(layout.handle), param, 1, &write);
   }

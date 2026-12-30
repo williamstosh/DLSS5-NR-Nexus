@@ -14,7 +14,7 @@ if ($errors.Count) { throw $errors[0] }
 $body = @($ast.ParamBlock.Extent.Text) + @(
     '$legacy = Get-LegacyPipelinePlan'
     '$sourceApi = if ($legacy) { $LegacyApi } else { $Api }'
-    '$plan = Get-PipelineDisplayPlan -BridgeSource -FixtureApi $sourceApi -ResetWidth $ExclusiveWidth -ResetHeight $ExclusiveHeight -Cds $WglCdsProbe'
+    '$plan = Get-PipelineDisplayPlan -BridgeSource -FixtureApi $sourceApi -ResetWidth $ExclusiveWidth -ResetHeight $ExclusiveHeight -Cds $WglCdsProbe -ReceiptProbe $Fsr2ReceiptProbe'
     'if ($observations) { Save-PipelineDisplayEvidence $observations $OutputDirectory }'
     '$plan')
 $inspect = [scriptblock]::Create(($body -join [Environment]::NewLine))
@@ -32,7 +32,18 @@ try {
                        @{ Api='gl'; WglCdsProbe='A'; FullscreenMode='Borderless'; NoWglProxy=$true },
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; SwitchAt=10 },
                        @{ Api='gl'; WglCdsProbe='W'; FullscreenMode='Borderless'; AbruptAt=10 },
-                       @{ Api='dx12'; SourceDepthDX11=1 }, @{ Api='dx12'; DepthScene=$true },
+                       @{ Api='dx12'; SourceDepthDX11=1 }, @{ Api='dx12'; DepthScene=$true; DepthSamples=4 },
+                       @{ Api='dx10'; SceneFields=$true; DepthScene=$true; DepthSamples=2 },
+                       @{ Api='dx10.1'; SceneFields=$true; DepthCamera=$true },
+                       @{ SceneFields=$true; DepthScene=$true },
+                       @{ Api='dx12'; SceneFields=$true; DepthScene=$true; DepthCamera=$true },
+                       @{ Api='dx12'; SceneMotionSnorm=$true },
+                       @{ Api='vk'; SceneFields=$true; SceneMotionSnorm=$true },
+                       @{ Signal='hdr10'; SceneFields=$true }, @{ SceneFields=$true; SwitchAt=10 },
+                       @{ DepthCamera=$true }, @{ Api='gl'; DepthScene=$true; DepthCamera=$true },
+                       @{ DepthScene=$true; MappedDepthCamera=$true },
+                       @{ Api='dx10'; DepthScene=$true; DepthCamera=$true; MappedDepthCamera=$true },
+                       @{ Signal='hdr10'; DepthScene=$true; DepthCamera=$true },
                        @{ Api='dx12'; AutoResizeClient=$true }, @{ Api='dx9'; AutoResizeClient=$true },
                        @{ AutoResizeClient=$true; SwitchAt=10 }, @{ IdleProbe=$true; AutoResizeClient=$true },
                        @{ Api='vk'; SourceBorderless=$true }, @{ Api='dx9'; SourceBorderless=$true },
@@ -58,7 +69,7 @@ try {
                        @{ Api='dx10'; DepthScene=$true; DepthClearBeforePresent=$true },
                        @{ Api='dx10.1'; DepthScene=$true; DepthViewportMax=0.98 },
                        @{ Api='dx10.1'; DepthScene=$true; DepthGapAt=3; DepthGapFrames=2; DepthGapAction='swap-state' },
-                       @{ Api='vk'; DepthScene=$true }, @{ Api='gl'; SourceDepthDX10=1 },
+                       @{ Api='dx9ex'; DepthScene=$true; DepthCamera=$true }, @{ Api='gl'; SourceDepthDX10=1 },
                        @{ SourceDepthDX10=1 }, @{ DevControl=$true; DevDepthDX10=$true },
                        @{ DepthScene=$true; DepthReversed=$true }, @{ DepthScene=$true; DepthSamples=1 },
                        @{ SourceDepthDX11=3 }, @{ DevDepthDX11=$true }, @{ DevDepthDX11Gpu=$true },
@@ -95,9 +106,155 @@ try {
     if ($without.arguments.Count -or ($without.source -join ',') -cne 'SourceMaxFrameLatency=0,SourceWindowed=0,SourceDepthDX11=1') {
         throw 'Requesting source depth must not inject drawings or DEV sampling.'
     }
+    foreach ($api10 in 'dx10','dx10.1') {
+        $raw = & $inspect -OutputDirectory $directory -Api $api10 -Architecture x86 -SceneFields
+        if (($raw.arguments -join ' ') -cne '--scene-fields' -or $raw.source -match 'Depth|Scene') {
+            throw 'DX10 motion must not require a depth or SDK setting.'
+        }
+        $camera = & $inspect -OutputDirectory $directory -Api $api10 -SceneFields -DepthScene -DepthCamera -DepthGapAt 3 -DepthGapFrames 2
+        if (($camera.arguments -join ' ') -cne '--scene-fields --depth-scene --depth-camera --depth-gap-at 3 --depth-gap-frames 2') {
+            throw 'DX10 motion and scheduled camera/depth arguments diverged.'
+        }
+        $views = @(@{event='started';api=$api10;scene_fields='dx10-mrt';scene_motion_dxgi=16},
+                   @{event='finished';api=$api10;frames=9;scene_fields_frames=9;scene_fields_resets=1})
+        Assert-PipelineSceneFields $views $api10
+        $views[0].scene_motion_dxgi = 34
+        $rejected = $false
+        try { Assert-PipelineSceneFields $views $api10 } catch { $rejected = $true }
+        if (!$rejected) { throw 'DX10 RG16F was reported as RG32F.' }
+    }
+    $mrt = & $inspect -OutputDirectory $directory -Api dx12 -Architecture x86 -SceneFields
+    if (($mrt.arguments -join ' ') -cne '--scene-fields' -or $mrt.source -match 'Depth|Scene') {
+        throw 'DX12 motion fixture must run without a depth observer setting.'
+    }
+    $mrtDepth = & $inspect -OutputDirectory $directory -Api dx12 -SceneFields -DepthScene -DepthGapAt 3 -DepthGapFrames 2
+    if (($mrtDepth.arguments -join ' ') -cne '--scene-fields --depth-scene --depth-gap-at 3 --depth-gap-frames 2') {
+        throw 'DX12 depth gap must retain the motion scene.'
+    }
+    Assert-PipelineSceneFields @(@{event='started';api='dx12';scene_fields='dx12-mrt'},
+        @{event='finished';api='dx12';frames=42;scene_fields_frames=42;scene_fields_resets=2}) dx12
+    $snorm = & $inspect -OutputDirectory $directory -Api dx12 -Architecture x86 -SceneFields `
+        -SceneMotionSnorm -DepthScene
+    if (($snorm.arguments -join ' ') -cne '--scene-fields --scene-motion-snorm --depth-scene') {
+        throw 'DX12 SNORM should change only the fixture motion target.'
+    }
+    $snormEvents = @(@{event='started';api='dx12';scene_fields='dx12-mrt';scene_motion_dxgi=13},
+                     @{event='finished';api='dx12';frames=42;scene_fields_frames=42;scene_fields_resets=2})
+    Assert-PipelineSceneFields $snormEvents dx12 $true
+    # DX10 and the FSR2 source use RGBA8; the ordinary SDR8 fixture uses BGRA8.
+    Assert-PipelineSourceSignal sdr8 'sRGB BT.709 D65 RGBA8' @{color=0;format=28}
+    Assert-PipelineSourceSignal sdr8 'sRGB BT.709 D65 BGRA8' @{color=0;format=87}
+    foreach ($wrong in @(@{color=0;format=87},@{color=12;format=28})) {
+        $rejected = $false
+        try { Assert-PipelineSourceSignal sdr8 'sRGB BT.709 D65 RGBA8' $wrong } catch { $rejected = $true }
+        if (!$rejected) { throw 'Accepted changed source channels or color space.' }
+    }
+    $snormEvents[0].scene_motion_dxgi = 34
+    $rejected = $false
+    try { Assert-PipelineSceneFields $snormEvents dx12 $true } catch { $rejected = $true }
+    if (!$rejected) { throw 'DX12 RG16F cannot establish an SNORM source.' }
+    $vkFields = & $inspect -OutputDirectory $directory -Api vk -Architecture x86 -SceneFields
+    if (($vkFields.arguments -join ' ') -cne '--scene-fields' -or $vkFields.source -match 'Depth|Scene') {
+        throw 'Vulkan MRT scene must only change the source application.'
+    }
+    $vkEvents = @(@{event='started';api='vk';scene_fields='vk-mrt'},
+                  @{event='finished';api='vk';frames=60;scene_fields_frames=60;scene_fields_resets=1})
+    Assert-PipelineSceneFields $vkEvents vk
+    $vkEvents[0].scene_fields = 'ue4-taa'
+    $rejected = $false
+    try { Assert-PipelineSceneFields $vkEvents vk } catch { $rejected = $true }
+    if (!$rejected) { throw 'Accepted a mismatched scene field pass.' }
+    $taa = & $inspect -OutputDirectory $directory -Api dx11 -Architecture x86 -SceneFields
+    if (($taa.arguments -join ' ') -cne '--scene-fields' -or $taa.source -match 'Depth|Scene') {
+        throw 'Temporal fixture must only change the source scene.'
+    }
+    $events = @(@{event='started';api='dx11';scene_fields='ue4-taa'},
+                @{event='finished';api='dx11';frames=8;scene_fields_frames=8;scene_fields_resets=2})
+    Assert-PipelineSceneFields $events
+    $cut = & $inspect -OutputDirectory $directory -Api dx11 -SceneFields -SceneCutAt 5
+    if (($cut.arguments -join ' ') -cne '--scene-fields --scene-cut-at 5') { throw 'Missing deterministic camera cut.' }
+    Assert-PipelineSceneFields @($events[0],@{event='scene_cut';frame=5;present_qpc=11;return_qpc=12},$events[-1]) dx11 -CutAt 5
+    # FSR2 cut and depth direction are independent source fixture options.
+    $cutFsr2 = & $inspect -OutputDirectory $directory -Api dx12 -EmbeddedFsr2 -SceneCutAt 5
+    if (($cutFsr2.arguments -join ' ') -cne '--scene-cut-at 5') { throw 'Missing embedded FSR2 reset argument.' }
+    $hud = & $inspect -OutputDirectory $directory -Api dx12 -Architecture x86 -EmbeddedFsr2 -SceneHud
+    if (($hud.arguments -join ' ') -cne '--scene-hud') { throw 'Missing opt-in DX12 HUD argument.' }
+    $hudEvents = @(@{event='started';scene_hud=$true},
+                   @{event='fsr2_hud_sample';frame=0;rgba=@(255,191,0,255)},
+                   @{event='finished';frames=8;fsr2_hud_frames=8})
+    Assert-PipelineFsr2Probes $hudEvents -SceneHud
+    $rejected = $false
+    try { Assert-PipelineFsr2Probes @($hudEvents[0],$hudEvents[-1]) -SceneHud } catch { $rejected = $true }
+    if (!$rejected) { throw 'Accepted DX12 HUD without a swap-chain pixel.' }
+    foreach ($direction in 'Forward','Reversed') {
+        $plan = & $inspect -OutputDirectory $directory -Api dx12 -EmbeddedFsr2 -Fsr2DepthDirection $direction
+        if (($plan.arguments -join ' ') -cne "--fsr2-depth-direction $($direction.ToLowerInvariant())") {
+            throw 'Missing independent FSR2 depth direction argument.'
+        }
+        $far = if ($direction -eq 'Forward') {1} else {0}
+        $near = if ($direction -eq 'Forward') {.25} else {.75}
+        $source = @(@{event='started';fsr2_depth_direction=$direction.ToLowerInvariant()},
+                    @{event='fsr2_depth_sample';frame=0;distant=$far;near=$near},
+                    @{event='finished';frames=8;fsr2_depth_frames=8})
+        Assert-PipelineFsr2Probes $source 0 $direction
+        $source[1].near = 1 - $near
+        $rejected = $false
+        try { Assert-PipelineFsr2Probes $source 0 $direction } catch { $rejected = $true }
+        if (!$rejected) { throw 'Accepted incorrect FSR2 depth pixel.' }
+    }
+    foreach ($receipt in 'ReadOnly','Disjoint','Overlap') {
+        $plan = & $inspect -OutputDirectory $directory -Api dx12 -EmbeddedFsr2 -Fsr2DepthDirection Forward -Fsr2ReceiptProbe $receipt
+        if (($plan.arguments -join ' ') -cne " --fsr2-depth-direction forward --fsr2-receipt-probe $($receipt.ToLowerInvariant())".Trim()) {
+            throw 'Missing FSR2 receipt fixture option.'
+        }
+        $readOnly = $receipt -eq 'ReadOnly'
+        $offset = if ($receipt -eq 'Disjoint') {65536} else {0}
+        $probe = @{event='fsr2_receipt_sample';frame=1;read_only=[int]$readOnly;alias=[int](!$readOnly);allocation_bytes=65536;after_offset=$offset;motion_x=0;motion_y=0}
+        $source = @(@{event='started';fsr2_receipt_probe=$receipt.ToLowerInvariant();fsr2_depth_direction='forward'},
+                    $probe, @{event='fsr2_depth_sample';frame=0;distant=1;near=.25},
+                    @{event='finished';frames=8;fsr2_depth_frames=8;fsr2_receipt_frames=8;fsr2_read_only_frames=$(if ($readOnly) {7} else {0});fsr2_alias_frames=$(if ($readOnly) {0} else {8})})
+        Assert-PipelineFsr2Probes $source 0 Forward $receipt
+    }
+    $reset = @(@{event='started';fsr2_cut_at=5},
+               @{event='scene_cut';frame=5;present_qpc=11;return_qpc=12},
+               @{event='fsr2_reset_probe';frame=5;frame_index=0;prior_read=0},
+               @{event='fsr2_reset_probe';frame=6;frame_index=1;prior_read=1},
+               @{event='finished';frames=8;fsr2_cut_probe_frames=2})
+    Assert-PipelineFsr2Probes $reset 5
+    $reset[2].prior_read = 1
+    $rejected = $false
+    try { Assert-PipelineFsr2Probes $reset 5 } catch { $rejected = $true }
+    if (!$rejected) { throw 'Accepted FSR2 history read on camera cut.' }
+    foreach ($bad in @(@{Api='dx12';SceneCutAt=5}, @{Api='dx12';Fsr2DepthDirection='Forward'},
+                       @{Api='dx12';SceneHud=$true}, @{Api='dx11';EmbeddedFsr2=$true;SceneHud=$true})) {
+        $rejected = $false
+        try { & $inspect -OutputDirectory $directory @bad | Out-Null } catch { $rejected = $true }
+        if (!$rejected) { throw 'Accepted FSR2 option outside applicable fixture.' }
+    }
+    foreach ($key in 'scene_fields_frames','scene_fields_resets') {
+        $events[-1][$key] = if ($key -eq 'scene_fields_frames') { 7 } else { 8 }
+        $rejected = $false
+        try { Assert-PipelineSceneFields $events } catch { $rejected = $true }
+        if (!$rejected) { throw "Accepted invalid scene field count $key" }
+        $events[-1].scene_fields_frames = 8
+    }
     $scene = & $inspect -OutputDirectory $directory -DepthScene
     if (($scene.arguments -join ' ') -cne '--depth-scene' -or $scene.source -match 'Depth') {
         throw 'Depth geometry without source depth must remain a control.'
+    }
+    foreach ($apiName in 'dx10','dx10.1','dx11','dx12','vk') {
+        $camera = & $inspect -OutputDirectory $directory -Api $apiName -DepthScene -DepthCamera -DepthGapAt 3 -DepthGapFrames 2
+        if (($camera.arguments -join ' ') -cne '--depth-scene --depth-camera --depth-gap-at 3 --depth-gap-frames 2' -or
+                $camera.source -match 'Depth|Camera') { throw 'Camera motion must only change the source scene.' }
+    }
+    $mapped = & $inspect -OutputDirectory $directory -Api dx11 -DepthScene -DepthCamera -MappedDepthCamera -DepthGapAt 3 -DepthGapFrames 2
+    if (($mapped.arguments -join ' ') -cne '--depth-scene --depth-camera --mapped-depth-camera --depth-gap-at 3 --depth-gap-frames 2' -or
+            $mapped.source -match 'Depth|Camera') { throw 'Mapped camera uploads must only change the DX11 fixture.' }
+    foreach ($apiName in 'dx12','vk') {
+        $plan = & $inspect -OutputDirectory $directory -Api $apiName -DepthScene -DepthSamples 1 -DepthReversed -DepthGapAt 3 -DepthGapFrames 2
+        if (($plan.arguments -join ' ') -cne '--depth-scene --depth-samples 1 --depth-reversed --depth-gap-at 3 --depth-gap-frames 2') {
+            throw "Incorrect $apiName depth scene parameters."
+        }
     }
     $depth = & $inspect -OutputDirectory $directory -SourceDepthDX11 2 -DevControl -DevDepthDX11Gpu -FullscreenMode Follow -DepthScene -DepthGapAt 3 -DepthGapFrames 2
     if (($depth.arguments -join ' ') -cne '--depth-scene --depth-gap-at 3 --depth-gap-frames 2' -or
@@ -125,6 +282,20 @@ try {
         @{event='finished'; quit=0; depth_draw_frames=5; depth_generations=2; frames=7}
     ) | ForEach-Object { [pscustomobject]$_ }
     Assert-PipelineDepthScene $depthRows 3 2 4
+    $cameraRows = @($depthRows | ForEach-Object { $_.PSObject.Copy() })
+    $cameraRows[0] | Add-Member -NotePropertyName depth_camera -NotePropertyValue $true
+    $cameraRows[-1] | Add-Member -NotePropertyName depth_camera_frames -NotePropertyValue 5
+    Assert-PipelineDepthScene $cameraRows 3 2 4 -Camera $true
+    $cameraRows[0] | Add-Member -NotePropertyName mapped_depth_camera -NotePropertyValue $false
+    $rejected = $false
+    try { Assert-PipelineDepthScene $cameraRows 3 2 4 -Camera $true -MappedCamera $true } catch { $rejected = $true }
+    if (!$rejected) { throw 'Accepted an unmapped camera as a WRITE_DISCARD upload.' }
+    $cameraRows[0].mapped_depth_camera = $true
+    Assert-PipelineDepthScene $cameraRows 3 2 4 -Camera $true -MappedCamera $true
+    $cameraRows[-1].depth_camera_frames = 4
+    $rejected = $false
+    try { Assert-PipelineDepthScene $cameraRows 3 2 4 -Camera $true } catch { $rejected = $true }
+    if (!$rejected) { throw 'Accepted a missing camera binding.' }
     foreach ($backend in 'dx10','dx10.1','dx11','dx12') {
         $follow = $backend -ne 'dx12'
         $resize = & $inspect -OutputDirectory $directory -Api $backend -AutoResizeClient:$follow -PreserveSourceSize -FullscreenMode Borderless

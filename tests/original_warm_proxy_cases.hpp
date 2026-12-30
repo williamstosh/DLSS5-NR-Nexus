@@ -159,7 +159,6 @@ inline int Run(const char* project_id_path, bool completion_only) {
     native::hooks_enabled = true;
     native::hook_point = native::kHookPresent;
     native::present_pre_fg = 1;
-    native::present_guides = native::kPresentGuidesOptional;
     native::stack_passes = passes;
     native::nr_resolution_scale = 1.f;
     native::nr_follow_input_res = false;

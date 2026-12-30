@@ -16,12 +16,32 @@
 #include "widgets.hpp"
 #include "recent_health.hpp"
 #include "monitor_history.hpp"
+#include "monitor_instruments.hpp"
+#include "monitor_layout_editor.hpp"
+#include <memory>
 
 namespace renodx::addons::dlss5::ui {
 
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
 
 enum class MonitorGpuState { UNAVAILABLE, CURRENT, STALE };
+
+enum class MonitorFeatureState { OFF, PENDING, ACTIVE, WARNING, FAILED };
+
+inline MonitorFeatureState NrMonitorFeature(const StatusCard& card) noexcept {
+  switch (card.id) {
+    case CardId::kOffByUser:
+    case CardId::kDisabledBySetting:
+    case CardId::kForeignNr: return MonitorFeatureState::OFF;
+    case CardId::kActive: return MonitorFeatureState::ACTIVE;
+    default: break;
+  }
+  // The existing card already separates confirmed NR problems from neutral
+  // waiting; the minimalist presentation does not impose another criterion.
+  if (card.tone == CardTone::kBad) return MonitorFeatureState::FAILED;
+  if (card.tone == CardTone::kWarn) return MonitorFeatureState::WARNING;
+  return MonitorFeatureState::PENDING;
+}
 
 struct MonitorPass {
   std::string requested_stage;
@@ -106,10 +126,84 @@ struct MonitorInputs {
   std::optional<temporal_backend::PacingOwner> fg_pacing_owner;
   const MonitorHistory* history = nullptr;
   std::string gpu_notice;
-  std::string dlaa;
+  std::string super_resolution;
+  std::string scene;
+  std::string scene_summary;
   std::string hotkey;
   std::string mode_hotkey;
+  MonitorFeatureState sr_state = MonitorFeatureState::PENDING;
+  MonitorFeatureState fg_state = MonitorFeatureState::PENDING;
+  instruments::Snapshot instruments;
 };
+
+inline void DrawMonitorFeatureStatus(ImDrawList* draw, ImVec2 center, float size,
+                                     MonitorFeatureState state) {
+  const auto& theme = CurrentTheme();
+  const auto color = ToU32(state == MonitorFeatureState::ACTIVE ? theme.good
+      : state == MonitorFeatureState::FAILED ? theme.bad
+      : state == MonitorFeatureState::WARNING ? theme.warn
+      : state == MonitorFeatureState::OFF ? theme.idle : theme.text_secondary);
+  const float r = size * .43f;
+  const float thickness = (std::max)(1.f, size * .075f);
+  const auto at = [&](float x, float y) { return ImVec2(center.x + r*x, center.y + r*y); };
+  const auto line = [&](float x1,float y1,float x2,float y2) {
+    draw->AddLine(at(x1,y1), at(x2,y2), color, thickness);
+  };
+  if (state == MonitorFeatureState::WARNING) {
+    const ImVec2 points[]{at(0.f,-1.f), at(.98f,.85f), at(-.98f,.85f)};
+    draw->AddPolyline(points, 3, color, ImDrawFlags_Closed, thickness);
+    line(0.f,-.38f,0.f,.16f);
+    draw->AddCircleFilled(at(0.f,.49f),thickness*.60f,color,8);
+    return;
+  }
+  draw->AddCircle(center,r,color,20,thickness);
+  switch (state) {
+    case MonitorFeatureState::ACTIVE:
+      line(-.52f,.03f,-.16f,.39f);
+      line(-.16f,.39f,.56f,-.39f);
+      break;
+    case MonitorFeatureState::OFF: line(-.48f,0.f,.48f,0.f); break;
+    case MonitorFeatureState::FAILED:
+      line(-.43f,-.43f,.43f,.43f);
+      line(-.43f,.43f,.43f,-.43f);
+      break;
+    case MonitorFeatureState::PENDING: {
+      const ImVec2 points[]{at(-.39f,-.32f),at(-.24f,-.51f),at(.14f,-.55f),
+          at(.40f,-.34f),at(.36f,-.10f),at(.03f,.12f),at(.03f,.30f)};
+      draw->AddPolyline(points,7,color,ImDrawFlags_None,thickness);
+      draw->AddCircleFilled(at(.03f,.56f),thickness*.60f,color,8);
+      break;
+    }
+    case MonitorFeatureState::WARNING: break;
+  }
+}
+
+inline void DrawMinimalFeatureStates(const MonitorInputs& inputs) {
+  const char* labels[]{"NR","SR","FG"};
+  const MonitorFeatureState states[]{NrMonitorFeature(inputs.card),inputs.sr_state,inputs.fg_state};
+  const float available = ImGui::GetContentRegionAvail().x;
+  StyleScope muted;
+  muted.FontSize(SmallFontSize()*.90f).Color(ImGuiCol_Text,kMonitorLabelInk);
+  const float font = ImGui::GetFontSize();
+  float text_width = 0.f;
+  for (const auto* label : labels) text_width += ImGui::CalcTextSize(label).x;
+  const float icon_margin = font*.27f;
+  const float icon_size = (std::min)(font, (std::max)(font*.64f,
+      (available-text_width-3.f*icon_margin)/3.f));
+  const float gap = (std::min)(font*.95f, (std::max)(0.f,
+      (available-text_width-3.f*(icon_margin+icon_size))*.5f));
+  const float group_width=text_width+3.f*(icon_margin+icon_size)+2.f*gap;
+  ImGui::SetCursorPosX(ImGui::GetCursorPosX()+(std::max)(0.f,(available-group_width)*.5f));
+  for (size_t i = 0; i < std::size(labels); ++i) {
+    if (i) ImGui::SameLine(0.f,gap);
+    ImGui::TextUnformatted(labels[i]);
+    ImGui::SameLine(0.f,icon_margin);
+    const auto position = ImGui::GetCursorScreenPos();
+    DrawMonitorFeatureStatus(ImGui::GetWindowDrawList(),
+        ImVec2(position.x+icon_size*.5f,position.y+ImGui::GetTextLineHeight()*.5f),icon_size,states[i]);
+    ImGui::Dummy(ImVec2(icon_size,ImGui::GetTextLineHeight()));
+  }
+}
 
 // Physical screen coordinates with the UI scale used when they were saved.
 // The caller may copy this value to its existing settings persistence layer.
@@ -145,27 +239,52 @@ struct MonitorState {
   bool last_trends = false;
   bool raw_evidence = false;
   bool auto_fit = false;
+
+  bool WantsBoardPower() const noexcept { return custom ? custom_board_power : minimal || detailed; }
   bool settle_fit = false;
   float measured_height = 0.f;
+  bool custom = false, custom_board_power = false, last_custom = false, layout_preview = false;
+  uint64_t custom_revision = 0;
+  std::shared_ptr<const monitor_layout::Layout> custom_layout;
+  monitor_layout::Grid custom_grid;
+
+  void InstallCustom(const monitor_layout::Layout& layout) {
+    custom_layout=std::make_shared<monitor_layout::Layout>(layout);
+    custom_board_power=std::ranges::any_of(layout.cards,[](const monitor_layout::Card& card){
+      return card.metric==instruments::Describe(instruments::Id::BOARD_POWER).key && card.renderer_kind=="value";
+    });
+    ++custom_revision;
+  }
 };
 
 inline unsigned MonitorModeIndex(const MonitorState& state) {
-  return state.minimal ? 4u : (state.detailed ? 1u : 0u) + (state.trends ? 2u : 0u);
+  return state.custom && state.custom_layout ? 5u : state.minimal ? 4u : (state.detailed ? 1u : 0u) + (state.trends ? 2u : 0u);
 }
 
-inline void AdvanceMonitorMode(MonitorState* state) {
-  if (state == nullptr) return;
-  const unsigned next = (MonitorModeIndex(*state) + 1u) % 5u;
+inline void SetMonitorMode(MonitorState* state, unsigned next) {
+  if (state == nullptr || next > 5u) return;
+  if(next==5u){
+    if(state->custom_layout){state->custom=true;state->fit_content=state->auto_fit;}
+    return;
+  }
+  state->custom=false;
   state->detailed = next == 1u || next == 3u;
   state->minimal = next == 4u;
   state->trends = next == 2u || next == 3u;
   state->fit_content = state->auto_fit;
 }
 
+inline void AdvanceMonitorMode(MonitorState* state) {
+  if (state != nullptr) {
+    SetMonitorMode(state, (MonitorModeIndex(*state) + 1u) % (state->custom_layout?6u:5u));
+  }
+}
+
 struct MonitorActions {
   bool open_diagnostics = false;
   bool geometry_changed = false;
   bool settings_changed = false;
+  bool open_layout_editor = false;
 };
 
 inline MonitorGeometry ClampMonitorGeometry(MonitorGeometry geometry, ImVec2 work_pos, ImVec2 work_size,
@@ -273,7 +392,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
   const ImVec2 work_pos(0.f, 0.f);
   const ImVec2 work_size = ImGui::GetIO().DisplaySize;
   const float ui_scale = BodyFontSize() / 13.f;
-  const float minimum_height = state->minimal && !interactive ? 80.f : 120.f;
+  const float minimum_height = (state->minimal||state->custom) && !interactive ? 80.f : 120.f;
   const float gap = ImGui::GetFontSize();
   const float right_space = work_pos.x + work_size.x - menu_pos.x - menu_size.x - gap;
   const float left_space = menu_pos.x - work_pos.x - gap;
@@ -281,12 +400,10 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       || ImGui::GetContentRegionAvail().x < ImGui::GetFontSize() * 25.f);
   StyleScope theme;
   PushPanelTheme(theme);
-  theme.Color(ImGuiCol_TitleBg, CurrentTheme().bg_control)
-      .Color(ImGuiCol_TitleBgActive, CurrentTheme().bg_control_hover)
-      .Color(ImGuiCol_TitleBgCollapsed, CurrentTheme().bg_control);
+  theme.Color(ImGuiCol_Text,kMonitorValueInk);
+
   const float opacity = (std::isfinite(state->background_opacity)
       ? std::clamp(state->background_opacity, 0.f, 1.f) : .8f);
-  const bool contrast_text = standalone && !interactive && state->minimal && opacity == 0.f;
   for (ImGuiCol color : {ImGuiCol_WindowBg, ImGuiCol_ChildBg, ImGuiCol_Border, ImGuiCol_BorderShadow,
                          ImGuiCol_TitleBg, ImGuiCol_TitleBgActive, ImGuiCol_TitleBgCollapsed,
                          ImGuiCol_TableHeaderBg, ImGuiCol_TableBorderStrong, ImGuiCol_TableBorderLight,
@@ -304,7 +421,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
   bool geometry_applied = false;
   const bool view_changed = state->layout_initialized
       && (state->last_detailed != state->detailed || state->last_minimal != state->minimal
-          || state->last_trends != state->trends);
+          || state->last_trends != state->trends || state->last_custom != state->custom);
   const bool context_changed = state->layout_initialized && state->last_interactive != interactive;
   bool fit_content = state->fit_content || (view_changed && state->auto_fit) || context_changed;
   const bool settling_fit = standalone && interactive && state->settle_fit && state->auto_fit;
@@ -327,7 +444,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       } else if (standalone) {
         const float count = static_cast<float>(std::clamp(inputs.pass_count, 1u, 4u));
         float adjustment_height = 0.f;
-        for (unsigned i = 0; !state->minimal && i < (std::min)(inputs.pass_count, 4u); ++i) {
+        for (unsigned i = 0; !state->minimal && !state->custom && i < (std::min)(inputs.pass_count, 4u); ++i) {
           const auto& pass = inputs.passes[i];
           if (!pass.requested_stage.empty() && !pass.effective_stage.empty()
               && pass.requested_stage != pass.effective_stage) {
@@ -342,7 +459,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
                                            : ImVec2(work_pos.x + gap, work_pos.y + gap),
                            .size = ImVec2((std::min)((state->detailed ? 620.f : 480.f) * ui_scale,
                                                      side ? (right ? right_space : left_space) : work_size.x),
-                                         ((state->minimal ? 132.f : state->detailed ? 340.f + 156.f * count : 132.f + 62.f * count)
+                                         (((state->minimal||state->custom) ? 132.f : state->detailed ? 340.f + 156.f * count : 132.f + 62.f * count)
                                              + adjustment_height) * ui_scale),
                            .ui_scale = ui_scale, .valid = true};
       } else {
@@ -365,8 +482,9 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     // The persisted geometry's base scale predates ImGui's global FontScale
     // and DPI multipliers. Ensure three complete metric pairs fit in pixels,
     // including padding and a potential vertical scrollbar.
+    const float measured_minimum = (state->minimal||state->custom) ? instruments::DefaultColumnsMin() : MeasureSummaryMetrics().Width(3);
     const float minimum_width = (std::min)(work_size.x, (std::max)(320.f * ui_scale,
-        std::ceil(MeasureSummaryMetrics().Width(3) + ImGui::GetStyle().WindowPadding.x * 2.f
+        std::ceil(measured_minimum + ImGui::GetStyle().WindowPadding.x * 2.f
             + ImGui::GetStyle().ScrollbarSize)));
     if (state->geometry.size.x < minimum_width) {
       state->geometry.size.x = minimum_width;
@@ -391,7 +509,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       flags |= ImGuiWindowFlags_NoScrollbar;
     }
     if (standalone) {
-      flags |= ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoCollapse;
+      flags |= ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus;
       // A previous editable/legacy window may have been collapsed. Gameplay
       // has no title control with which to recover its contents.
       ImGui::SetNextWindowCollapsed(false, ImGuiCond_Always);
@@ -403,7 +521,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     if (state->pin) {
       flags |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize;
     }
-    const std::string title = std::string(Tr("Runtime monitor"))
+    const std::string title = !interactive ? "###nr_runtime_monitor" : std::string(Tr("Runtime monitor"))
         + (inputs.hotkey.empty() ? "" : " · " + inputs.hotkey)
         + (inputs.mode_hotkey.empty() ? "" : " · " + inputs.mode_hotkey)
         + "###nr_runtime_monitor";
@@ -434,8 +552,9 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         }
         actions.geometry_changed |= pin_changed;
         actions.settings_changed |= pin_changed;
-        if (tool(state->detailed ? "Compact" : "Details", "###monitor_details", "Detailed monitor")) {
-          state->detailed = !state->detailed;
+        if (!state->layout_preview && tool(state->detailed && !state->custom ? "Compact" : "Details", "###monitor_details", "Detailed monitor")) {
+          state->detailed = state->custom || !state->detailed;
+          state->custom=false;
           state->minimal = false;
           fit_content |= state->auto_fit;
           preserve_height = false;
@@ -452,15 +571,16 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           preserve_height = false;
           state->auto_fit = true;
         }
-        if (tool("Trends", "###monitor_trends", "Show performance history")) {
+        if (!state->layout_preview && !state->custom && tool("Trends", "###monitor_trends", "Show performance history")) {
           state->trends = !state->trends;
           fit_content |= state->auto_fit;
           preserve_height = false;
           actions.settings_changed = true;
         }
-        if (tool(state->minimal ? "Compact" : "Minimal", "###monitor_minimal",
+        if (!state->layout_preview && tool(state->minimal && !state->custom ? "Compact" : "Minimal", "###monitor_minimal",
                  state->minimal ? "Show execution chain" : "Hide execution chain")) {
-          state->minimal = !state->minimal;
+          state->minimal = state->custom || !state->minimal;
+          state->custom=false;
           state->detailed = false;
           fit_content |= state->auto_fit;
           preserve_height = false;
@@ -478,6 +598,9 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           }
           ImGui::EndPopup();
         }
+        if (!state->layout_preview && tool("Edit monitor layout", "###monitor_customize", "Edit monitor layout")) {
+          actions.open_layout_editor=true;
+        }
       }
     }
     const auto row = [](const char* label, const std::string& value) {
@@ -487,45 +610,66 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       ImGui::TableNextColumn();
       ImGui::TextWrapped("%s", value.empty() ? Tr("Pending confirmation") : value.c_str());
     };
-    ImGui::PushStyleColor(ImGuiCol_Text, ToneColor(inputs.card.tone));
-    const char* conclusion = (inputs.current_conclusion.empty() ? Tr(inputs.card.title) : inputs.current_conclusion.c_str());
-    if (inputs.current_conclusion.empty()) {
-      switch (inputs.card.id) {
-        case CardId::kOffByUser: conclusion = Tr("NR disabled"); break;
-        case CardId::kActive: conclusion = Tr(inputs.card.fg_submitted_frames.has_value()
-            ? "NR submitted before FG" : "NR running normally"); break;
-        case CardId::kStarting: conclusion = Tr(inputs.card.tone == CardTone::kWarn ? "Needs attention" : "Checking NR"); break;
-        default: break;
+    if (state->minimal||state->custom) {
+      DrawMinimalFeatureStates(inputs);
+    } else {
+      ImGui::PushStyleColor(ImGuiCol_Text, ToneColor(inputs.card.tone));
+      const char* conclusion = (inputs.current_conclusion.empty() ? Tr(inputs.card.title) : inputs.current_conclusion.c_str());
+      if (inputs.current_conclusion.empty()) {
+        switch (inputs.card.id) {
+          case CardId::kOffByUser: conclusion = Tr("NR disabled"); break;
+          case CardId::kActive: conclusion = Tr(inputs.card.fg_submitted_frames.has_value()
+              ? "NR submitted before FG" : "NR running normally"); break;
+          case CardId::kStarting: conclusion = Tr(inputs.card.tone == CardTone::kWarn ? "Needs attention" : "Checking NR"); break;
+          default: break;
+        }
       }
+      ImGui::TextWrapped("%s", conclusion);
+      ImGui::PopStyleColor();
     }
-    DrawHudText(conclusion, contrast_text, true);
-    ImGui::PopStyleColor();
     const float font = ImGui::GetFontSize();
-    DrawStatusMetrics(inputs.summary, ImGui::GetContentRegionAvail().x, contrast_text);
+    if(state->custom&&state->custom_layout){
+      const float max_height=state->auto_fit
+          ?(std::max)(font*3.f,work_size.y-font*5.f)
+          :(std::max)(font*3.f,ImGui::GetContentRegionAvail().y-font);
+      monitor_layout::DrawGrid(*state->custom_layout,inputs.instruments,&state->custom_grid,state->custom_revision,
+          ImGui::GetContentRegionAvail().x,max_height);
+    }else if (state->minimal) {
+      instruments::DrawDefault(inputs.instruments, ImGui::GetContentRegionAvail().x, interactive);
+    }else DrawStatusMetrics(inputs.summary, ImGui::GetContentRegionAvail().x,true);
     const auto field = [](const char* label, const std::string& value) {
       ImGui::TextWrapped("%s: %s", Tr(label), value.empty() ? Tr("Pending confirmation") : value.c_str());
     };
-    if (state->detailed && inputs.output_rates.collector_error) {
+    if (state->detailed&&!state->custom) {
+      const auto& d = inputs.instruments;
+      const auto p99 = d.Read(instruments::Id::P99).value;
+      field("P99 frame time", p99 ? std::string(d.Value(instruments::Id::P99)) + " ms" : "—");
+      const auto power = d.Read(instruments::Id::BOARD_POWER).value;
+      field("GPU power", power ? std::string(d.Value(instruments::Id::BOARD_POWER)) + " W" : "—");
+      instruments::InstrumentTooltip(d, instruments::Describe(instruments::Id::BOARD_POWER));
+      if (d.power.adapter_name[0]) {
+        ImGui::TextWrapped("%s · %s", d.power.adapter_name.data(),
+            d.power.provider == presentmon::hardware::Provider::NONE ? Tr("Unknown") : presentmon::hardware::ProviderName(d.power.provider).data());
+      } else {
+        ImGui::TextDisabled("%s", Tr(instruments::PowerState(d.power.state)));
+      }
+    }
+    if (state->detailed && !state->custom && inputs.output_rates.collector_error) {
       ImGui::TextDisabled("PresentMon: Win32 %u", inputs.output_rates.collector_error);
     }
-    if (!inputs.dlaa.empty()) {
-      if (contrast_text) {
-        DrawHudText((std::string(Tr("DLAA")) + ": " + inputs.dlaa).c_str(), true, true);
-      } else {
-        field("DLAA", inputs.dlaa);
-      }
+    if (!state->minimal && !state->custom && !inputs.super_resolution.empty()) {
+      field("DLSS SR", inputs.super_resolution);
     }
-    if (!inputs.edit_reuse_effective.empty()) {
-      if (contrast_text) {
-        DrawHudText((std::string(Tr(text::kEditReuseMonitorRequested)) + " | " + inputs.edit_reuse_effective).c_str(), true, true);
-      } else {
-        ImGui::TextWrapped("%s | %s", Tr(text::kEditReuseMonitorRequested), inputs.edit_reuse_effective.c_str());
-      }
+    if (state->detailed && !state->custom && !inputs.scene.empty()) {
+      ImGui::TextWrapped("%s", inputs.scene.c_str());
+    }
+    if (!state->custom && !inputs.edit_reuse_effective.empty()) {
+      ImGui::TextWrapped("%s | %s", Tr(text::kEditReuseMonitorRequested), inputs.edit_reuse_effective.c_str());
       if (!inputs.edit_reuse_reason.empty()) {
-        DrawHudText(inputs.edit_reuse_reason.c_str(), contrast_text, true);
+        ImGui::TextWrapped("%s", inputs.edit_reuse_reason.c_str());
       }
     }
-    if (!inline_mode && !state->minimal) {
+    if (!inline_mode && !state->minimal && !state->custom) {
       ImGui::SeparatorText(Tr("Execution chain"));
       const unsigned count = (std::min)(inputs.pass_count, 4u);
       if (count == 0) {
@@ -628,10 +772,10 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         ImGui::PopID();
       }
       if (pass_table) ImGui::EndTable();
-    } else if (inline_mode && !state->minimal) {
+    } else if (inline_mode && !state->minimal && !state->custom) {
       field("Stage", inputs.summary.stage);
     }
-    if (!inline_mode && state->trends) {
+    if (!inline_mode && state->trends && !state->custom) {
       ImGui::SeparatorText(Tr("Trends"));
       const int seconds = (state->history_seconds == 10 || state->history_seconds == 60 ? state->history_seconds : 30);
       if (interactive) {
@@ -699,13 +843,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           if (!first_label) {
             SameLineIfFits(ImGui::CalcTextSize(Tr(names[metric])).x + font * 2.f);
           }
-          if (contrast_text) {
-            StyleScope ink;
-            ink.Color(ImGuiCol_Text, colors[metric]);
-            DrawHudText((std::string(reference ? "~ " : "") + Tr(names[metric])).c_str(), true);
-          } else {
-            ImGui::TextColored(colors[metric], "%s%s", reference ? "~ " : "", Tr(names[metric]));
-          }
+          ImGui::TextColored(colors[metric], "%s%s", reference ? "~ " : "", Tr(names[metric]));
           first_label = false;
         }
         const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -724,9 +862,6 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         char range[96];
         std::snprintf(range, sizeof(range), "0–%.1f %s", maximum, unit);
         const auto axis_text = [&](ImVec2 at, const char* text) {
-          if (contrast_text) {
-            DrawHudTextOutline(at, ImGui::GetStyleColorVec4(ImGuiCol_Text), text);
-          }
           draw->AddText(at, ImGui::GetColorU32(ImGuiCol_Text), text);
         };
         axis_text(ImVec2(left, origin.y + 2.f), available ? range : "—");
@@ -807,16 +942,16 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     }
     if (!inline_mode) {
       if (!inputs.current_limit.empty()) {
-        DrawHudText(inputs.current_limit.c_str(), contrast_text, true);
+        ImGui::TextWrapped("%s", inputs.current_limit.c_str());
       }
       if (!inputs.gpu_notice.empty()) {
         StyleScope muted;
         muted.Color(ImGuiCol_Text, CurrentTheme().text_secondary);
-        DrawHudText(inputs.gpu_notice.c_str(), contrast_text, true);
+        ImGui::TextWrapped("%s", inputs.gpu_notice.c_str());
       }
     }
     // Passive gameplay submits no disclosure controls; edit mode owns raw evidence.
-    const bool raw_evidence = !inline_mode && !state->minimal && state->detailed && interactive
+    const bool raw_evidence = !inline_mode && !state->minimal && !state->custom && state->detailed && interactive
         && ImGui::CollapsingHeader((std::string(Tr("Raw evidence")) + "###monitor_raw_evidence").c_str(),
                                    ImGuiTreeNodeFlags_NoAutoOpenOnLog);
     if (raw_evidence != state->raw_evidence) {
@@ -981,6 +1116,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     state->last_detailed = state->detailed;
     state->last_minimal = state->minimal;
     state->last_trends = state->trends;
+    state->last_custom = state->custom;
     ImGui::End();
   }
   return actions;

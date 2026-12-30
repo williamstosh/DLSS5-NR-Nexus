@@ -181,7 +181,7 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
   create.window.description = &application;
   create.window.color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   create.abi_version = backend::HDR_FRONTEND_ABI_VERSION;
-  enum class Owner { DIRECT, VFG, MANAGED };
+  enum class Owner { DIRECT, VFG, MANAGED, TRANSPORT };
   struct Case {
     Owner owner;
     DXGI_FORMAT format;
@@ -196,6 +196,7 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
       {Owner::DIRECT, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 4, true},
       {Owner::VFG, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true},
       {Owner::MANAGED, DXGI_FORMAT_B8G8R8A8_UNORM, 1, false},
+      {Owner::TRANSPORT, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, false},
       {Owner::DIRECT, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true, true}};
   for (const auto [owner_type, format, samples, linear, split] : cases) {
     const bool paced = owner_type == Owner::VFG;
@@ -223,6 +224,10 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
     create.hdr = &test;
     create.video = (paced ? &video : nullptr);
     create.abi_version = split ? backend::HDR_HOST_GUI_FRONTEND_ABI_VERSION : backend::HDR_FRONTEND_ABI_VERSION;
+    create.transport_only = owner_type == Owner::TRANSPORT;
+    if (create.transport_only) {
+      create.abi_version = backend::HDR_TRANSPORT_FRONTEND_ABI_VERSION;
+    }
     create.record_hdr_host_gui = split ? +[](backend::HdrOutputDx12* output, const backend::HdrHostGuiFrameDx12* layer,
                                            backend::HdrHostGuiResultDx12* result) noexcept -> HRESULT {
       auto& probe = *static_cast<Probe*>(output);
@@ -271,6 +276,49 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
       continue;
     }
     require(result == backend::WindowResult::READY && frontend, "DX11 HDR frontend creation");
+    if (create.transport_only) {
+      constexpr auto PQ = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+      constexpr auto LINEAR = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+      backend::HdrTargetDx12 target;
+      UINT bytes = sizeof(target);
+      const auto attached = [&] { return frontend->GetPrivateData(backend::HDR_OUTPUT_DXGI, &bytes, &target); };
+      DXGI_SWAP_CHAIN_DESC1 logical{}, physical{};
+      test.retry = false;
+      require(frontend->GetDesc1(&logical) == S_OK && logical.Format == format && attached() == S_OK
+              && frontend->Present(0, 0) == E_ABORT && frontend->Present(0, 0) == S_OK
+              && test.source.color_space == LINEAR && test.delivered.color_space == PQ && test.recordings == 2,
+              "DX11 FP16 starts with linear source and converted ten-bit delivery");
+      require(frontend->SetColorSpace1(PQ) == S_OK
+              && frontend->ResizeBuffers(0, 96, 64, DXGI_FORMAT_R10G10B10A2_UNORM, 0) == S_OK
+              && attached() == DXGI_ERROR_NOT_FOUND && frontend->Present(0, 0) == S_OK
+              && test.source.color_space == PQ && test.resumed == PQ && test.recordings == 2,
+              "DX11 pre-signalled ten-bit PQ bypasses the transport");
+      DXGI_HDR_METADATA_HDR10 metadata{.MaxMasteringLuminance = 740};
+      require(frontend->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(metadata), &metadata) == S_OK
+              && frontend->ResizeBuffers(0, 96, 64, format, 0) == S_OK && attached() == S_OK
+              && frontend->Present(0, 0) == S_OK && test.source.color_space == LINEAR
+              && test.resumed == PQ && test.recordings == 3 && test.retirements != 0,
+              "DX11 returning to FP16 restores linear-to-PQ delivery");
+      require(frontend->ResizeBuffers(0, 96, 64, DXGI_FORMAT_B8G8R8A8_UNORM, 0) == S_OK
+              && attached() == DXGI_ERROR_NOT_FOUND && test.physical->GetDesc1(&physical) == S_OK
+              && physical.Format == DXGI_FORMAT_R8G8B8A8_UNORM && frontend->Present(0, 0) == S_OK
+              && test.source.color_space == create.window.color_space && test.resumed == create.window.color_space
+              && test.recordings == 3, "DX11 restores the ordinary BGRA bridge and SDR signal");
+      frontend.Reset();
+      auto direct = create;
+      direct.hdr = nullptr;
+      direct.transport_only = false;
+      direct.resolve_fsr_hudless = +[](IDXGISwapChain4*, const backend::WindowFrameDx12*, backend::FsrHudlessDx12*) noexcept {
+        return false;
+      };
+      test.target = {format, LINEAR};
+      require(test.references == 1 && NexusTemporalCreateConfiguredFrontendDx11(&direct, &functions, &owner, &frontend)
+                  == backend::WindowResult::READY && attached() == DXGI_ERROR_NOT_FOUND
+              && frontend->Present(0, 0) == S_OK && test.source.color_space == LINEAR && test.recordings == 3,
+              "DX11 resolver-only ABI preserves native FP16");
+      std::cout << "DX11_HDR_TRANSPORT fp16_pq=1 native_pq=1 restored_sdr=1 native_fp16=1\n";
+      continue;
+    }
     if (split) {
       ComPtr<ID3D11Texture2D> app, gui;
       ComPtr<ID3D11RenderTargetView> app_view, gui_view;
@@ -332,6 +380,19 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
       ComPtr<ID3D11RenderTargetView> view;
       require(frontend->GetBuffer(0, IID_PPV_ARGS(&texture)) == S_OK
               && SUCCEEDED(create.application_device->CreateRenderTargetView(texture.Get(), nullptr, &view)), "DX11 HDR application draw");
+      if (srgb && samples == 1) {
+        D3D11_RENDER_TARGET_VIEW_DESC actual{};
+        view->GetDesc(&actual);
+        require(actual.Format == application.Format, "DX11 native sRGB default RTV stays sRGB");
+        actual.Format = (format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM);
+        ComPtr<ID3D11RenderTargetView> linear, encoded;
+        require(SUCCEEDED(create.application_device->CreateRenderTargetView(texture.Get(), &actual, &linear)),
+                "DX11 native sRGB backbuffer supports ReShade linear RTV");
+        actual.Format = format;
+        require(SUCCEEDED(create.application_device->CreateRenderTargetView(texture.Get(), &actual, &encoded)),
+                "DX11 native sRGB backbuffer supports ReShade sRGB RTV");
+      }
       if (paced) {
         backend::ApplicationFrameIdentityDxgi identity;
         backend::VideoHostColorDxgi route;

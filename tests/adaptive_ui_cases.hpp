@@ -81,6 +81,20 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     void get_acceleration_structure_size(reshade::api::acceleration_structure_type type, reshade::api::acceleration_structure_build_flags flags, uint32_t input_count, const reshade::api::acceleration_structure_build_input *inputs, uint64_t *out_size, uint64_t *out_build_scratch_size, uint64_t *out_update_scratch_size) const override { throw std::logic_error("unsupported output fixture operation"); }
     bool get_pipeline_shader_group_handles(reshade::api::pipeline pipeline, uint32_t first, uint32_t count, void *out_handles) override { throw std::logic_error("unsupported output fixture operation"); }
   } device;
+  // Offscreen identity is still a COM object. Returning the ReShade runtime
+  // object itself lets DXGI's QueryInterface call the wrong vtable.
+  struct NativeOutput final : IUnknown {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** output) override {
+      if (!output) return E_POINTER;
+      *output = nullptr;
+      if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+      *output = static_cast<IUnknown*>(this);
+      AddRef();
+      return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+  } native_output;
   std::array<reshade::api::resource, 2> buffers{{{0xADA100}, {0xADA200}}};
   HWND window = nullptr;
   uint32_t current_buffer = 0;
@@ -130,7 +144,9 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     saved_xefg.swap(fixture_rate::internal::state.xefg);
     saved_options.swap(fixture_rate::internal::state.native_options);
   }
-  uint64_t get_native() const override { return (bound_native != 0 ? bound_native : reinterpret_cast<uintptr_t>(this)); }
+  uint64_t get_native() const override {
+    return bound_native != 0 ? bound_native : reinterpret_cast<uintptr_t>(static_cast<const IUnknown*>(&native_output));
+  }
   void get_private_data(const uint8_t guid[16], uint64_t *data) const override { throw std::logic_error("unsupported output fixture operation"); }
   void set_private_data(const uint8_t guid[16], const uint64_t data) override { throw std::logic_error("unsupported output fixture operation"); }
   reshade::api::device *get_device() override { return &device; }
@@ -212,6 +228,14 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
   void reload_effect_next_frame(const char *effect_name) override { throw std::logic_error("unsupported output fixture operation"); }
   void export_current_preset(const char *path) const override { throw std::logic_error("unsupported output fixture operation"); }
   void save_screenshot(const char *postfix = nullptr) override { throw std::logic_error("unsupported output fixture operation"); }
+};
+
+// The headless effects fixtures have no ImGui function table. Give the
+// menu its own output so the full overlay callback runs the color handoff
+// without polling the desktop controller or drawing on the test output.
+struct OfflineMenuRuntime final : OutputRuntimeFixture {
+  OfflineMenuRuntime() : OutputRuntimeFixture(false) { fixture_runtime::monitor_runtime = this; }
+  ~OfflineMenuRuntime() { fixture_runtime::monitor_runtime = saved_owner; }
 };
 
 #endif
@@ -479,6 +503,10 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     runtime::monitor_snapshot.attempted_ns = 0;
     return refresh_monitor().monitor;
   };
+  const auto previous_fg_request = runtime::independent_fg_enabled.exchange(1);
+  check(monitor_for({}).summary.fg == ui::Tr("Pending confirmation"),
+        "requested FG without an output receipt stays pending");
+  runtime::independent_fg_enabled = 0;
   check(monitor_for({}).summary.fg == "—", "unknown FG is not labelled disabled");
   check(monitor_for({.fg_off = true}).summary.fg == ui::Tr("Not enabled"), "confirmed disabled FG has a distinct value");
   const auto& observed = monitor_for({.available = true, .source = rate::Source::NATIVE_STATE, .fps = 153.,
@@ -488,6 +516,7 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
         "a fractional SDK window estimate is not rounded into the current submitted or displayed group");
   check(observed.summary.fg_tip.find("Observed") != std::string::npos,
         "FG estimation and source details remain discoverable in its tooltip");
+  runtime::independent_fg_enabled = previous_fg_request;
   const auto saved_route = runtime::ui_fg_route;
   const auto saved_hook = runtime::hook_point.load();
   const bool saved_vulkan = runtime::vulkan_present_seen.load();
@@ -537,7 +566,7 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     runtime::pass_resolution_mode[0] = 2;
     runtime::pass_resolution_scale[0] = 1.f;
     runtime::pass_stage[0] = 1;
-    for (const auto& [label, stored] : {std::pair{"Upscaled", 0u}, {"Render", 1u}}) {
+    for (const auto& [label, stored] : {std::pair{"After SR", 0u}, {"Before SR", 1u}}) {
       runtime::hook_point = runtime::kHookPresent;
       frame(); frame();
       check(!find(label).disabled, "adaptive Present permits a supported return to inline execution");
@@ -548,10 +577,10 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
   }
   hook_editor_fixture = false;
   runtime::stack_passes = 1;
-  runtime::ui_menu_page = 0;
+  runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING);
   runtime::ui_classic_layout = false;
   for (const bool minimum_reached : {false, true}) {
-    for (const auto& [label, stored] : {std::pair{"Upscaled", 0u}, {"Render", 1u}}) {
+    for (const auto& [label, stored] : {std::pair{"After SR", 0u}, {"Before SR", 1u}}) {
       runtime::hook_point = runtime::kHookPresent;
       namespace adaptive = renodx::addons::dlss5::adaptive_resolution;
       adaptive::Session session;
@@ -704,8 +733,8 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     frame(); frame();
   };
   confirm_stage_size();
-  for (const auto& [label, stage] : {std::pair{"Upscaled", runtime::kHookUpscaled},
-           {"Render", runtime::kHookRender}, {"Upscaled", runtime::kHookUpscaled}, {"Present", runtime::kHookPresent}}) {
+  for (const auto& [label, stage] : {std::pair{"After SR", runtime::kHookUpscaled},
+           {"Before SR", runtime::kHookRender}, {"After SR", runtime::kHookUpscaled}, {"Present", runtime::kHookPresent}}) {
     check(!find(label).disabled, "continuous adaptive Stage changes remain interactive on the complete Quality page");
     click(find(label));
     if (runtime::stage_edit::pending) click(find("confirm_stage_change"));

@@ -94,8 +94,12 @@ inline void Draw() {
   if (!pending || !confirmation_required) return;
   const auto display = ImGui::GetIO().DisplaySize;
   ImGui::SetNextWindowPos(ImVec2(display.x * .5f, display.y * .5f), ImGuiCond_Appearing, ImVec2(.5f, .5f));
-  const float column_width = (std::max)({ImGui::CalcTextSize("Upscaled").x, ImGui::CalcTextSize(ui::Tr("Before")).x,
-      ImGui::CalcTextSize(ui::Tr("After")).x, ImGui::CalcTextSize(ui::Tr("Inherited")).x});
+  const float column_width = (std::max)({
+      ImGui::CalcTextSize(ui::StageDisplayName(stage_plan::Stage::RENDER)).x,
+      ImGui::CalcTextSize(ui::StageDisplayName(stage_plan::Stage::UPSCALED)).x,
+      ImGui::CalcTextSize(ui::StageDisplayName(stage_plan::Stage::PRESENT)).x,
+      ImGui::CalcTextSize(ui::Tr("Before")).x, ImGui::CalcTextSize(ui::Tr("After")).x,
+      ImGui::CalcTextSize(ui::Tr("Inherited")).x});
   const float desired_width = column_width * 3.f + ImGui::GetFontSize() * 3.f + ImGui::GetStyle().CellPadding.x * 6.f
       + ImGui::GetStyle().WindowPadding.x * 2.f;
   const float width = (std::max)(1.f, (std::min)(desired_width, display.x - 24.f));
@@ -142,7 +146,7 @@ inline void Draw() {
         ImGui::TableNextColumn();
         ImGui::Text("P%u", pass + 1);
         ImGui::TableNextColumn();
-        ImGui::TextUnformatted(stage_plan::Name(old_plan.requested[pass]));
+        ImGui::TextUnformatted(ui::StageDisplayName(old_plan.requested[pass]));
         if (pass >= old_count) {
           ImGui::TextDisabled("%s", ui::Tr("Off"));
         }
@@ -151,7 +155,7 @@ inline void Draw() {
         }
         ImGui::TableNextColumn();
         if (old_plan.requested[pass] != new_plan.requested[pass]) ImGui::PushStyleColor(ImGuiCol_Text, ui::CurrentTheme().accent);
-        ImGui::TextUnformatted(stage_plan::Name(new_plan.requested[pass]));
+        ImGui::TextUnformatted(ui::StageDisplayName(new_plan.requested[pass]));
         if (old_plan.requested[pass] != new_plan.requested[pass]) ImGui::PopStyleColor();
         if (pass >= new_count) {
           ImGui::TextDisabled("%s", ui::Tr("Off"));

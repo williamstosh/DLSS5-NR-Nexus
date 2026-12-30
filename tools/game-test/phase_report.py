@@ -6,6 +6,7 @@ import re
 
 import numpy as np
 
+from fg_timing import etw_int
 from phase_capture import validate_batch
 from static_capture import ROOT, read, sha
 
@@ -103,6 +104,42 @@ def _sheet(report, frames):
             canvas.paste(image, (x, y))
             draw.text((x + 2, y + 98), f"{g['sequence']}  {label}  {'ETW' if g['exact_group'] else '?'}", fill='white')
     return canvas
+
+
+def attach_guides(report, trace, receipt):
+    """Attach optional resource records. Never infer a display from a guide read."""
+    if (not trace['valid'] or report['pid'] != trace['pid'] or trace['pid'] != receipt['pid']
+            or receipt['qpc_frequency'] != trace['qpc_frequency'] or receipt['etl_sha256'] != report['etl_sha256']):
+        raise ValueError('Phase and scene trace identities differ')
+    by_source, by_output = defaultdict(list), defaultdict(list)
+    output_keys = ('Output', 'OutputDevice', 'OutputView', 'OutputGeneration')
+
+    def output(fields):
+        return tuple(etw_int(fields.get(name)) for name in output_keys)
+
+    for event in trace['scene_events']:
+        if not receipt['start_qpc'] <= event['qpc'] <= receipt['end_qpc']:
+            continue
+        fields = event['fields']
+        if event['task'] == 'SceneConsumer':
+            by_output[output(fields), etw_int(fields['Sequence'])].append(event)
+        else:
+            prefix = 'Source' if event['task'] == 'AmdFlowDx11NrUse' else ''
+            by_source[etw_int(fields[prefix+'Epoch']), etw_int(fields[prefix+'Sequence'])].append(event)
+
+    for period in report['periods'].values():
+        for group in period['groups']:
+            sequence = group['sequence']
+            records = by_source.get((group['epoch'], sequence), [])
+            # The DX11 NR receipt carries both the source epoch and the physical
+            # output identity. The scene epoch belongs to the output, not FG.
+            owners = {output(e['fields']) for e in records if e['task'] == 'AmdFlowDx11NrUse'}
+            consumers = []
+            if len(owners) == 1:
+                owner, = owners
+                consumers = by_output.get((owner, sequence), [])
+            group['guide_events'] = records
+            group['scene_consumers'] = [e['fields'] for e in consumers]
 
 
 def analyze(out, events, timing, *, etl_sha256, periods_sha256, preview=None):

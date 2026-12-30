@@ -75,6 +75,7 @@ HANDLE WINAPI Set(UINT format, HANDLE memory) {
 }
 }  // namespace clipboard_fixture
 std::string fg_method_preview;
+std::map<ImGuiID, std::string> combo_previews;
 struct CarrierPanelFixture {
   uint32_t observed = 0;
   renodx::addons::dlss5::bridge::SourceTuningControl tuning;
@@ -83,6 +84,7 @@ struct CarrierPanelFixture {
 std::optional<CarrierPanelFixture> carrier_panel;
 namespace ImGui {
 inline bool ObservedBeginCombo(const char* id, const char* preview, ImGuiComboFlags flags = 0) {
+  if (preview) combo_previews[GetID(id)] = preview;
   if (std::string_view(id) == "##fg_method") fg_method_preview = preview;
   if (carrier_panel && preview != nullptr) carrier_panel->previews.insert_or_assign(id, preview);
   return BeginCombo(id, preview, flags);
@@ -188,6 +190,7 @@ inline BOOL WINAPI Foreground(HWND window) {
 #define GetWindowThreadProcessId native_window_fixture::WindowThreadProcessId
 #endif
 #undef IMGUI_VERSION_NUM
+#define NR_NEXUS_TEST_DIRECT_IMGUI
 #include "ui/runtime_monitor.hpp"
 #include "dlssnr.hpp"
 #include "bridge_params.hpp"
@@ -282,7 +285,10 @@ void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect
   // BeginCombo does not emit ItemInfo in the pinned ImGui version.
   if (context->CurrentWindow != nullptr && !context->CurrentWindow->IDStack.empty()) {
     auto* window = context->CurrentWindow;
-    for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels", "##nr_pages"}) {
+    // A clipped InputTextWithHint also submits its ID before emitting ItemInfo;
+    // the scoped DIY card label must remain discoverable by the actual click/scroll helper.
+    for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels", "##nr_pages", "##stage_value",
+                              "##monitor_card_name"}) {
       if (id == window->GetID(label)) {
         items[id].label = label;
       }
@@ -328,11 +334,11 @@ std::string dropped_key;
 unsigned rejected_writes = 0;
 // Locked by the production configuration wrapper around the add-on API.
 bool defer_fg_switch = false;
-std::optional<std::string> deferred_fg_switch, deferred_guide;
+std::optional<std::string> deferred_fg_switch, deferred_input;
 std::optional<std::string>* DeferredFgKey(std::string_view key) {
   if (!defer_fg_switch) return nullptr;
   if (key == "NRIndependentFG") return &deferred_fg_switch;
-  if (key == "NRTemporalGuideEstimation") return &deferred_guide;
+  if (key == "NRFrameGenerationInput") return &deferred_input;
   return nullptr;
 }
 
@@ -394,9 +400,11 @@ extern "C" __declspec(dllexport) bool ReShadeGetConfigValue(
   return true;
 }
 unsigned configuration_writes = 0;
+std::atomic_uint32_t legacy_guide_writes{0};
 extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, const char* value) {
   ++configuration_writes;
+  if (key != nullptr && std::strcmp(key, "NRPresentGuides") == 0) ++legacy_guide_writes;
   if (configuration_fixture::dropped_key == key) {
     ++configuration_fixture::rejected_writes;
     return;
@@ -551,7 +559,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     load_theme_case("", ui::ThemeId::CYBER_NEON);
     load_theme_case("[OTHER]\nValue=1\n", ui::ThemeId::CYBER_NEON);
     const std::string section = std::string("[") + runtime::kConfigSection + "]\n";
-    load_theme_case((section + "UiTheme=cyber_neon\nNREditReuse=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+    load_theme_case((section + "UiTheme=obsidian\n").c_str(), ui::ThemeId::OBSIDIAN);
+  load_theme_case((section + "UiTheme=cyber_neon\nNREditReuse=1\n").c_str(), ui::ThemeId::CYBER_NEON);
     check(runtime::edit_reuse_enabled.load(), "explicit x2 edit reuse survives production INI loading");
     load_theme_case((section + "UiTheme=cyber_neon\nNREditReuse=0\n").c_str(), ui::ThemeId::CYBER_NEON);
     check(!runtime::edit_reuse_enabled.load(), "explicit x2 Off survives production INI loading");
@@ -571,7 +580,17 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto& preset = runtime::kSetDlssSrPreset;
       const auto& quality = runtime::kSetDlssSrQuality;
       const auto& enabled = runtime::kSetUnifiedDlssSr;
-      const auto previous = runtime::profile_ui::Snapshot();
+      const auto* target = presets::FindRule(runtime::kSetDlssSrMode.key);
+      for (unsigned mode = 0; mode <= 7; ++mode) {
+        check(target && adapter::ValidateValue(*target, mode)
+                  && adapter::PreviewValue(target, mode) == ui::Tr(runtime::kDlssSrTargetModes[mode]),
+              "The player target and import preview use identical SR mode values");
+      }
+      check(!adapter::ValidateValue(*target, 8u) && !adapter::ValidateValue(*target, 3.5),
+            "An invalid SR target cannot select a quality mode");
+      auto expected_profile = runtime::profile_ui::Snapshot();
+      expected_profile[enabled.key] = true;
+      expected_profile[preset.key] = 11u;
       enabled.Commit(1.f);
       preset.Commit(11.f);
       quality.Commit(3.f);
@@ -579,8 +598,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto active = sr::ReadSettings();
       check(active == sr::Settings{.enabled = true, .preset = 11} && quality.Get() == 3.f
                 && !sr::unified_ratio && !sr::ResolveRatio(sr::GameMode::QUALITY).basis_points
-                && previous == runtime::profile_ui::Snapshot(),
-            "an earlier SR mode picks the editor without enabling a render override");
+                && expected_profile == runtime::profile_ui::Snapshot(),
+            "the Slot records the SR request and model while the old editor leaves rendering alone");
       const auto& balanced = runtime::kSetDlssSrRatios[static_cast<size_t>(sr::GameMode::BALANCED)];
       const auto* balanced_rule = presets::FindRule(balanced.key);
       check(adapter::PreviewValue(balanced_rule, 6667u) == "66.67%"
@@ -601,6 +620,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 5000
                 && balanced.Get() == 6667.f && sr::ReadSettings() == active,
             "explicit unified ratio survives reload without overwriting saved individual ratios");
+      const auto before_vsr = runtime::profile_ui::Snapshot();
       runtime::kSetVideoSrVulkanInput.Commit(50.f);
       runtime::kSetVideoSrVulkanInput.Commit(24.f);
       check(sr::video::RequestedVulkanInputPercent() == 100u, "VSR off leaves Vulkan window sizes unchanged");
@@ -614,7 +634,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(sr::video::mode == 2u && sr::video::quality == 4u && sr::video::strength == 65u
                 && sr::video::passes_before == 1u && sr::video::vulkan_input_percent == 50u
                 && sr::video::RequestedVulkanInputPercent() == 100u && sr::ReadSettings() == active
-                && previous == runtime::profile_ui::Snapshot(),
+                && before_vsr == runtime::profile_ui::Snapshot(),
             "VSR choices survive reload independently of DLSS SR and profile slots");
       check(adapter::PreviewValue(presets::FindRule("NRVideoSRMode"), 2u) == ui::Tr("Deblur only")
                 && adapter::PreviewValue(presets::FindRule("NRVideoSRMode"), 3u) == "3"
@@ -625,13 +645,16 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto page = adapter::DefaultsDocument(0);
       const auto advanced = adapter::DefaultsDocument(2);
       for (const auto* field : runtime::kDlssSrSettings) {
+        const bool managed = !std::string_view(field->key).starts_with("NRVideoSR")
+            && field != &runtime::kSetDlssSrQuality;
         check(backup.settings.at(field->key) == adapter::ReadSetting(field->key)
-                  && page.settings.contains(field->key) && !advanced.settings.contains(field->key)
-                  && !runtime::profile_ui::Managed(field->key),
-              "game-specific SR fields are backed up and reset by the Quality page");
+                  && !page.settings.contains(field->key) && !advanced.settings.contains(field->key)
+                  && runtime::profile_ui::Managed(field->key) == managed,
+              "Slots include SR requests, not VSR or the old editor; page resets preserve all of them");
       }
       const auto* rule = presets::FindRule(preset.key);
       check(rule != nullptr && adapter::ValidateValue(*rule, 0u) && adapter::ValidateValue(*rule, 13u)
+                && adapter::ValidateValue(*rule, sr::RECOMMENDED_PRESET)
                 && !adapter::ValidateValue(*rule, 9u) && !adapter::ValidateValue(*rule, 11.5),
             "preset import skips unavailable DLSS model codes and fractional hints");
       preset.Commit(7.f);
@@ -646,7 +669,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                          "NRDLSSSRRatioBalanced=6600.1\nNRIndependentFG=2.5\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(sr::ReadSettings() == sr::Settings{} && runtime::kSetIndependentFg.Get() == 0.f
                 && !sr::unified_ratio && !sr::global_ratio && !balanced.Get() && !quality.Get(),
-            "malformed preferences cannot opt in to SR or native-only FG");
+            "malformed preferences cannot opt in to SR or FG");
       std::puts("PASS unified DLSS SR settings and game-specific preset scope");
       check(video_defaults(), "malformed VSR keys never opt in and revert each invalid value to its default");
       std::puts("PASS NVIDIA VSR settings and game-specific preset scope");
@@ -751,7 +774,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto& amd_detail = runtime::kSetAmdAnalysisDetail;
       const auto& amd_size = runtime::kSetAmdAnalysisSize;
       const auto& nvof_preset = runtime::kSetNvofPreset;
-      const auto check_defaults = [&] {
+      const auto check_defaults = [&](bool first_install) {
         const auto nvof = runtime::RequestedTemporalNvof();
         check(engine.Get() == 3.f && engine.fallback == 3.f
                   && runtime::independent_fg_startup_engine.load() == 3u && motion.Get() == 1.f && motion.fallback == 1.f,
@@ -766,25 +789,28 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(nvof.shader.data != nullptr && nvof.quality == temporal::NvofQuality::QUALITY
                   && runtime::RequestedAmdAnalysisSettings() == temporal::AmdAnalysisSettings{},
               "the default NVOF request keeps the existing compatible AMD fallback");
-        check(runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetXeFGPresentPacing.Get() == 0.f
+        check((runtime::first_install_evidence == runtime::profile_ui::FirstInstallEvidence::PROVEN_EMPTY) == first_install
+                  && runtime::kSetIndependentFg.Get() == (first_install ? 1.f : 0.f)
+                  && runtime::kSetXeFGPresentPacing.Get() == 0.f
                   && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f && runtime::kSetXeFGTensorCore.Get() == 1.f
                   && runtime::kSetXeFGTensorCore.fallback == 1.f
                   && !runtime::ReadFgRouteIntent().legacy_xefg_streamline,
-              "backend preferences leave independent frame generation, pacing and copy ordering Off by default");
+              "only a proven fresh installation arms FG, without forcing copy order or standalone pacing");
         check(runtime::kSetXeFGInterpolations.Get() == 1.f && runtime::kSetXeFGInterpolations.fallback == 1.f
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
               "a missing XeFG multiplier preference starts at 2x for both the picker and the frontend");
         check(vfg_multiplier.Get() == 2.f && vfg_multiplier.fallback == 2.f
                   && vfg_model.Get() == 1.f && vfg_model.fallback == 1.f
-                  && vfg_inference_backend.Get() == 0.f && vfg_inference_backend.fallback == 0.f
+                  && vfg_inference_backend.Get() == (first_install ? 1.f : 0.f) && vfg_inference_backend.fallback == 0.f
                   && vfg_flow.Get() == 0.f && vfg_flow.fallback == 0.f,
-              "missing NVIDIA VFG preferences start at 2x, Medium and Original CUDA");
-        check(!runtime::TemporalGuideEstimationEnabled(), "a missing master setting starts estimation Off");
+              "fresh VFG defaults to optimized DirectML, upgrades retain the original CUDA default");
+        check(runtime::kSetSceneFeed.Get() == 1.f && runtime::TemporalGuideEstimationEnabled()
+                  && !runtime::PreferEstimatedMotion(), "Scene Feed and automatic motion selection are the defaults");
       };
       load_theme_case(nullptr, ui::ThemeId::CYBER_NEON);
-      check_defaults();
+      check_defaults(true);
       load_theme_case((section + "UiTheme=cyber_neon\n").c_str(), ui::ThemeId::CYBER_NEON);
-      check_defaults();
+      check_defaults(false);
       load_theme_case((section + "UiTheme=cyber_neon\nNRMotionEstimator=0\n").c_str(), ui::ThemeId::CYBER_NEON);
       const auto default_amd = runtime::RequestedAmdAnalysisSettings();
       check(runtime::RequestedTemporalNvof().shader.data == nullptr
@@ -972,18 +998,123 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(installed.model == panel::kDlssMfgVfgModel && installed.multiplier == 5u
                   && runtime::UsesVfgGenerator(runtime::kDlssMfgEngine) && runtime::RequestedIndependentFgEnabled()
                   && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
-                  && !runtime::TemporalGuideEstimationEnabled() && !runtime::EffectiveIndependentFgEnabled()
+                  && runtime::TemporalGuideEstimationEnabled() && runtime::EffectiveIndependentFgEnabled()
                   && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested()
                   && !runtime::ExternalIndependentFgGuideFeedEnabled(),
-              "DLSS MFG VFG takes Nexus color on Vulkan and DirectX with guide estimation off");
+              "DLSS MFG VFG takes Nexus color on Vulkan and DirectX without requiring scene guides");
         runtime::kSetDlssMfgMultiplier.Commit(6.f);
         runtime::kSetDlssMfgModel.Commit(1.f);
-        check(!runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
+        check(runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
                   && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested()
                   && runtime::kSetDlssMfgMultiplier.Get() == 6.f && vfg_multiplier.Get() == 7.f && vfg_model.Get() == 2.f
                   && runtime::kSetIndependentVfgDynamic.Get() == 1.f && vfg_inference_backend.Get() == 1.f && vfg_flow.Get() == 384.f,
               "a pending model edit keeps the installed generator active and preserves standalone pacing choices");
+        const auto scene_config = config + "NRSceneMotionPolicy=1\nNRSceneTAA=1\nNRTemporalGuideEstimation=0\n";
+        load_theme_case((scene_config + "NRSceneFeed=0x\nNRDLSSSRMode=6x\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetSceneFeed.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 0.f
+                  && !runtime::kSetUnifiedDlssSr.Get() && runtime::TemporalGuideEstimationEnabled()
+                  && !runtime::PreferEstimatedMotion(),
+              "Invalid values fall back to discovery and game quality. Retired switches cannot force a motion policy or SR.");
+        load_theme_case((scene_config + "NRSceneFeed=0\nNRUnifiedDLSSSR=1\nNRDLSSSRMode=3\nNRPresentGuides=2\n").c_str(),
+                        ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetSceneFeed.Get() == 0.f && runtime::kSetUnifiedDlssSr.Get() == 1.f
+                  && runtime::kSetDlssSrMode.Get() == 3.f && runtime::TemporalGuideEstimationEnabled()
+                  && runtime::RequestedIndependentFgEnabled(),
+              "Turning discovery off retains optical flow and both independent SR and FG requests");
+        {
+          namespace pipeline = renodx::addons::dlss5::pipeline_preset;
+          namespace fg_panel = renodx::addons::dlss5::ui::independent_fg_panel;
+          using Candidate = pipeline::routes::Algorithm;
+          runtime::FgMenuRequest empty;
+          const auto* previous_request = std::exchange(runtime::displayed_fg_request, &empty);
+          const auto previous_install = std::exchange(runtime::first_install_evidence, runtime::profile_ui::FirstInstallEvidence::PROVEN_EMPTY);
+          const auto previous_startup = std::exchange(runtime::first_install_startup, runtime::FirstInstallStartup{
+              .commit_epoch = runtime::profile_commit_epoch.load(), .fg_revision = runtime::fg_route_state.revision.load()});
+          fg_panel::Runtime adapter;
+          adapter.route_api = fg_panel::Runtime::Api::DX12;
+          adapter.current_output = true;
+          adapter.nonnvidia = true;
+          const auto policy = runtime::ProjectFrameGenerationSwitch(nullptr, adapter, fg_panel::Engine::NVIDIA_DLSS_MFG, 0, 0);
+          pipeline::Evidence possible{.adapter = pipeline::Adapter::OTHER};
+          possible.xess = runtime::ReadFgRouteCapabilities(adapter, Candidate::XESS);
+          const auto intel = runtime::FirstFgChoice(0, possible);
+          check(policy.disabled && policy.CanToggle(intel) && intel && intel->route.backend == 1
+                    && !runtime::FirstFgChoice(1, possible),
+                "A fresh DX12 player can enable XeFG without a usable Streamline writer, once");
+          adapter.nonnvidia = false;
+          adapter.nvidia = true;
+          adapter.scrgb = true;
+          possible.adapter = pipeline::Adapter::NVIDIA;
+          possible.xess = runtime::ReadFgRouteCapabilities(adapter, Candidate::XESS);
+          const auto scrgb = runtime::FirstFgChoice(0, possible);
+          check(policy.CanToggle(scrgb) && scrgb && scrgb->route.backend == 1 && empty.raw.empty(),
+                "A fresh scRGB window keeps XeSS and bypasses the incompatible Streamline writer without saving the preview");
+          empty.raw["NRIndependentFGBackend"] = "3";
+          check(!policy.CanToggle(runtime::FirstFgChoice(0, possible)), "An explicit MFG setting keeps its own admission rules");
+          empty.raw.clear();
+          possible.vulkan = true;
+          check(!policy.CanToggle(runtime::FirstFgChoice(0, possible)), "No writer remains unavailable when every route is unsupported");
+          runtime::first_install_startup = previous_startup;
+          runtime::first_install_evidence = previous_install;
+          runtime::displayed_fg_request = previous_request;
+        }
+        const bool paired_session = std::getenv("NR_NEXUS_MONITOR_SESSION_ONLY") != nullptr;
+        if (paired_session) {
+          namespace pipeline = renodx::addons::dlss5::pipeline_preset;
+          namespace feed = renodx::addons::dlss5::scene_feed;
+          const auto profile = runtime::profile_ui::Snapshot();
+          const auto route = runtime::ReadFgRouteRaw();
+          check(pipeline::FirstEnable(true, {}) && !pipeline::FirstEnable(false, {}) && !pipeline::FirstEnable(true, route),
+                "First-enable selection respects loaded FG choices and existing installations");
+          const feed::OutputIdentity scene_output{.swapchain = 1, .device = 2, .view = 3, .generation = 4};
+          const auto observe_pair = [&](uint64_t sequence, int64_t now_ns) {
+            const feed::Frame frame{.output = scene_output,
+                                    .source = {.source = 5, .generation = 1, .sequence = sequence},
+                                    .time = {.ticks = now_ns, .clock = 1}, .region = {.width = 1920, .height = 1080}};
+            const auto plan = feed::Resolve(frame, {.fg = true},
+                {.motion = true, .depth = true, .jitter = true, .exact_view = true});
+            feed::Observe(frame, scene_output.generation, plan, now_ns);
+            feed::Record(scene_output, scene_output.generation, sequence, feed::Consumer::FG,
+                         feed::Source::GAME, feed::Source::GAME);
+          };
+          constexpr int64_t first_ns = 100;
+          check(feed::AvailabilityAt(feed::Read(scene_output), first_ns) == feed::Availability::UNKNOWN,
+                "An unobserved game output does not prove the absence of native inputs");
+          pipeline::Evidence evidence{.adapter = pipeline::Adapter::NVIDIA,
+                                      .availability = feed::AvailabilityAt(feed::Read(scene_output), first_ns)};
+          const auto pending = pipeline::Recommend(evidence);
+          observe_pair(1, first_ns);
+          const int64_t current_ns = first_ns + feed::MAX_AGE_NS + 1;
+          evidence.availability = feed::AvailabilityAt(feed::Read(scene_output), current_ns);
+          const auto stale = pipeline::Recommend(evidence);
+          check(evidence.availability == feed::Availability::LOST && stale
+                    && stale->algorithm == pipeline::routes::Algorithm::XESS,
+                "A stale pair changes the input notice without replacing XeSS");
+          observe_pair(2, current_ns);
+          evidence.availability = feed::AvailabilityAt(feed::Read(scene_output), current_ns);
+          feed::Forget(scene_output);
+          const auto native = pipeline::Recommend(evidence);
+          check(evidence.availability == feed::Availability::VALID && pending && pending->algorithm == pipeline::routes::Algorithm::XESS
+                    && native && native->algorithm == pipeline::routes::Algorithm::XESS
+                    && stale && stale->route.backend == pending->route.backend && native->route.backend == pending->route.backend
+                    && runtime::ReadFgRouteRaw() == route && runtime::kSetSceneFeed.Get() == 0.f,
+                "Recovering game motion and depth keeps the XeSS recommendation, saved route and discovery setting");
+          evidence.game_fg = true;
+          const auto legacy_writes = legacy_guide_writes.load();
+          const auto target = pipeline::OfficialFgSettings(1, evidence);
+          check(!target.contains("NRIndependentFG") && !target.contains("NRFrameGenerationInput")
+                    && !target.contains("NRSceneFeed") && !target.contains("NRPresentGuides")
+                    && runtime::kSetSceneFeed.Get() == 0.f && runtime::kSetDlssSrMode.Get() == 3.f
+                    && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes
+                    && !profile.empty() && runtime::profile_ui::Snapshot() == profile && runtime::ReadFgRouteRaw() == route,
+                "Computing official FG settings preserves game FG, SR, the active profile and legacy guide data");
+          std::puts("PASS game preset recommendations and NR profile isolation");
+        }
         load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetSceneFeed.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 0.f
+                  && !runtime::kSetUnifiedDlssSr.Get() && !runtime::PreferEstimatedMotion(),
+              "Missing scene preferences use automatic inputs without enabling SR");
+        if (paired_session) std::puts("PASS scene feed and unified SR controls");
         check(runtime::TemporalGuideEstimationEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
                   && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested(),
               "estimation for another feature does not make Vulkan VFG consume guides");
@@ -1085,13 +1216,40 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(engine.Get() == 0.f && motion.Get() == 0.f && nvof_preset.Get() == 1.f
                 && saved_amd.quality == temporal::AmdAnalysisQuality::STANDARD && saved_amd.size == temporal::AmdAnalysisSize::PRESET,
             "older explicit FSR, AMD Standard and Preset, and NVOF Balanced selections survive an upgrade");
-      check(runtime::kSetFgInput.Get() == 0.f, "old profiles keep Nexus FG as input");
+      check(runtime::kSetFgInput.Get() == 5.f && !runtime::ReadPresentRestoreRaw("NRFrameGenerationInput"),
+            "a missing FG input keeps Auto without materializing a key");
+      for (unsigned i : {0u, 2u, 3u, 4u, 5u}) {
+        load_theme_case((old_choices + "NRFrameGenerationInput=" + std::to_string(i) + "\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetFgInput.Get() == i && runtime::kSetIndependentFg.Get() == 0.f,
+              "an explicit FG input survives a reload without starting FG");
+      }
       load_theme_case((old_choices + "NRFrameGenerationInput=1\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(runtime::kSetFgInput.Get() == 1.f && engine.Get() == 0.f && runtime::kSetIndependentFg.Get() == 0.f,
             "selecting a game's FG protocol does not change the engine or turn on generation");
       load_theme_case((old_choices + "NRFrameGenerationInput=2.5\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(runtime::kSetFgInput.Get() == 0.f, "a partially parsed input never opts into FG conversion");
       fg_route_tests::CheckRawCompatibility(check);
+      {
+        namespace panel=ui::independent_fg_panel;
+        using N=runtime::FgRestartNotices;
+        panel::Settings settings;
+        panel::Runtime observed;
+        const runtime::FrameGenerationSwitch policy{};
+        const auto no_change=runtime::ProjectFgRestartNotices(settings,observed,{},panel::Projection{},policy,0);
+        check(no_change.Count()==0,"ordinary pending/off without a changed or rejected current setting is not a restart warning");
+        settings.input={.requested=1,.adopted=0,.creation_locked=true};
+        observed.owner=panel::Owner::NEXUS_DLSS_MFG;
+        observed.dlss=panel::DlssMfgChoice{static_cast<uint32_t>(runtime::kSetDlssMfgModel.Displayed())^1u,3};
+        panel::Projection projected{.progress=panel::Progress::RESTART,.enable_restart=true,.engine_restart=true,
+            .single_color_restart=true,.hook_restart=true};
+        const auto notices=runtime::ProjectFgRestartNotices(settings,observed,{},projected,policy,0);
+        check(notices.Count()==5&&notices.active[N::ALGORITHM]&&notices.active[N::INPUT]&&notices.active[N::ENABLE]
+            &&notices.active[N::SINGLE_COLOR]&&notices.active[N::HOOK],
+            "the shared actual FG restart projection counts input/enable/algorithm/single-color/hooks exactly once, even with changed model and engine");
+      }
+      static_assert(ui::kMonitorValueInk.x==1.f && ui::kMonitorValueInk.y==1.f && ui::kMonitorValueInk.z==1.f
+          && ui::kMonitorLabelInk.x>=.9f && ui::kMonitorLabelInk.y>=.9f && ui::kMonitorLabelInk.z>=.9f,
+          "theme-independent monitor readings are white and their labels are near-white");
       std::puts("PASS production FG and motion defaults and saved preferences");
       {
         const auto load_fg = [&](const std::string& keys) {
@@ -1393,7 +1551,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && !runtime::ParseIndependentFgConfigurationValue(*flow_index, "385"),
               "unselectable VFG flow targets are rejected");
         const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
-        check(captured.settings.value(runtime::kSetFgInput.key, 0u) == 4u
+        check(captured.settings.value(runtime::kSetFgInput.key, 0u) == renodx::addons::dlss5::fg::input::kLastRequest
                   && captured.settings.value(engine.key, 0u) == 3u
                   && captured.settings.value(runtime::kSetDlssMfgModel.key, 0u) == 3u
                   && captured.settings.value(runtime::kSetFrayxelQuality.key, 0u) == 2u
@@ -1408,8 +1566,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                         ui::ThemeId::CYBER_NEON);
         check(runtime::UsesFrayxelGenerator(runtime::kDlssMfgEngine)
                   && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
-                  && runtime::frayxel_startup_quality.load() == 2u && !runtime::TemporalGuideEstimationEnabled(),
-              "the Frayxel window adopts the selected quality with guide estimation disabled");
+                  && runtime::frayxel_startup_quality.load() == 2u && runtime::TemporalGuideEstimationEnabled(),
+              "the Frayxel window adopts the selected quality without inheriting a retired optical flow restriction");
         check(runtime::ReadFgRouteDemand(ui::independent_fg_panel::Algorithm::FRAYXEL).multiplier == 6u
                   && runtime::ReadFgRouteDemand(ui::independent_fg_panel::Algorithm::FSR).multiplier == 2u,
               "the installed five-algorithm demand cache independently preserves the Frayxel multiplier");
@@ -1418,25 +1576,36 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               "changing the saved Frayxel quality does not change an installed window's quality");
         const auto& protection = runtime::kSetFrayxelHudProtection;
         const auto protection_index = runtime::IndependentTemporalParameterIndex(protection.key);
-        check(protection.Get() == 1.f && protection_index
+        check(protection.Get() == 0.f && protection_index
                   && runtime::ParseIndependentTemporalParameterValue(*protection_index, "0") == 0.
+                  && runtime::ParseIndependentTemporalParameterValue(*protection_index, "1") == 1.
                   && !runtime::ParseIndependentTemporalParameterValue(*protection_index, "2"),
-              "Frayxel HUD protection is enabled by default and validates both preference values");
-        protection.Commit(0.f);
-        check(protection.Get() == 0.f && runtime::ReadPresentRestoreRaw(protection.key) == "0"
+              "Missing Frayxel HUD preference uses the light default and validates both explicit values");
+        protection.Commit(1.f);
+        check(protection.Get() == 1.f && runtime::ReadPresentRestoreRaw(protection.key) == "1"
                   && runtime::frayxel_startup_quality.load() == 2u,
-              "Frayxel HUD protection changes live and persists without altering startup quality");
+              "Frayxel HUD protection enables live and persists without altering startup quality");
         protection.Commit(2.f);
+        runtime::LoadConfiguration();
+        check(protection.Get() == 1.f && runtime::ReadPresentRestoreRaw(protection.key) == "1"
+                  && runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object())
+                      .settings.value(protection.key, 0u) == 1u,
+              "Frayxel explicit on survives reload and preset capture; invalid edits preserve it");
+        for (int reset_target : {3, 4}) {
+          check(runtime::preset_ui::DefaultsDocument(reset_target).settings.value(protection.key, 1u) == 0u,
+                "Full and FG reset documents restore lightweight Frayxel default");
+        }
+        protection.Commit(0.f);
         runtime::LoadConfiguration();
         check(protection.Get() == 0.f && runtime::ReadPresentRestoreRaw(protection.key) == "0"
                   && runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object())
                       .settings.value(protection.key, 1u) == 0u,
-              "Frayxel HUD preference survives reload and preset capture; invalid edits preserve it");
+              "Explicit off also survives reload and preset capture");
         load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=2.5\n"
                           "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\nNRIndependentVFGInferenceBackend=2\nNRIndependentVFGFlowShortSide=385\nNRDLSSMFGModel=4\nNRIndependentFGFrayxelQuality=3\nNRIndependentFGFrayxelHudProtection=2\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(engine.Get() == 3.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f && vfg_inference_backend.Get() == 0.f && vfg_flow.Get() == 0.f
                   && runtime::dlss_mfg_startup.load().model == 1u && !runtime::UsesVfgGenerator(runtime::kDlssMfgEngine)
-                  && runtime::kSetFrayxelQuality.Get() == 0.f && runtime::kSetFrayxelHudProtection.Get() == 1.f,
+                  && runtime::kSetFrayxelQuality.Get() == 0.f && runtime::kSetFrayxelHudProtection.Get() == 0.f,
               "invalid saved engine, VFG multiplier, model and HUD protection use their defaults");
         check(!runtime::preset_ui::FindSetting("NRIndependentVFGPreferDriverPacing")
                   && !runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object())
@@ -1591,36 +1760,75 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           "NRIndependentFfxHybridSpin=7\nNRIndependentFfxFenceEvent=1\n"
           "NRIndependentFGBackend=1\nNRIndependentXeFGFrames=3\nNRIndependentXeLLOutputFps=125\n";
       load_theme_case((section + controls).c_str(), ui::ThemeId::CYBER_NEON);
-      check(runtime::kSetNativeDlaa.Get() == 1.f && runtime::kSetIndependentFg.Get() == 1.f
-                && !runtime::EffectiveNativeDlaaEnabled() && !runtime::EffectiveIndependentFgEnabled(),
-            "an older INI preserves DLAA and FG requests without enabling their runtime paths");
-      const auto& master = runtime::kSetTemporalGuideEstimation;
-      const auto* master_rule = renodx::addons::dlss5::presets::FindRule(master.key);
-      check(master_rule != nullptr && !runtime::preset_ui::InScope(*master_rule, renodx::addons::dlss5::presets::Scope::FULL, 1),
-            "the master remains local when applying even a full preset");
-      master.Commit(1.f);
+      check(!runtime::kSetUnifiedDlssSr.Get() && !runtime::kSetDlssSrMode.Get() && !runtime::EffectiveNativeDlaaEnabled()
+                && runtime::kSetIndependentFg.Get() == 1.f && runtime::EffectiveIndependentFgEnabled(),
+            "A dormant DLAA request cannot enable SR. The saved FG request remains independent.");
+      const auto migrate_dlaa = [&](const char* saved, unsigned mode, bool unified, bool present) {
+        load_theme_case((section + controls + "NRTemporalGuideEstimation=1\n" + saved).c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetDlssSrMode.Get() == mode
+                  && runtime::ReadPresentRestoreRaw("NRDLSSSRMode") == std::to_string(mode)
+                  && runtime::kSetDlssSrUnifiedRatio.Get() == (unified ? 1.f : 0.f)
+                  && runtime::EffectiveNativeDlaaEnabled() == present,
+              "Legacy SR keeps its active ratios. Dormant ratios cannot block standalone DLAA.");
+      };
+      migrate_dlaa("NRUnifiedDLSSSR=0\nNRDLSSSRUnifiedRatio=1\nNRDLSSSRGlobalRatio=5000\n", 6u, false, true);
+      check(runtime::ReadPresentRestoreRaw("NRDLSSSRUnifiedRatio") == "0"
+                && runtime::ReadPresentRestoreRaw("NRDLSSSRGlobalRatio") == "5000"
+                && !runtime::ReadPresentRestoreRaw("NRDLSSSRRatioNativeAA"),
+            "Retire only the conflicting scope and never create a missing scale");
+      migrate_dlaa("NRDLSSSRRatioNativeAA=5000\n", 0u, false, true);
+      check(!runtime::ReadPresentRestoreRaw("NRDLSSSRUnifiedRatio") && !runtime::ReadPresentRestoreRaw("NRDLSSSRGlobalRatio")
+                && runtime::ReadPresentRestoreRaw("NRDLSSSRRatioNativeAA") == "5000",
+            "A reduced Native AA scale cannot activate the unused global switch");
+      migrate_dlaa("NRDLSSSRUnifiedRatio=1\nNRDLSSSRGlobalRatio=10000\nNRDLSSSRRatioNativeAA=5000\n", 6u, true, true);
+      migrate_dlaa("NRUnifiedDLSSSR=1\nNRDLSSSRUnifiedRatio=1\nNRDLSSSRGlobalRatio=5000\n", 0u, true, false);
+      migrate_dlaa("NRUnifiedDLSSSR=1\nNRDLSSSRRatioQuality=6667\n", 0u, false, true);
+      check(renodx::addons::dlss5::sr::ResolveRatio(renodx::addons::dlss5::sr::GameMode::QUALITY).basis_points == 6667u,
+            "An active per-mode SR request still follows the game's quality query");
+      load_theme_case((section + controls + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 6.f
+                && runtime::EffectiveNativeDlaaEnabled() && runtime::ReadPresentRestoreRaw("NRDLSSSRMode") == "6",
+            "Previously active standalone DLAA migrates to Unified SR with a native target");
+      runtime::kSetUnifiedDlssSr.Commit(0.f);
       runtime::LoadConfiguration();
-      check(runtime::TemporalGuideEstimationEnabled() && runtime::EffectiveNativeDlaaEnabled()
-                && runtime::EffectiveIndependentFgEnabled() && runtime::ReadPresentRestoreRaw(master.key) == "1",
-            "explicit master On persists and restores the saved requests");
+      check(!runtime::kSetUnifiedDlssSr.Get() && runtime::kSetDlssSrMode.Get() == 6.f && !runtime::EffectiveNativeDlaaEnabled(),
+            "After migration the old DLAA request cannot reverse a player turning SR off");
+      const auto& master = runtime::kSetSceneFeed;
+      const auto* master_rule = renodx::addons::dlss5::presets::FindRule(master.key);
+      check(master_rule && runtime::preset_ui::InScope(*master_rule, renodx::addons::dlss5::presets::Scope::FULL, 1)
+                && runtime::profile_ui::Managed(master.key), "Full backups and Slots both retain the Scene Feed switch");
       master.Commit(0.f);
       runtime::LoadConfiguration();
-      check(!runtime::TemporalGuideEstimationEnabled() && !runtime::EffectiveIndependentFgEnabled()
-                && !runtime::EffectiveNativeDlaaEnabled() && runtime::ReadPresentRestoreRaw(master.key) == "0"
-                && runtime::kSetNativeDlaa.Get() == 1.f && runtime::kSetIndependentFg.Get() == 1.f,
-            "explicit master Off persists without overwriting either request");
-      std::puts("PASS production guide estimation master configuration and effective requests");
+      check(master.Get() == 0.f && runtime::ReadPresentRestoreRaw(master.key) == "0"
+                && runtime::TemporalGuideEstimationEnabled() && runtime::EffectiveIndependentFgEnabled(),
+            "Disabling discovery preserves optical flow and the independent FG request");
+      master.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(master.Get() == 1.f && runtime::ReadPresentRestoreRaw(master.key) == "1" && !runtime::EffectiveNativeDlaaEnabled(),
+            "Scene Feed persists without enabling SR");
+      std::puts("PASS production scene data defaults and effective requests");
+      const auto& animations = runtime::kSetUiAnimations;
+      check(animations.Get() == 1.f && !runtime::profile_ui::Managed(animations.key),
+            "interface animations default on and remain outside the game pipeline");
+      animations.Commit(0.f);
+      runtime::LoadConfiguration();
+      check(animations.Get() == 0.f && runtime::ReadPresentRestoreRaw(animations.key) == "0",
+            "the player can persist reduced motion without changing model settings");
+      animations.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(animations.Get() == 1.f, "interface animations can be restored");
+      std::puts("PASS UI-only persisted animation preference");
       runtime::kSetIndependentFg.Commit(2.f);
       runtime::LoadConfiguration();
-      check(!runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()
-                && !runtime::EffectiveNativeDlaaEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
-                && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
-            "NRIndependentFG=2 enables native DXGI guides without turning on estimation");
+      check(runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()
+                && runtime::ExternalIndependentFgGuideFeedEnabled() && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
+            "An explicit legacy FG request retains its value while allowing the automatic guide path");
       runtime::kSetIndependentFg.Commit(1.f);
       runtime::LoadConfiguration();
-      check(!runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled(),
-            "the old request stays dormant without estimation");
-      std::puts("PASS NRIndependentFG=2 enables native DXGI guides without turning on estimation");
+      check(runtime::RequestedIndependentFgEnabled() && runtime::TemporalGuideEstimationEnabled(),
+            "Both older enabled values retain automatic motion selection");
+      std::puts("PASS NRIndependentFG=2 keeps automatic guide selection");
+      runtime::kSetIndependentFg.Commit(0.f);
       {
         namespace presets = renodx::addons::dlss5::presets;
         namespace panel = ui::independent_fg_panel;
@@ -1660,8 +1868,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 "seed the old preference in the isolated INI");
           runtime::LoadConfiguration();
           check(runtime::ReadPresentRestoreRaw(retired) == value && !runtime::RequestedIndependentFgEnabled()
-                    && !runtime::TemporalGuideEstimationEnabled(),
-                "loading a legacy preference preserves its bytes without activating FG or estimation");
+                    && runtime::TemporalGuideEstimationEnabled(),
+                "loading a legacy preference preserves its bytes without activating FG or changing automatic estimation");
         }
         const presets::Document legacy{.scope = presets::Scope::FULL,
                                        .settings = {{retired, false}, {"NRIndependentFG", 0u}}};
@@ -1674,7 +1882,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               "legacy presets flag the retired key as unsupported and still apply supported FG preferences");
         runtime::kSetIndependentFg.Commit(1.f);
         const auto full = adapter::Capture(presets::Scope::FULL, adapter::Json::object());
-        const auto page = adapter::DefaultsDocument(static_cast<int>(panel::Page::FRAME_GENERATION));
+        const auto page = adapter::DefaultsDocument(*ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::FRAME_GENERATION));
         check(!full.settings.contains(retired) && !page.settings.contains(retired)
                   && !adapter::DefaultsDocument(2).settings.contains(retired),
               "exports and resets omit the retired preference");
@@ -1795,7 +2003,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         }
         const presets::Document preset_off{.scope = presets::Scope::FULL, .settings = {{tensor.key, false}}};
         const presets::Document preset_other{.scope = presets::Scope::FULL, .settings = {{"NRIndependentVFGMultiplier", 7u}}};
-        const auto reset = runtime::preset_ui::DefaultsDocument(static_cast<int>(ui::independent_fg_panel::Page::FRAME_GENERATION));
+        const auto reset = runtime::preset_ui::DefaultsDocument(*ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::FRAME_GENERATION));
         std::string reason;
         tensor.Commit(1.f);
         check(reset.settings.at(tensor.key) == true && !reset.settings.contains(route::XESS_TENSOR_VERSION)
@@ -1879,7 +2087,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       load_theme_case((section + alternate).c_str(), ui::ThemeId::CYBER_NEON);
       const auto nv = runtime::RequestedTemporalNvof();
       const auto fallback = runtime::RequestedAmdAnalysisSettings();
-      check(runtime::kSetNativeDlaa.Get() == 0, "turning off DLAA clears its requested state");
+      check(!runtime::kSetUnifiedDlssSr.Get() && !runtime::kSetDlssSrMode.Get(), "a disabled legacy DLAA request leaves SR off");
       check(nv.shader.data != nullptr && static_cast<unsigned>(nv.quality) == 2
                 && nv.size == temporal::NvofAnalysisSize::FIXED_WIDTH && nv.source_percent == 60
                 && nv.tuning.analysis_width_limit == 1280 && nv.tuning.output_grid == 2 && !nv.tuning.temporal_hints,
@@ -1961,8 +2169,9 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     };
     const std::array hotkey_settings = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey,
                                         &runtime::kSetOfficialCycleKey, &runtime::kSetCustomCycleKey,
-                                        &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey, &runtime::kSetFgToggleKey};
-    const std::array<unsigned, 7> default_keys = {VK_F6, VK_F3, 0, 0, VK_F10, VK_F8, VK_F7};
+                                        &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey, &runtime::kSetFgToggleKey,
+                                        &runtime::kSetFloatingMenuKey};
+    const std::array<unsigned, 8> default_keys = {VK_F6, VK_F3, 0, 0, VK_F10, VK_F8, VK_F7, 0x100u | VK_F12};
     const auto keys_match = [&](const auto& expected) {
       for (size_t i = 0; i < expected.size(); ++i) {
         if (hotkey_settings[i]->Get() != expected[i]) return false;
@@ -1972,7 +2181,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
     for (const char* ini : std::array<const char*, 2>{nullptr, "[INPUT]\nKeyOverlay=36,0,0,0\n"}) {
       load_theme_case(ini, ui::ThemeId::CYBER_NEON);
       check(keys_match(default_keys),
-            "fresh and host-only INIs start with the new seven shortcuts and both cycles off");
+            "fresh and host-only INIs keep the previous shortcuts and a non-conflicting window chord");
       check(runtime::ui_runtime_monitor_state.minimal && !runtime::ui_runtime_monitor_state.detailed
                 && !runtime::ui_runtime_monitor_state.trends
                 && runtime::ui_runtime_monitor_state.background_opacity == 0.f,
@@ -2008,7 +2217,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           "explicit monitor reset selects and persists transparent minimal defaults");
     load_monitor_session("NRToggleKey=0\nNRCustomCycleKey=121\nNRMonitorModeKey=843\n"
                          "NROfficialCycleEnabled=0\nNRCustomCycleEnabled=1\n");
-    const std::array<unsigned, 7> partial_old = {0, VK_F3, 0, VK_F10, VK_F11, 843, VK_F7};
+    const std::array<unsigned, 8> partial_old = {0, VK_F3, 0, VK_F10, VK_F11, 843, VK_F7, 0x100u | VK_F12};
     check(keys_match(partial_old),
           "partial INI preserves Clear, an enabled F10 cycle and a chord; missing FG receives F7");
     {
@@ -2023,6 +2232,12 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               "an omitted shortcut in a legacy full preset leaves the existing binding alone");
       }
     }
+    load_monitor_session("NRToggleKey=379\n");
+    check(runtime::toggle_hotkey == (0x100u | VK_F12) && runtime::floating_menu_key == 0,
+          "an existing explicit Ctrl+F12 binding wins over the newly introduced default");
+    load_monitor_session("UiFloatingMenuKey=0\n");
+    check(runtime::floating_menu_key == 0 && renodx::addons::dlss5::presets::FindRule("UiFloatingMenuKey"),
+          "explicitly cleared window binding remains unbound and is exported");
     runtime::ResetSettings({runtime::kHotkeySettings});
     runtime::LoadConfiguration();
     check(keys_match(default_keys),
@@ -2222,7 +2437,10 @@ int main() {
   };
   const auto profile_fixture_root = std::filesystem::current_path() / L"profile-fixture-local";
   std::filesystem::create_directories(profile_fixture_root);
-  SetEnvironmentVariableW(L"LOCALAPPDATA", profile_fixture_root.c_str());
+  if (!SetEnvironmentVariableW(L"LOCALAPPDATA", profile_fixture_root.c_str())) {
+    std::fputs("Failed to isolate the profile fixtures\n", stderr);
+    return 1;
+  }
   try {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -2318,12 +2536,18 @@ int main() {
     bool preset_fixture = false;
     bool preset_latin_font = false;
     const ui::MonitorInputs* monitor_fixture = nullptr;
+    const ui::MonitorInputs* overview_receipt_fixture = nullptr;
     const update::Snapshot* update_fixture = nullptr;
+    const update::Highlights* update_highlights_fixture = nullptr;
+    std::function<void()> draw_scene_report;
     renodx::addons::dlss5::sr::video::Observation carrier_sr_fixture;
     const ui::MonitorInputs* resolution_observed_fixture = nullptr;
     float resolution_observed_bottom = 0.f;
     bool adaptive_editor_fixture = false;
     bool adaptive_pass_fixture = false;
+    const renodx::addons::dlss5::sr::SizeCapability* sr_resolution_fixture = nullptr;
+    constexpr renodx::addons::dlss5::scene_feed::SrSize sr_resolution_size{2200, 1250, 3840, 2160};
+    runtime::SrOutputStatus sr_resolution_output{.size = sr_resolution_size};
     bool hook_editor_fixture = false;
     bool summary_fixture = false;
     bool fg_route_fixture = false;
@@ -2365,6 +2589,13 @@ int main() {
       const float right_margin = content_right - multiplier->rect.Max.x;
       const float first_gap = pcl_label->rect.Min.x - fps->rect.Max.x;
       const float second_gap = fg_label->rect.Min.x - pcl->rect.Max.x;
+      if (!aligned(left_margin, right_margin) || !aligned(first_gap, second_gap)
+          || !aligned(first->rect.Min.y, fg_label->rect.Min.y)
+          || first_gap < left_margin*2.f - 2.f || second_gap < right_margin*2.f - 2.f) {
+        std::printf("compact geometry window=%s width=%.3f inner=%.3f left=%.3f right=%.3f gaps=%.3f,%.3f y=%.3f,%.3f\n",
+            window->Name, window->Size.x, window->InnerRect.GetWidth(), left_margin, right_margin,
+            first_gap, second_gap, first->rect.Min.y, fg_label->rect.Min.y);
+      }
       check(aligned(left_margin, right_margin) && aligned(first_gap, second_gap)
                 && aligned(first->rect.Min.y, fg_label->rect.Min.y)
                 && first_gap >= left_margin * 2.f - 2.f && second_gap >= right_margin * 2.f - 2.f,
@@ -2386,25 +2617,46 @@ int main() {
                 && pacing->text_color == ImGui::GetColorU32(theme.text_primary),
             "actual rendered measurements use the theme-tinted value color, not labels or algorithm text");
     };
+    bool floating_menu_fixture = false;
+    bool embedded_menu_fixture = true;
+    bool concept_background_fixture = false;
+    std::optional<ui::controller::Sample> controller_fixture;
     const auto frame = [&](const ui::StatusCard* diagnostic_case = nullptr) {
       items.clear();
       overflow_origins.clear();
       snapshot_regions.clear();
       rendered_text.clear();
+      combo_previews.clear();
       fg_method_preview.clear();
       tooltip_text.clear();
       ImGui::GetStyle().FontSizeBase = font_size;
       ImGui::NewFrame();
-      ImGui::SetNextWindowPos(ImVec2(0.f, 0.f));
+      if (concept_background_fixture) {
+        // A controlled bright/dark image behind the unchanged production UI,
+        // not a simulated screenshot of any actual game.
+        auto* scene = ImGui::GetBackgroundDrawList();
+        constexpr ImU32 colors[]{IM_COL32(31, 41, 65, 255), IM_COL32(175, 144, 111, 255),
+                                 IM_COL32(62, 102, 110, 255), IM_COL32(235, 218, 187, 255)};
+        const float tile = io.DisplaySize.x / 8.f;
+        for (int i = 0; i < 8; ++i) {
+          scene->AddRectFilledMultiColor(ImVec2(tile * i, 0.f), ImVec2(tile * (i + 1), io.DisplaySize.y),
+              colors[i % 4], colors[(i + 1) % 4], colors[(i + 2) % 4], colors[(i + 3) % 4]);
+        }
+      }
+      ImGui::SetNextWindowPos(concept_background_fixture && embedded_menu_fixture && io.DisplaySize.x > panel_width + 48.f
+          ? ImVec2(io.DisplaySize.x - panel_width - 24.f, 16.f) : ImVec2(0.f, 0.f));
       ImGui::SetNextWindowSize(ImVec2(panel_width, panel_height));
-      // The Carrier fixture stands in for the production themed child; its host window is otherwise dark.
-      if (carrier_panel) {
+      // Isolated panels stand in for the production themed child.
+      if (carrier_panel || draw_scene_report) {
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::GetTheme(runtime::ui_theme_choice.load()).bg_window);
       }
       ImGui::Begin("NR Nexus menu fixture", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar
-          | ((independent_hud_fixture || synthetic_monitor_standalone)
+          | ((independent_hud_fixture || synthetic_monitor_standalone
+              || (concept_background_fixture && !embedded_menu_fixture))
               ? ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav : 0));
-      if (carrier_panel) ImGui::PopStyleColor();
+      if (carrier_panel || draw_scene_report) {
+        ImGui::PopStyleColor();
+      }
       auto& context = *ImGui::GetCurrentContext();
       const ImGuiStyle style_before = ImGui::GetStyle();
       const int color_depth = context.ColorStack.Size;
@@ -2416,13 +2668,26 @@ int main() {
         ImGui::PushClipRect(ImVec2(-10.f, -10.f), ImVec2(-1.f, -1.f), true);
       }
       const auto panel_start = std::chrono::steady_clock::now();
-      if (hook_editor_fixture) {
-        runtime::DrawSectionHookPoint(ui::kModernText, overlay_runtime_fixture, false);
+      if (sr_resolution_fixture) {
+        runtime::DrawSrResolution(ui::kModernText, *sr_resolution_fixture,
+                                  renodx::addons::dlss5::sr::Source::NATIVE, sr_resolution_output);
+      } else if (hook_editor_fixture) {
+        runtime::DrawSectionHookPoint(ui::kModernText, false);
         runtime::stage_edit::Draw();
       } else if (fg_route_fixture) {
         runtime::DrawFgRoute(false, fg_route_detailed);
       } else if (summary_fixture) {
         ui::DrawStatusSummary(ui::StatusCard{}, 0, summary_fields);
+      } else if (overview_receipt_fixture != nullptr) {
+        runtime::RefreshUiLanguage();
+        ui::SetTheme(runtime::ui_theme_choice.load());
+        ui::StyleScope theme;
+        ui::PushPanelTheme(theme);
+        const runtime::MonitorSnapshot overview{
+            .verdict = renodx::addons::dlss5::ComputeNrVerdict(runtime::CollectFunnelInputs()),
+            .card = overview_receipt_fixture->card, .monitor = *overview_receipt_fixture,
+            .summary = overview_receipt_fixture->summary, .warnings = overview_receipt_fixture->recent.partial ? 2u : 0u};
+        runtime::DrawModernLayout(nullptr, overview);
       } else if (adaptive_editor_fixture) {
         const auto* saved_view = runtime::ui_monitor_view;
         runtime::ui_monitor_view = resolution_observed_fixture;
@@ -2470,7 +2735,8 @@ int main() {
         carrier_panel->previews.clear();
         ImGui::BeginGroup();
         runtime::DrawCarrierQueueLimit(ui::kModernText, carrier_panel->observed);
-        runtime::DrawCarrierSrStatus(ui::kModernText, carrier_sr_fixture);
+        const auto size = runtime::video::ConfirmedCarrierSize(carrier_sr_fixture, {42, 2, 3, 17}, 501);
+        runtime::DrawCarrierSrStatus(ui::kModernText, carrier_sr_fixture, size);
         ui::source_tuning_panel::Draw(ui::kModernText, carrier_panel->tuning.Read(),
             [](renodx::addons::dlss5::bridge::SourceTuningField field, uint32_t value) {
               return carrier_panel->tuning.Request(field, value);
@@ -2479,12 +2745,22 @@ int main() {
         ui::driver_settings::DrawCarrierProfile(true);
         ImGui::EndGroup();
         snapshot_regions.insert_or_assign("carrier_controls", ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
+      } else if (draw_scene_report) {
+        runtime::RefreshUiLanguage();
+        ui::SetTheme(runtime::ui_theme_choice.load());
+        ui::StyleScope theme;
+        ui::PushPanelTheme(theme);
+        ImGui::BeginGroup();
+        draw_scene_report();
+        ImGui::EndGroup();
+        snapshot_regions.insert_or_assign("scene_report", ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
       } else if (update_fixture != nullptr) {
         runtime::RefreshUiLanguage();
         ui::SetTheme(runtime::ui_theme_choice.load());
         ui::StyleScope theme;
         ui::PushPanelTheme(theme);
-        ui::DrawUpdatePanel(*update_fixture);
+        ui::DrawUpdatePanel(*update_fixture, true,
+            update_highlights_fixture ? *update_highlights_fixture : ui::CurrentReleaseHighlights());
         snapshot_regions.insert_or_assign("updates", ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
       } else if (monitor_fixture != nullptr) {
         runtime::RefreshUiLanguage();
@@ -2531,14 +2807,17 @@ int main() {
         ui::DrawRuntimeMonitor(*monitor_fixture, &synthetic_monitor_state, nullptr,
             !synthetic_monitor_standalone, synthetic_monitor_independent);
         ImGui::TextWrapped("Synthetic window evidence fixture; no game execution, internal network or GPU performance claim.");
-        runtime::DrawModernLayout(nullptr, renodx::addons::dlss5::ComputeNrVerdict(runtime::CollectFunnelInputs()), monitor_fixture->card);
+        const runtime::MonitorSnapshot overview{
+            .verdict = renodx::addons::dlss5::ComputeNrVerdict(runtime::CollectFunnelInputs()),
+            .card = monitor_fixture->card, .monitor = *monitor_fixture, .summary = fields};
+        runtime::DrawModernLayout(nullptr, overview);
         ImGui::EndChild();
       } else if (diagnostic_case != nullptr) {
         ui::StyleScope theme;
         ui::PushPanelTheme(theme);
         runtime::DrawRuntimeStatus(*diagnostic_case);
       } else {
-        runtime::OnOverlay(overlay_runtime_fixture);
+        if (embedded_menu_fixture) runtime::OnOverlay(overlay_runtime_fixture);
         if (hud_fixture) {
           // Font/mesh preparation can exceed a real Toast's lifetime. Capture
           // its initial visible phase without changing production timing.
@@ -2560,6 +2839,15 @@ int main() {
       panel_total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - panel_start).count();
       ++panel_frames;
       ImGui::End();
+      if (floating_menu_fixture) runtime::OnFloatingMenuOverlay(nullptr);
+      if (controller_fixture) {
+        runtime::ApplyControllerSample(nullptr, *controller_fixture,
+            runtime::menu_host.frame == ImGui::GetFrameCount() && runtime::menu_host.focused, GetTickCount64());
+      }
+      check(std::memcmp(&style_before, &ImGui::GetStyle(), sizeof(style_before)) == 0
+                && context.ColorStack.Size == color_depth && context.StyleVarStack.Size == var_depth
+                && context.FontStack.Size == font_depth,
+            "floating host restores host style and stacks");
       ImGui::Render();
       check(ui::style_depth == 0, "production menu leaks a style scope");
       for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
@@ -2567,6 +2855,10 @@ int main() {
         // input's item bounds, rather than that private cursor, define layout.
         if (std::strstr(window->Name, "##preset_description_") != nullptr) continue;
         if (std::strstr(window->Name, "##issue_steps_") != nullptr
+            || std::strstr(window->Name, "##review_reproduction_") != nullptr
+            || std::strstr(window->Name, "##public_markdown_") != nullptr
+            || std::strstr(window->Name, "##compatibility_notes_") != nullptr
+            || std::strstr(window->Name, "##compatibility_preview_") != nullptr
             || std::strstr(window->Name, "##update_original_markdown_") != nullptr) {
           // InputTextMultiline reserves cursor scrolling space beyond its
           // text viewport. Validate the editor bounds, not that private cursor.
@@ -2579,6 +2871,7 @@ int main() {
         }
         if (window->Active && (window->Flags & ImGuiWindowFlags_ChildWindow) != 0
             && (std::strstr(window->Name, "NR Nexus menu fixture") != nullptr
+                || std::strstr(window->Name, "nr_nexus_floating") != nullptr
                 || std::strstr(window->Name, "nr_preset_manager") != nullptr)) {
           const float content_right = window->Pos.x + window->Size.x - window->WindowPadding.x - window->ScrollbarSizes.x;
           const float overflow = window->DC.CursorMaxPos.x - content_right;
@@ -2603,8 +2896,9 @@ int main() {
             }
             for (const auto& [id, item] : items) {
               if (item.window == window && item.rect.Max.x > content_right) {
-                std::printf("  item=%s rect_min_x=%.1f rect_max_x=%.1f right=%.1f language=%d\n", item.label.c_str(),
-                            item.rect.Min.x, item.rect.Max.x, window->InnerRect.Max.x, runtime::ui_language_choice.load());
+                std::printf("  item=%s id=%08x rect_min_x=%.1f rect_max_x=%.1f y=%.1f..%.1f right=%.1f language=%d\n",
+                            item.label.c_str(), id, item.rect.Min.x, item.rect.Max.x, item.rect.Min.y, item.rect.Max.y,
+                            window->InnerRect.Max.x, runtime::ui_language_choice.load());
               }
             }
             for (const TextItem& text : rendered_text) {
@@ -2619,7 +2913,7 @@ int main() {
     };
     const auto find = [&](const std::string& label) {
       for (const auto& [id, item] : items) {
-        if (item.label == label || item.label.starts_with(label + "\n") || item.label.starts_with(label + " (") || item.label.ends_with("###" + label)) {
+        if (item.label == label || item.label.starts_with(label + "\n") || item.label.starts_with(label + " (") || item.label.starts_with(label + "###") || item.label.ends_with("###" + label)) {
           return item;
         }
       }
@@ -2630,6 +2924,7 @@ int main() {
         const auto id = window->GetID((label.starts_with("##") ? label : "###" + label).c_str());
         if (items.contains(id)) return items.at(id);
       }
+      if (capture_failure) capture_failure();
       throw std::runtime_error("menu item missing: " + label);
     };
     const auto click = [&](const Item& item) {
@@ -2690,6 +2985,37 @@ int main() {
         if (is_menu_settings_window(window)) return window;
       }
       throw std::runtime_error("menu settings window is missing");
+    };
+    const auto check_scene_data = [&](const ImGuiWindow* window) {
+      const auto control = [&](const char* key) { return ImHashStr("##value", 0, ImHashStr(key, 0, window->ID)); };
+      const auto toggle = control(runtime::kSetSceneFeed.key);
+      check(items.contains(toggle) && !items.at(toggle).disabled, "Scene Feed remains available at every Hook Point");
+      for (const auto* option : {&runtime::kSetScenePictureLayers, &runtime::kSetSceneInterfaceStands}) {
+        const auto id = control(option->key);
+        check(items.contains(id) && items.at(id).disabled == (runtime::kSetSceneFeed.Get() == 0.f),
+              "Only the discovery switch suspends the optional picture and UI controls");
+      }
+      for (const char* key : {"NRPresentGuides", "NRSceneMotionPolicy", "NRTemporalGuideEstimation", "NRNativeDlaa", "NRSceneTAA"}) {
+        const auto* archived = std::string_view(key) == runtime::kSetPresentGuides.key ? &runtime::kSetPresentGuides : nullptr;
+        check(runtime::preset_ui::FindSetting(key) == archived && !items.contains(control(key))
+                  && !items.contains(ImHashStr(ui::Tr("Auto"), 0, control(key))),
+              "No retired scene switch is shown; only NRPresentGuides retains a round-trip binding");
+      }
+    };
+    const auto open_resolution_choices = [&]() {
+      // Hovering Scene data may have scrolled the Quality table out of view.
+      // Clipped segmented buttons have no ItemInfo label. Re-evaluate the layout
+      // after scrolling because narrow editors put these choices in a combo.
+      auto* window = menu_settings_window();
+      if (window->Scroll.y > 0.f) {
+        ImGui::SetScrollY(window, 0.f);
+        frame(); frame();
+      }
+      const bool dropdown = std::ranges::any_of(items, [](const auto& entry) {
+        return entry.second.label == "##resolution";
+      });
+      if (dropdown) click(find("##resolution"));
+      return dropdown;
     };
     const char* retention_environment = std::getenv("NR_NEXUS_TEST_RETENTION");
     const std::string retention = (retention_environment == nullptr ? "Standard" : retention_environment);
@@ -2984,13 +3310,13 @@ int main() {
       edit::Cancel();
       runtime::ui_language_choice = 1;
       runtime::ui_classic_layout = false;
-      runtime::ui_menu_page = 0;
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
       panel_height = 2400.f;
       io.DisplaySize = ImVec2(panel_width, panel_height);
       frame(); frame();
-      check(!find("Render").disabled && !find("Present").disabled, "both R2 stage buttons are enabled in the real menu");
+      check(!find("Before SR").disabled && !find("Present").disabled, "both R2 stage buttons are enabled in the real menu");
       const auto no_input_writes = configuration_writes;
-      hover(find("Render"), ui::text::kHookRenderTip, nullptr);
+      hover(find("Before SR"), ui::text::kHookRenderTip, nullptr);
       check(profile::Snapshot() == baseline && configuration_writes == no_input_writes && !edit::pending,
             "ordinary enabled tooltip without an activation does not submit a stage edit");
       WritePrivateProfileStringA(nullptr, nullptr, nullptr, ".\\ReShade.ini");
@@ -3009,14 +3335,14 @@ int main() {
       check(disk_writer == INVALID_HANDLE_VALUE && disk_error == ERROR_SHARING_VIOLATION,
             "the synthetic guard really denies physical write access");
       const auto generation = runtime::configuration_generation.load();
-      click(find("Render"));
+      click(find("Before SR"));
       record("render_committed");
       auto expected = baseline;
       expected.update(render);
       check(profile::Snapshot() == expected && runtime::configuration_generation.load() == generation + 1
                 && !edit::pending && edit::error.empty() && disk_bytes() == disk_before,
             "real Render click commits through the cache while physical INI writes are blocked");
-      click(find("Upscaled"));
+      click(find("After SR"));
       record("upscaled_returned");
       check(profile::Snapshot() == baseline, "real Upscaled click returns to the exact baseline");
       const auto preview_writes = configuration_writes;
@@ -3046,7 +3372,7 @@ int main() {
       record("controller_render_cache_write_rejected");
       edit::Cancel();
       const auto failed_direct_writes = configuration_writes;
-      click(find("Render"));
+      click(find("Before SR"));
       record("render_cache_write_dropped");
       check(!edit::pending && profile::Snapshot() == baseline && configuration_writes > failed_direct_writes,
             "a real Render activation attempts the rejected cache write and preserves the runtime chain");
@@ -3177,7 +3503,7 @@ int main() {
         std::ifstream input("ReShade.ini", std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
       };
-      for (const auto& [target, hook] : {std::pair{"Present", 2u}, {"Upscaled", 0u}}) {
+      for (const auto& [target, hook] : {std::pair{"Present", 2u}, {"After SR", 0u}}) {
         if (stage_reentry_only != nullptr && std::string_view(stage_reentry_only) != "all"
             && std::string_view(stage_reentry_only) != target) continue;
         auto fixture = saved;
@@ -3193,11 +3519,11 @@ int main() {
         click(find("1"));
         check(runtime::stack_passes.load() == 1 && runtime::pass_stage[0].load() == 1,
               "real single-pass click preserves the dormant explicit Render stage");
-        click(find("Quality"));
+        click(find("Neural Rendering"));
         click(find(target));
         check(runtime::hook_point.load() == hook && runtime::pass_stage[0].load() == 1 && !edit::pending,
               "single-pass root edits preserve dormant stage settings without a collateral preview");
-        click(find("Multi-Pass"));
+        click(find("Neural Rendering"));
         const auto single = profile::Snapshot();
         const auto ini = ini_bytes();
         const auto write_count = configuration_writes;
@@ -3330,7 +3656,7 @@ int main() {
       profile::active = 0;
       profile::state.slots[0].overrides["NRIntensity"] = 0.625f;
       frame(); frame();
-      const auto lite_center = find(ui::Tr("NR Lite")).rect.GetCenter();
+      const auto lite_center = find(ui::Tr("Lite")).rect.GetCenter();
       io.AddMousePosEvent(lite_center.x, lite_center.y); frame();
       io.AddMouseButtonEvent(1, true); frame();
       io.AddMouseButtonEvent(1, false); frame(); frame();
@@ -3394,16 +3720,25 @@ int main() {
           "diagnostic deduplication discarded fault details");
     frame();
     frame();
-    for (int page = 0; page < static_cast<int>(ui::independent_fg_panel::kPageOrder.size()); ++page) {
-      const int page_id = static_cast<int>(ui::independent_fg_panel::PageAt(page));
+    for (int page = 0; page < static_cast<int>(ui::menu_navigation::kPageOrder.size()); ++page) {
+      const int page_id = static_cast<int>(ui::menu_navigation::PageAt(page));
       click(find(ui::text::kMenuPages[page]));
       check(runtime::ui_menu_page == page_id, "stable category navigation failed");
+      if (page_id == static_cast<int>(ui::menu_navigation::Page::OVERVIEW)) {
+        check(std::ranges::none_of(items, [](const auto& entry) {
+          return entry.second.label.ends_with("###expand_all") || entry.second.label.ends_with("###collapse_all")
+              || entry.second.label.ends_with("###reset_page");
+        }), "Overview displays only quick actions, not unrelated settings tools");
+        check(find("status_details").id != 0 && find("open_presets").id != 0,
+              "Overview keeps the real monitor and profile actions");
+        continue;
+      }
       const Item expand = find("expand_all");
       const Item collapse = find("collapse_all");
       check(std::abs(expand.rect.Min.y - collapse.rect.Min.y) <= 0.5f,
             "page tools share one row");
       Item last = collapse;
-      if (page_id != static_cast<int>(ui::independent_fg_panel::Page::DIAGNOSTICS)) {
+      if (ui::menu_navigation::ResetTarget(ui::menu_navigation::PageAt(page)).has_value()) {
         last = find("reset_page");
         check(std::abs(last.rect.Min.y - collapse.rect.Min.y) <= 0.5f, "page reset shares the fold toolbar row");
         click(last);
@@ -3417,7 +3752,7 @@ int main() {
         click(find("cancel_page_reset"));
       } else {
         check(std::ranges::none_of(items, [](const auto& entry) { return entry.second.label.ends_with("###reset_page"); }),
-              "Diagnostics has no page reset command");
+              "Overview and Diagnostics have no page reset command");
       }
       const auto* window = last.window;
       check(std::abs(last.rect.Max.x - (window->WorkRect.Max.x - ImGui::GetStyle().ScrollbarSize)) <= 1.f,
@@ -3435,8 +3770,11 @@ int main() {
     }
     check(status_found, "status navigation entry missing");
     click(status_entry);
-    check(runtime::ui_menu_page == 0 && !find("status_open_diagnostics").disabled,
-          "nonmodal monitor preserves the page and exposes diagnostics");
+    check(runtime::ui_menu_page == 0 && !runtime::ui_monitor_was_interactive
+              && std::ranges::none_of(items, [](const auto& entry) {
+                   return entry.second.label.find("###status_open_diagnostics") != std::string::npos;
+                 }),
+          "opening the nonmodal monitor preserves the page and leaves its toolbar passive");
     {
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
       check(monitor != nullptr && monitor->Active
@@ -3451,15 +3789,33 @@ int main() {
       click(find("##nr_enable"));
       check(runtime::enabled.load() == previous_enabled && monitor->Active,
             "main switch can be restored without closing the monitor");
-      click(find("status_close"));
+      click(find("status_details"));
       frame();
-      check(!monitor->Active, "explicit close stops monitor submission");
+      check(!monitor->Active, "the real monitor toggle stops passive submission");
       click(find("status_details"));
       check(monitor->Active, "summary entry reopens the nonmodal monitor");
     }
+    click(find("General"));
+    {
+      const auto header_id = ImHashStr("###Runtime monitor", 0, menu_settings_window()->ID);
+      check(items.contains(header_id), "General owns the monitor layout controls");
+      if ((items.at(header_id).status & ImGuiItemStatusFlags_Opened) == 0) click(items.at(header_id));
+      click(find("layout_edit"));
+      check(runtime::ui_monitor_layout_session.open && !runtime::ui_monitor_layout_session.position_preview
+                && std::ranges::none_of(items, [](const auto& entry) {
+                     return entry.second.label.find("###status_open_diagnostics") != std::string::npos;
+                   }),
+            "General opens the DIY card editor without an interactive monitor window");
+      click(find("monitor_layout_position_preview"));
+      check(runtime::ui_monitor_layout_session.position_preview
+                && runtime::ui_monitor_edit_requested && runtime::ui_monitor_was_interactive
+                && !find("status_open_diagnostics").disabled,
+            "explicit window position preview enables monitor toolbar and diagnostics");
+    }
     {
       namespace timers = renodx::addons::dlss5::gpu_timers;
-      if (!runtime::ui_runtime_monitor_state.detailed) click(find("monitor_details"));
+      // Position preview intentionally has its own custom draft and no Details
+      // toggle. The following synthetic monitor fixture selects Details directly.
       const auto stage = static_cast<size_t>(runtime::RequestedStagePlan().effective[0]);
       constexpr std::array paths{"preSR", "postSR", "present"};
       auto& sample = timers::stage_stats[stage];
@@ -3514,9 +3870,13 @@ int main() {
       frame();
     }
     click(find("status_open_diagnostics"));
-    check(runtime::ui_menu_page == 2, "status details did not navigate to Diagnostics");
-    if (runtime::ui_runtime_monitor_state.open) click(find("status_close"));
-    click(find("Quality"));
+    check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS),
+          "status details did not navigate to Diagnostics");
+    check(!runtime::ui_monitor_edit_requested && !runtime::ui_monitor_layout_session.position_preview
+              && !runtime::ui_monitor_was_interactive,
+          "the diagnostics action returns the monitor to passive display");
+    click(find("Overview"));
+    if (runtime::monitor_requested.load()) click(find("status_details"));
     const bool enabled_before = runtime::enabled.load();
     click(find("##nr_enable"));
     check(runtime::enabled.load() != enabled_before, "NR switch failed");
@@ -3545,16 +3905,23 @@ int main() {
       };
       settle_profiles();
       check(profile::loaded && profile::active == -1, "first profile UI load changed game association");
-      click(find("NR Lite"));
+      click(find("Lite"));
       settle_profiles();
       check(profile::active == 0, "official profile button did not select the fixed Lite slot");
+      const auto previous_epoch = runtime::profile_commit_epoch.load();
       runtime::kSetIntensity.Commit(0.625f);
+      check(runtime::profile_commit_epoch.load() != previous_epoch && profile::Snapshot().at("NRIntensity") == .625f,
+            "the edited intensity must participate in profile autosave");
       profile::Observe();
       profile::Schedule(true);
       settle_profiles();
-      click(find("NR Balanced"));
+      check(profile::state.slots[0].overrides.value("NRIntensity", 0.f) == .625f,
+            "a settled manual edit must belong to the active Lite slot");
+      click(find("Balanced"));
       settle_profiles();
-      click(find("NR Lite"));
+      check(profile::active == 1 && profile::state.slots[0].overrides.value("NRIntensity", 0.f) == .625f,
+            "selecting Balanced must keep the saved Lite override");
+      click(find("Lite"));
       settle_profiles();
       check(profile::Snapshot()["NRIntensity"] == 0.625f, "official quick buttons lost autosaved override");
       profile::active = -1;
@@ -3567,6 +3934,9 @@ int main() {
     }
 #include "profile_ux_cases.hpp"
 #include "profile_menu_cases.hpp"
+    runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING);
+    runtime::ui_selected_pass = 0;
+    frame(); frame();
     const uint32_t old_hook = runtime::hook_point.load();
     const uint32_t old_multiplier = runtime::present_fg_multiplier.load();
     runtime::hook_point = runtime::kHookPresent;
@@ -3634,25 +4004,19 @@ int main() {
     click(find("expand_all"));
     check(fold_open(ui::text::kHotkeys), "SectionHeader ignores the bulk command");
     click(find("collapse_all"));
-    runtime::ui_menu_page = 0;
+    runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
     frame();
     check(fold_open(ui::text::kResultLimits), "another page changed Quality fold state");
     check(runtime::kLookResult[0].max_brighten.Get() == 0.6f, "fold controls changed a parameter");
     runtime::kLookResult[0].max_brighten.Store(0.f);
     click(find("collapse_all"));
 
-    ImGui::SetScrollY(menu_settings_window(), 0.f);
-    frame();
-    frame();
-    const bool resolution_dropdown = std::ranges::any_of(items, [](const auto& entry) {
-      return entry.second.label == "##resolution";
-    });
-    if (resolution_dropdown) click(find("##resolution"));
+    open_resolution_choices();
     hover(find("nr_resolution_balanced"), ui::text::kResBalancedTip, ui::text::kResQualityTip);
     click(find("nr_resolution_balanced"));
     check(!runtime::nr_follow_input_res.load() && std::abs(runtime::nr_resolution_scale.load() - 0.58f) < 0.001f,
           "resolution preset did not select its original parameter pair");
-    if (resolution_dropdown) click(find("##resolution"));
+    open_resolution_choices();
     click(find("nr_resolution_follow"));
     check(runtime::nr_follow_input_res.load() && runtime::nr_resolution_scale.load() == .58f,
           "Follow input did not retain the saved scale");
@@ -3691,6 +4055,7 @@ int main() {
     check(!find("##resolution_scale").disabled, "Pass 1 does not expose the shared scale");
     runtime::nr_resolution_scale = .6705f;
     frame();
+    open_resolution_choices();
     click(find("nr_resolution_quality"));
     check(runtime::nr_resolution_scale.load() == .67f, "Pass 1 preset is not shared with Quality");
     runtime::ui_selected_pass = 1;
@@ -3714,20 +4079,96 @@ int main() {
       runtime::pass_resolution_mode[pass - 1] = 0;
     }
     runtime::ui_selected_pass = 1;
-    runtime::ui_menu_page = 0;
+    runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
     frame();
     check(runtime::nr_resolution_scale.load() == .67f, "Quality does not retain the Pass 1 edit");
-    const Item render_choice = find("Render");
-    const Item upscaled_choice = find("Upscaled");
-    const Item present_choice = find("Present");
+    // Clipped ImGui buttons have a stable ItemAdd ID even when their label
+    // was not rendered. Reacquire the root row after scrolling or changing pages.
+    const auto hook_choice = [&](const char* label) {
+      const auto setting = ImHashStr(runtime::kSetHookPoint.key, 0, menu_settings_window()->ID);
+      const auto id = ImHashStr(label, 0, ImHashStr("##stage_value", 0, setting));
+      check(items.contains(id), "the root Hook Point retains all three segments");
+      return items.at(id);
+    };
+    const Item render_choice = hook_choice("Before SR");
+    const Item upscaled_choice = hook_choice("After SR");
+    const Item present_choice = hook_choice("Present");
     check(render_choice.rect.Min.x < upscaled_choice.rect.Min.x && upscaled_choice.rect.Min.x < present_choice.rect.Min.x,
-          "Hook Point display order is not Render, Upscaled, Present");
-    for (const auto& [label, stored] : {std::pair{"Render", 1u}, {"Upscaled", 0u}, {"Present", 2u}}) {
-      click(find(label));
-      if (runtime::stage_edit::pending) click(find("confirm_stage_change"));
-      check(runtime::hook_point.load() == stored, "Hook Point UI changed historical storage encoding");
-      click(find("nr_resolution_follow"));
-      check(runtime::nr_follow_input_res.load(), "Follow input is unavailable at a supported Hook Point");
+          "Hook Point display order is Before SR, After SR, Present");
+    {
+      const auto& source = runtime::kSetSceneFeed;
+      const auto saved_source = runtime::ReadPresentRestoreRaw(source.key);
+      const auto saved_value = source.Get();
+      const auto legacy = runtime::ReadPresentRestoreRaw("NRPresentGuides");
+      const auto legacy_writes = legacy_guide_writes.load();
+      const auto independent_settings = [] {
+        auto values = runtime::profile_ui::Snapshot();
+        values.erase(runtime::kSetSceneFeed.key);  // The switch being exercised is now Slot-managed.
+        for (const auto* setting : runtime::kDlssSrSettings) values[setting->key] = setting->Get();
+        for (const auto* setting : {&runtime::kSetFgInput, &runtime::kSetIndependentFg, &runtime::kSetMotionEstimator}) {
+          values[setting->key] = setting->Get();
+        }
+        return values;
+      };
+      const auto scene_choice = [&]() {
+        click(find("General"));
+        auto* window = menu_settings_window();
+        const auto header = items.at(ImHashStr("scene_data", 0, window->ID));
+        if (!(header.status & ImGuiItemStatusFlags_Opened)) click(header);
+        check_scene_data(window);
+        return items.at(ImHashStr("##value", 0, ImHashStr(source.key, 0, window->ID)));
+      };
+      for (const auto& [label, hook] : {std::pair{"Before SR", 1u}, {"After SR", 0u}, {"Present", 2u}}) {
+        const auto previous = runtime::ReadPresentRestoreRaw(source.key);
+        const auto previous_value = source.Get();
+        click(hook_choice(label));
+        if (runtime::stage_edit::pending) click(find("confirm_stage_change"));
+        check(runtime::hook_point.load() == hook && source.Get() == previous_value
+                  && runtime::ReadPresentRestoreRaw(source.key) == previous,
+              "Quality changes the Hook Point without changing Scene Feed");
+        const auto before = independent_settings();
+        const auto route = runtime::ReadFgRouteRaw();
+        const bool next = previous_value == 0.f;
+        click(scene_choice());
+        check(source.Get() == (next ? 1.f : 0.f) && runtime::ReadPresentRestoreRaw(source.key) == (next ? "1" : "0")
+                  && independent_settings() == before && runtime::ReadFgRouteRaw() == route
+                  && runtime::ReadPresentRestoreRaw("NRPresentGuides") == legacy && legacy_guide_writes.load() == legacy_writes,
+              "Scene Feed preserves execution positions, NR quality, SR, FG and legacy guide data");
+        click(find("Neural Rendering"));
+        check(!items.contains(ImHashStr("##value", 0, ImHashStr(source.key, 0, menu_settings_window()->ID))),
+              "NR Quality no longer repeats the scene discovery setting");
+        if (hook == runtime::kHookUpscaled) {
+          runtime::ui_selected_pass = 1;
+          frame(); frame();
+          check(runtime::ui_selected_pass == 1, "the single NR editor selects Pass 2");
+          for (int pass = 1; pass < 4; ++pass) {
+            runtime::ui_selected_pass = pass;
+            frame(); frame();
+            const bool inherited = runtime::pass_stage[pass - 1].load() == 0u;
+            if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##stage_value"; })) {
+              click(find("##stage_value"));
+            }
+            click(find(inherited ? "After SR" : ui::text::kPreviousStage));
+            auto expected = before;
+            expected[runtime::kSetPassStage[pass - 1].key] = inherited ? 2u : 0u;
+            check(!runtime::stage_edit::pending && independent_settings() == expected && runtime::ReadFgRouteRaw() == route
+                      && source.Get() == (next ? 1.f : 0.f),
+                  "Passes 2-4 can select or inherit After SR without changing the root, other passes or Scene Feed");
+            std::string error;
+            check(runtime::preset_ui::Undo(&error, &runtime::stage_edit::undo) && independent_settings() == before,
+                  "Undo restores the independent pass position");
+          }
+          runtime::ui_selected_pass = 0;
+          frame(); frame();
+        }
+        open_resolution_choices();
+        click(find("nr_resolution_follow"));
+        check(runtime::nr_follow_input_res.load(), "Follow input is unavailable at a supported Hook Point");
+      }
+      source.Store(saved_value);
+      check(WritePrivateProfileStringA(runtime::kConfigSection, source.key, saved_source ? saved_source->c_str() : nullptr,
+                                       ".\\ReShade.ini") != FALSE,
+            "Restore the original Scene Feed preference, including an absent key");
     }
     runtime::pass_resolution_mode[0] = 0;
     runtime::pass_resolution_scale[0] = 1.f;
@@ -3743,11 +4184,8 @@ int main() {
     click(find(ui::text::kOpenPresentSettings));
     frame();
     frame();
-    check(runtime::ui_menu_page == 0 && !runtime::ui_open_present_settings,
+    check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING) && !runtime::ui_open_present_settings,
           "Present shortcut did not reach the Quality group");
-    hover(find("Optional"), ui::text::kGuideOptional, ui::text::kGuideRequired);
-    hover(find("Required"), ui::text::kGuideRequired, ui::text::kGuideNever);
-    hover(find("Never"), ui::text::kGuideNever, ui::text::kGuideOptional);
     const float tooltip_panel_width = panel_width;
     const float tooltip_panel_height = panel_height;
     const ImVec2 tooltip_display_size = io.DisplaySize;
@@ -3760,12 +4198,12 @@ int main() {
     frame();
     hover(find("Present"), ui::text::kHookPresentTip, ui::text::kHookRenderTip);
     hover(find("Natural"), ui::text::kStyleNaturalTip, ui::text::kStyleCinematicTip);
-    click(find("Frame generation"));
+    click(find("Frame Gen"));
     click(find("With game or OptiScaler frame generation"));
     hover(find("Every frame"), ui::text::kFgEveryTip, ui::text::kFgGameTip);
     hover(find("Game frames"), ui::text::kFgGameTip, ui::text::kFgEveryTip);
     hover(find("Stable timing"), ui::text::kFgDetectStableTip, ui::text::kFgDetectAutoTip);
-    click(find("Quality"));
+    click(find("Neural Rendering"));
     const auto has_text = [&](const char* value) {
       for (const auto& text : rendered_text) {
         if (text.text == value) return true;
@@ -3795,13 +4233,15 @@ int main() {
     frame();
     frame();
     check(has_text(ui::text::kNetwork), "Detailed diagnostics lost the runtime-network limitation");
+    check(!runtime::preset_ui::FindSetting("NRDebugGuideMode") && !has_text("Present diagnostic guides"),
+          "Diagnostics has no separate Present guide override");
     runtime::ui_menu_page = 1;
     ui::expand_all_sections = false;
     frame();
     frame();
     check(!has_text(ui::text::kNetwork) && has_text(ui::text::kResolved),
           "Multi-Pass must retain resolved configuration without runtime-network readback");
-    runtime::ui_menu_page = 0;
+    runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
     frame();
     frame();
     runtime::look_mode = false;
@@ -3819,7 +4259,7 @@ int main() {
     panel_height = tooltip_panel_height;
     io.DisplaySize = tooltip_display_size;
     frame();
-    click(find("Multi-Pass"));
+    click(find("Neural Rendering"));
     const auto chain_nodes = [&]() {
       std::vector<Item> nodes;
       for (const auto& [id, item] : items) {
@@ -3860,7 +4300,7 @@ int main() {
         + "\n" + ui::text::kModelNote + "\n" + ui::text::kChainMarkTip
         + "\n" + ui::text::kEffectiveStage + ": "
         + (runtime::RequestedStagePlan().valid
-               ? renodx::addons::dlss5::stage_plan::Name(runtime::RequestedStagePlan().effective[3]) : ui::text::kStageBlocked);
+               ? ui::StageDisplayName(runtime::RequestedStagePlan().effective[3]) : ui::text::kStageBlocked);
     hover(chain_nodes().at(3), chain_tip.c_str(), nullptr);
     click(chain_nodes().at(1));
     check(runtime::ui_selected_pass == 1, "pass navigation failed");
@@ -4155,7 +4595,7 @@ int main() {
     runtime::ui_open_diagnostics = true;
     frame();
     check(runtime::ui_menu_page == 2 && !runtime::ui_open_diagnostics, "status action cannot reach Diagnostics");
-    click(find("Advanced"));
+    click(find("General"));
     click(find("Development & maintenance"));
     click(find("open_reset_all"));
     click(find("confirm_page_reset"));
@@ -4196,7 +4636,7 @@ int main() {
           panel_width = width;
           for (int language = 1; language <= ui::kLanguageCount; ++language) {
             runtime::ui_language_choice = language;
-            for (int page = 0; page < 4; ++page) {
+            for (int page = 0; page < static_cast<int>(ui::menu_navigation::kPageOrder.size()); ++page) {
               runtime::ui_menu_page = page;
               ui::expand_all_sections = (page == 3 || page == 1);
               runtime::pass_look_result[0].follow = false;
@@ -4273,7 +4713,7 @@ int main() {
         font_size = size.y;
         for (int language : {1, 4, 14}) {
           runtime::ui_language_choice = language;
-          for (int page = 0; page < 4; ++page) {
+          for (int page = 0; page < static_cast<int>(ui::menu_navigation::kPageOrder.size()); ++page) {
             runtime::ui_menu_page = page;
             frame();
             frame();
@@ -4284,7 +4724,7 @@ int main() {
       font_size = 18.f;
       for (float width : {450.f, 1400.f}) {
         panel_width = width;
-        for (int page = 0; page < 4; ++page) {
+        for (int page = 0; page < static_cast<int>(ui::menu_navigation::kPageOrder.size()); ++page) {
           runtime::ui_menu_page = page;
           for (bool expanded : {false, true}) {
             // Remove prior interaction/matrix fold state to capture genuine
@@ -4315,7 +4755,7 @@ int main() {
         capture(name.c_str(), &fault);
         ++themed_captures;
       }
-      runtime::ui_menu_page = 0;
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
       ui::expand_all_sections = false;
       frame();
       frame();
@@ -4343,14 +4783,14 @@ int main() {
       ++themed_captures;
       io.AddMousePosEvent(-100.f, -100.f);
     }
-    check(themed_captures == 140, "seven themes must each capture four pages, both widths/fold states, faults, popup and tooltip");
+    check(themed_captures == ui::kThemes.size() * (ui::menu_navigation::kPageOrder.size() * 4u + 4u), "all themes must each capture every page, both widths/fold states, faults, popup and tooltip");
     std::printf("all-theme capture scenarios=%u; persistence follows retention mode; synthetic fixture, no game/GPU/visual acceptance inferred\n", themed_captures);
     runtime::StoreUiTheme(ui::ThemeId::CYBER_NEON);
     runtime::ui_language_choice = 14;
     ui::expand_all_sections = false;
     panel_width = 1400.f;
     font_size = 18.f;
-    runtime::ui_menu_page = 0;
+    runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
     capture("quality-wide");
     panel_width = 450.f;
     capture("quality-narrow");
@@ -4814,7 +5254,7 @@ int main() {
     font_size = 32.f;
     frame(); frame();
     capture("presets-4k-zh");
-    std::printf("preset modal: 7 themes, 15 languages, library/export/preview, narrow/4K captures; synthetic environment\n");
+    std::printf("preset modal: %zu themes, %d languages, library/export/preview, narrow/4K captures; synthetic environment\n", ui::kThemes.size(), ui::kLanguageCount);
     std::printf("assisted input: eight real hidden entry/Apply/Cancel flows; %u localized header layout cases passed\n", assisted_layout_cases);
     std::printf("production menu checks=%u failures=0; category/pass/model/reset/persistence/classic/language/size matrix passed\n", checks);
     std::printf("production menu CPU mean=%.3f ms, frames=%u; includes synthetic test hooks and language changes, excludes GPU rendering\n",

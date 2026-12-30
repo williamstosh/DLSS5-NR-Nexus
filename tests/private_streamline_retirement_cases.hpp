@@ -22,11 +22,24 @@ struct PacingRetirementTest {
     static bool dynamic;
     static uint32_t fps;
     static sl::ReflexOptions last;
+    static bool reject_boost = false;
+    static unsigned boost_attempts = 0;
+    funnel_accounting_tests::Restore restore;
+    restore.Atomic(&private_reflex_boost);
+    restore.Atomic(&reflex_receipt);
+    private_reflex_boost = false;
+    reflex_receipt = 0;
+    reject_boost = false;
+    boost_attempts = 0;
     dynamic = false;
     fps = 116;
     Host host;
     host.reflex_options_ = +[](const sl::ReflexOptions& options) {
       last = options;
+      if (options.mode == sl::ReflexMode::eLowLatencyWithBoost) {
+        ++boost_attempts;
+        if (reject_boost) return sl::Result::eErrorUnsupportedInterface;
+      }
       return sl::Result::eOk;
     };
     host.SetReflexLimitSource(+[]() noexcept { return std::optional(dlss_mfg::FrameLimitUs(fps)); }, true,
@@ -34,6 +47,23 @@ struct PacingRetirementTest {
     host.vrr_.store({.preset_fps = 116, .can_enter = true});
     Check(host.SetReflex(true) == sl::Result::eOk && last.frameLimitUs == dlss_mfg::FrameLimitUs(fps),
           "fixed pacing preserves an explicit cap under VRR");
+    Check(last.mode == sl::ReflexMode::eLowLatency && reflex_receipt == REFLEX_ON,
+          "private Reflex defaults to On, not Boost");
+    private_reflex_boost = true;
+    Check(host.SetReflex(true) == sl::Result::eOk && last.mode == sl::ReflexMode::eLowLatencyWithBoost
+          && reflex_receipt == REFLEX_BOOST, "successful private Boost reports the actual applied mode");
+    private_reflex_boost = false;
+    Check(host.SetReflex(true) == sl::Result::eOk && reflex_receipt == REFLEX_ON, "Boost hot-off keeps Reflex");
+    reject_boost = true;
+    private_reflex_boost = true;
+    Check(host.SetReflex(true) == sl::Result::eOk && last.mode == sl::ReflexMode::eLowLatency
+          && last.frameLimitUs == dlss_mfg::FrameLimitUs(fps) && reflex_receipt == REFLEX_ON,
+          "a rejected Boost request retains working Reflex and the existing cap");
+    const auto attempts = boost_attempts;
+    Check(host.SetReflex(true) == sl::Result::eOk && boost_attempts == attempts,
+          "the same rejected optional Boost is not retried each frame");
+    private_reflex_boost = false;
+    reject_boost = false;
     host.active_ = 2;
     Check(!host.PendingVrrRelease(2), "an inactive request cannot delay a fixed change");
     dynamic = true;
@@ -213,6 +243,34 @@ struct PacingRetirementTest {
     Check(game::HookedGameReflexSleep(game_token) == sl::Result::eOk && game_sleeps == previous + 1
               && host.BeginFrame(late_epoch, 17, false) == S_OK && private_sleeps == sleeps + 1,
           "only the next accepted source gets a private late wait");
+  }
+
+  static void RunLateGameLease() {
+    namespace runtime = renodx::addons::dlss5::internal;
+    static unsigned shutdowns = 0;
+    auto session = std::make_shared<runtime::NexusStreamlineSession>(std::filesystem::path{}, true, false, true,
+        dlss_mfg::WindowRead<dlss_mfg::DynamicOptions>{}, 0, nullptr);
+    auto& host = session->host;
+    Check(!Host::Owned() && !sl_game::game.load(), "fresh standalone host");
+    Host::owned_.store(true);
+    host.reserved_ = host.initialized_ = true;
+    host.shutdown_ = +[] {
+      ++shutdowns;
+      return sl::Result::eOk;
+    };
+    host.BindOwner(session);
+    ngx_serial::Dx12CoreLease video;
+    Check(video.Acquire() && SUCCEEDED(session->Close()) && Host::Owned() && !shutdowns,
+          "video lease defers the global Streamline shutdown");
+    session.reset();
+    {
+      renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+      ++runtime::game_dlss_releases_in_flight;
+    }
+    video.Release();
+    Check(Host::Owned() && !shutdowns, "an intervening game release still owns the Core");
+    runtime::FinishStreamlineGameRelease(true);
+    Check(!Host::Owned() && shutdowns == 1, "last consumer releases the private Core once");
   }
 
   static void Run(Failure reject) {
@@ -433,6 +491,7 @@ inline int Run() {
     for (const auto reject : {Test::Failure::FG, Test::Failure::FREE, Test::Failure::REFLEX}) {
       Test::Run(reject);
     }
+    Test::RunLateGameLease();
     Test::RunAutomaticVrr();
     Test::RunReflexStartFailure(true);
     Test::RunReflexStartFailure(false);

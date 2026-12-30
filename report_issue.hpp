@@ -20,6 +20,9 @@ inline constexpr std::string_view NEW_ISSUE_URL =
     "https://github.com/williamstosh/RenoDX-DLSSNR-Nexus/issues/new";
 // Bound the fully encoded ASCII URL before handing it to the Windows shell.
 inline constexpr std::size_t MAX_URL_BYTES = 2000;
+inline constexpr std::string_view DISCORD_URL =
+    "https://discord.com/channels/1408098019194310818/1571133175827271833";
+enum class Destination { GITHUB, DISCORD };
 
 struct Category {
   std::string_view slug;
@@ -51,6 +54,7 @@ struct Input {
   std::string report_link;
   // Separate from consent to upload: this authorizes putting the link in a public draft.
   bool include_report_link = false;
+  bool attach_zip=false;
 };
 
 struct Draft {
@@ -79,7 +83,7 @@ inline std::string PercentEncodeUtf8(std::string_view text) {
 
 // No clipboard, filesystem, network or browser side effects. On fallback the
 // caller copies body before opening url; a clipboard failure must remain visible.
-inline Draft BuildDraft(const Input& input) {
+inline Draft BuildDraft(const Input& input, Destination destination = Destination::GITHUB) {
   const auto clean = [](std::string_view value, bool multiline) {
     std::string text;
     for (unsigned char byte : value) {
@@ -111,13 +115,16 @@ inline Draft BuildDraft(const Input& input) {
   }
   const auto title = clean(input.title, false);
   const auto game = clean(input.game, false);
-  const auto reproduction = clean(input.reproduction, true);
+  auto reproduction = clean(input.reproduction, true);
+  if(input.attach_zip) {
+    reproduction += "\n\nPlease attach the prepared diagnostic ZIP. / 请附上已准备好的诊断 ZIP。";
+  }
   const auto diagnostics = clean(input.diagnostics, true);
   std::string report_link;
   if (input.include_report_link) {
     // A report link is optional, and must be a single HTTPS URL, never a local path or shell scheme.
     if (input.report_link.starts_with("https://") && input.report_link.size() > 8
-        && input.report_link.find_first_of(" \t\r\n") == std::string::npos) {
+        && input.report_link.find_first_of(" \t\r\n<>") == std::string::npos) {
       bool has_control = false;
       for (unsigned char byte : input.report_link) {
         if (byte < 32 || byte == 127) {
@@ -134,10 +141,16 @@ inline Draft BuildDraft(const Input& input) {
   Draft draft;
   draft.body = "# " NR_NEXUS_NAME "\n\n";
   // Quote and escape user text so embedded headings/HTML cannot masquerade as fields.
-  const auto append_field = [&draft](std::string_view label, std::string_view value) {
-    draft.body += "## ";
-    draft.body += label;
-    draft.body += "\n\n> ";
+  const auto append_field = [&draft, destination](std::string_view label, std::string_view value) {
+    if (destination == Destination::DISCORD) {
+      draft.body += "**";
+      draft.body += label;
+      draft.body += ":**\n> ";
+    } else {
+      draft.body += "## ";
+      draft.body += label;
+      draft.body += "\n\n> ";
+    }
     for (char byte : value) {
       if (byte == '\n') {
         draft.body += "\n> ";
@@ -156,6 +169,13 @@ inline Draft BuildDraft(const Input& input) {
   append_field("Version / 版本", NR_NEXUS_VERSION);
   append_field("Reproduction or proposal / 复现步骤或建议", reproduction);
   append_field("Non-sensitive diagnostics / 非敏感诊断", diagnostics);
+  if (destination == Destination::DISCORD) {
+    if (!report_link.empty()) {
+      draft.body += "**Report link / 报告链接:**\n<" + report_link + ">\n";
+    }
+    draft.url = DISCORD_URL;
+    return draft;
+  }
   if (!report_link.empty()) {
     append_field("Report link / 报告链接", report_link);
   }

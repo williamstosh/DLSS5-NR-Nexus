@@ -24,11 +24,18 @@ void Check(bool condition, const char* message) {
 }
 
 struct Device final : nr::test::vk::DeviceApiStubs {
-  uint64_t storage = 0;
+  uint64_t storage = 0, marker = 0;
+  GUID key{};
+  bool old_host = false;
   unsigned writes = 0;
   device_api get_api() const override { return device_api::vulkan; }
-  void get_private_data(const uint8_t*, uint64_t* value) const override { *value = storage; }
-  void set_private_data(const uint8_t*, uint64_t value) override { ++writes; storage = value; }
+  void get_private_data(const uint8_t* id, uint64_t* value) const override {
+    *value = !std::memcmp(id, &key, sizeof(key)) ? storage : old_host ? 0 : marker;
+  }
+  void set_private_data(const uint8_t* id, uint64_t value) override {
+    if (!writes++) std::memcpy(&key, id, sizeof(key));
+    (!std::memcmp(id, &key, sizeof(key)) ? storage : marker) = value;
+  }
 };
 
 struct Chain final : swapchain {
@@ -135,6 +142,10 @@ void Creation() {
   Fse::Request follow;
   follow.Prepare(info, 0);
   Check(!follow.Apply(next, nullptr, nullptr, info) && info.pNext == &formats && !queries, "follow modified caller");
+  Fse::Request automatic;
+  automatic.Prepare(info, 2);
+  Check(!automatic.Apply(next, nullptr, nullptr, info) && info.pNext == &formats && !queries,
+        "Auto does not override an allowed hint or query a new output contract");
   for (const auto test : {Failure::NONE, Failure::FORMAT, Failure::EXTENT, Failure::CAPABILITIES,
                           Failure::PRESENT_MODE, Failure::COMPATIBLE_SET, Failure::GROUP}) {
     info = Description(&formats);
@@ -183,7 +194,13 @@ void Lifecycle() {
   Fse::InitDevice(&device, info, false);
   Check(!Fse::SetPolicy(&device, true, 1), "commands unavailable");
   Fse::InitDevice(&device, info, true);
-  Check(!Fse::PolicyFor(&device, window) && !Fse::SetPolicy(&device, false, 2), "non-default policy");
+  Check(!Fse::PolicyFor(&device, window) && !Fse::SetPolicy(&device, false, 3), "non-default policy");
+  Check(Fse::SetPolicy(&device, false, 2, window) && Fse::PolicyFor(&device, window) == 2,
+        "Auto reaches the live device without becoming Force");
+  device.old_host = true;
+  Check(Fse::SetPolicy(&device, false, 1, window) && !Fse::SetPolicy(&device, false, 2, window)
+            && !Fse::PolicyFor(&device, window), "old patched host releases Force on Auto");
+  device.old_host = false;
   Check(Fse::SetPolicy(&device, false, 1, other) && Fse::SetPolicy(&device, true, 1, window), "owner slots");
   std::thread writer([&] {
     for (unsigned i = 0; i < 10000; ++i) Fse::SetPolicy(&device, false, i % 2, other);
@@ -191,7 +208,7 @@ void Lifecycle() {
   for (unsigned i = 0; i < 10000; ++i) Check(Fse::PolicyFor(&device, window) == 1, "other owner invalidated");
   writer.join();
   Check(Fse::SetPolicy(&device, true, 0) && !Fse::PolicyFor(&device, window) && Fse::PolicyFor(&device, other) == 1
-            && device.writes == 1, "unload crossed owners or modified map");
+            && device.writes == 2, "unload crossed owners or modified map");
 
   Chain chain;
   chain.owner = &device;
@@ -205,7 +222,7 @@ void Lifecycle() {
   Check(!request.Apply(Dispatch{}, nullptr, nullptr, desc) && request.monitor.hmonitor == monitor.hmonitor
             && request.status.effective == 3, "application control clobbered");
   Fse::Init(&chain, request.status);
-  Check(Fse::Block(Fse::Read(&chain), 1) && !Fse::Block(Fse::Read(&chain), 0), "explicit acquisition policy");
+  Check(Fse::Block(Fse::Read(&chain), 1) && Fse::Block(Fse::Read(&chain), 2) && !Fse::Block(Fse::Read(&chain), 0), "explicit acquisition policy");
   Check(Fse::Record(&chain, true, VK_ERROR_INITIALIZATION_FAILED, true)
             && !Fse::Record(&chain, true, VK_ERROR_INITIALIZATION_FAILED, true), "duplicate diagnostics");
   auto status = Fse::Read(&chain);
@@ -227,7 +244,7 @@ void Lifecycle() {
   Check(!Fse::Read(&chain).acquired && !Fse::Read(&chain).intent && !Fse::Block(Fse::Read(&chain), 1), "reuse");
   Fse::Destroy(&chain);
   Fse::DestroyDevice(&device);
-  Check(!device.storage && device.writes == 2 && !Fse::SetPolicy(&device, true, 1), "device retired");
+  Check(!device.storage && !device.marker && device.writes == 4 && !Fse::SetPolicy(&device, true, 1), "device retired");
 }
 }  // namespace
 

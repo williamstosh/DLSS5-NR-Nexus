@@ -22,33 +22,6 @@
 
 namespace renodx::addons::dlss5::ui::independent_fg_panel {
 
-// Existing page IDs are also used by snapshots and the profile reset commands.
-enum class Page : uint8_t { QUALITY = 0, MULTIPASS = 1, DIAGNOSTICS = 2, ADVANCED = 3, FRAME_GENERATION = 4 };
-inline constexpr std::array kPageOrder{Page::QUALITY, Page::MULTIPASS, Page::FRAME_GENERATION, Page::DIAGNOSTICS, Page::ADVANCED};
-inline constexpr const char* kPageNames[]{"Quality", "Multi-Pass", "Frame generation", "Diagnostics", "Advanced"};
-
-constexpr int PagePosition(Page page) {
-  for (size_t index = 0; index < kPageOrder.size(); ++index) {
-    if (kPageOrder[index] == page) return static_cast<int>(index);
-  }
-  return 0;
-}
-
-constexpr Page PageAt(int index) {
-  return (index >= 0 && index < static_cast<int>(kPageOrder.size()) ? kPageOrder[index] : Page::QUALITY);
-}
-
-constexpr std::optional<int> ResetTarget(Page page) {
-  switch (page) {
-    case Page::QUALITY: return 0;
-    case Page::MULTIPASS: return 1;
-    case Page::ADVANCED: return 2;
-    case Page::FRAME_GENERATION: return 4;
-    case Page::DIAGNOSTICS: return {};
-  }
-  return {};
-}
-
 inline constexpr char kDlssMfgModelKey[] = "NRDLSSMFGModel";
 inline constexpr char kDlssMfgMultiplierKey[] = "NRDLSSMFGMultiplier";
 inline constexpr char kDlssMfgDynamicKey[] = "NRDLSSMFGDynamic";
@@ -199,6 +172,15 @@ struct Settings {
   SettingState frayxel_quality;
   SettingState vfg_inference_backend;
   SettingState vfg_flow_short_side;
+
+  // A resolved protocol is per output. Only a change to the startup
+  // request itself warrants a restart, even when both resolve identically.
+  void ObserveInput(fg::input::Request startup, fg::input::Request displayed, bool locked) {
+    input.creation_locked = locked;
+    // Disabling hooks forces the executable route to Nexus, without changing the startup request.
+    if (!input.adopted) input.adopted = static_cast<uint32_t>(startup);
+    input.requested = static_cast<uint32_t>(displayed);
+  }
 };
 
 struct VfgOutputLimitObservation {
@@ -216,6 +198,8 @@ struct Runtime {
   Api route_api = Api::UNKNOWN;
   bool scrgb = false;
   bool nonnvidia = false;
+  bool nvidia = false;
+  uint32_t streamline_max_generated = 5;
   uint32_t intel_device_max = 0;
   uint32_t intel_receiver_max = 0;
   bool current_output = false;
@@ -398,6 +382,10 @@ constexpr const char* InputLabel(fg::input::Source source) {
   return "Unconfirmed";
 }
 
+constexpr const char* InputLabel(fg::input::Request request) {
+  return request == fg::input::Request::AUTO ? "Auto" : InputLabel(fg::input::InitialSource(request));
+}
+
 constexpr bool SupportsInputRoute(fg::input::Source source, bool dx12, Engine engine,
                                   uint32_t dlss_model = kDefaultDlssMfgModel) {
   return source == fg::input::Source::NEXUS
@@ -451,6 +439,17 @@ constexpr const char* ProgressLabel(Progress progress) {
     case Progress::UNAVAILABLE: return "Frame generation unavailable";
     default: return "FG activity unconfirmed";
   }
+}
+
+// The Nexus VFG worker presents asynchronously. An application-frame warming
+// receipt does not retract a generated Present that the same writer accepted.
+inline const char* AcceptedVfgDiagnostic(const Runtime& runtime, temporal_backend::WindowResult status) {
+  if (status == temporal_backend::WindowResult::WARMING && runtime.current_output
+      && runtime.owner == Owner::NEXUS_VFG && runtime.generated_submitted && !runtime.vfg_failure
+      && (!runtime.vfg_dynamic || runtime.vfg_dynamic->delivery == temporal_backend::VfgDynamicDeliveryState::CONFIRMED)) {
+    return ProgressLabel(runtime.generated_displayed ? Progress::DISPLAYED : Progress::SUBMITTED);
+  }
+  return nullptr;
 }
 
 constexpr const char* RateLabel(RateBasis basis) {

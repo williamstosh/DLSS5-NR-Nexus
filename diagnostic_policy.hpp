@@ -53,7 +53,6 @@ struct Options {
   bool bypass_sdr_restore = false;
   bool bypass_host_look = false;
   uint32_t model_ui = 0;  // 0 inherit, 1 force off, 2 force on.
-  uint32_t guides = 0;    // 0 inherit, 1 require real, 2 neutral.
   bool capture_stages = false;
   bool bypass_hdr_pedestal = false;
   HdrCaptureMode hdr_capture_mode = HdrCaptureMode::COMMIT_CORE;
@@ -65,11 +64,6 @@ inline constexpr bool ModelUi(uint32_t mode, bool present_ui, bool pass_ui) {
     case 2: return true;
     default: return present_ui || pass_ui;
   }
-}
-
-// Existing Present guide modes: optional=0, required=1, never=2.
-inline constexpr uint32_t GuideMode(uint32_t debug_mode, uint32_t inherited) {
-  return (debug_mode == 1u || debug_mode == 2u ? debug_mode : inherited);
 }
 
 }  // namespace renodx::addons::dlss5::diagnostics

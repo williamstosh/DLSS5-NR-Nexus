@@ -20,6 +20,7 @@
 #include <utils/directx.hpp>
 
 #include "capture.hpp"
+#include "scene_legacy_types.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -76,6 +77,9 @@ class DepthSm4 {
   };
   static constexpr Plane DepthPlane(DXGI_FORMAT format) noexcept {
     switch (format) {
+      case DXGI_FORMAT_R16_FLOAT:
+      case DXGI_FORMAT_R16_UNORM:
+      case DXGI_FORMAT_R32_FLOAT: return {format, format};
       case DXGI_FORMAT_D16_UNORM:
       case DXGI_FORMAT_R16_TYPELESS: return {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM};
       case DXGI_FORMAT_D24_UNORM_S8_UINT:
@@ -142,7 +146,8 @@ class DepthSm4 {
   }
 
   HRESULT Record(ID3D11DeviceContext* immediate, ID3D11Texture2D* depth, bool reversed, ID3D11Texture2D* shared,
-                 bool snapshot = false, float min_depth = 0.f, float max_depth = 1.f) noexcept {
+                 bool snapshot = false, float min_depth = 0.f, float max_depth = 1.f,
+                 const legacy::Image& region = {}) noexcept {
     if (!immediate || !depth || !shared) return E_POINTER;
     if (immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || depth == shared
         || !(min_depth >= 0 && min_depth < max_depth && max_depth <= 1)) return E_INVALIDARG;
@@ -153,15 +158,20 @@ class DepthSm4 {
     shared->GetDesc(&output);
     const auto plane = DepthPlane(source.Format);
     const auto samples = source.SampleDesc.Count;
+    const auto width = region.width ? region.width : source.Width;
+    const auto height = region.height ? region.height : source.Height;
     if (!Simple(source) || !Simple(output) || output.SampleDesc.Count != 1
-        || source.Width != output.Width || source.Height != output.Height
+        || region.x >= source.Width || region.y >= source.Height
+        || width > source.Width - region.x || height > source.Height - region.y
+        || width > output.Width || height > output.Height
         || (source.MiscFlags & PROTECTED_FLAGS) || !OutputFormat(output.Format)
         || output.BindFlags != OUTPUT_BIND || output.MiscFlags != OUTPUT_MISC) return E_INVALIDARG;
     if (plane.texture == DXGI_FORMAT_UNKNOWN) return DXGI_ERROR_UNSUPPORTED;
     if (snapshot) {
       if (source.Format != plane.texture || source.MiscFlags
           || (source.BindFlags & ~D3D11_BIND_DEPTH_STENCIL) != D3D11_BIND_SHADER_RESOURCE) return E_INVALIDARG;
-    } else if (!(source.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
+    } else if (!(source.BindFlags & D3D11_BIND_DEPTH_STENCIL)
+               && !(source.Format == plane.texture && (source.BindFlags & D3D11_BIND_SHADER_RESOURCE))) {
       return E_INVALIDARG;
     }
     ComPtr<ID3D11Device> device;
@@ -169,14 +179,15 @@ class DepthSm4 {
     if (!device || !Owned(device.Get(), depth) || !Owned(device.Get(), shared)) return E_INVALIDARG;
     if (samples > 1 && plane.texture != DXGI_FORMAT_R24G8_TYPELESS) return DXGI_ERROR_UNSUPPORTED;
     if (const auto hr = CheckSamples(device.Get(), samples); FAILED(hr)) return hr;
-    auto hr = Prepare(immediate, {reversed ? min_depth : max_depth, scale, static_cast<float>(samples)});
+    auto hr = Prepare(immediate, {reversed ? min_depth : max_depth, scale, static_cast<float>(samples),
+                                  0.f, static_cast<float>(region.x), static_cast<float>(region.y)});
     if (FAILED(hr)) return hr;
     ID3D11RenderTargetView* rtv = nullptr;
     if (FAILED(hr = OutputView(shared, &rtv))) return hr;
     ComPtr<ID3D11ShaderResourceView> input;
     if (FAILED(hr = InputView(immediate, depth, source, plane, snapshot, input))) return hr;
 
-    const D3D11_VIEWPORT viewport{0, 0, static_cast<float>(source.Width), static_cast<float>(source.Height), 0, 1};
+    const D3D11_VIEWPORT viewport{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
     immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     immediate->RSSetViewports(1, &viewport);
     immediate->VSSetShader(vertex_.Get(), nullptr, 0);
@@ -199,7 +210,7 @@ class DepthSm4 {
   }
 
  private:
-  HRESULT Prepare(ID3D11DeviceContext* context, const std::array<float, 4>& range) noexcept {
+  HRESULT Prepare(ID3D11DeviceContext* context, const std::array<float, 8>& range) noexcept {
     HRESULT hr = S_OK;
     if (!vertex_ && FAILED(hr = device_->CreateVertexShader(__bridge_depth_sm4_vs.data(), __bridge_depth_sm4_vs.size(),
                                                            nullptr, &vertex_))) return hr;
@@ -227,8 +238,8 @@ class DepthSm4 {
         .Format = plane.srv, .ViewDimension = multisampled ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D};
     if (!multisampled) view.Texture2D.MipLevels = 1;
     if (!snapshot && source.Format == plane.texture && (source.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
-      // The game's typeless depth is directly readable in the isolated
-      // context. Never retain a view of this borrowed texture after Record.
+      // Use the game's typeless DSV, an early pass copy or a synchronized
+      // relay surface directly. Its view is borrowed for this draw only.
       const auto hr = device_->CreateShaderResourceView(depth, &view, &input);
       if (SUCCEEDED(hr) && private_ && private_idle_.Expired(GetTickCount64())) {
         input_.Reset();
@@ -293,7 +304,7 @@ class DepthSm4 {
   sm4::SampleSupport samples_;
   sm4::PrivateIdle private_idle_;
   ComPtr<ID3D11Buffer> constants_;
-  std::array<float, 4> range_{};
+  std::array<float, 8> range_{};
   ComPtr<ID3D11Texture2D> private_;
   ComPtr<ID3D11ShaderResourceView> input_;
   UINT width_ = 0, height_ = 0, count_ = 0;

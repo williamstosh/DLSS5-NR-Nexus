@@ -30,15 +30,26 @@ inline constexpr uint32_t QualityLevel(bool upscale, uint32_t level) noexcept {
   return (upscale ? 1u : 12u) + std::clamp(level, 1u, 4u) - 1u;
 }
 
-inline constexpr bool SelectPresentSr(bool carrier, bool unified_sr, bool estimate, bool dlaa, bool video_sr) noexcept {
-  return carrier && unified_sr && estimate && !dlaa && !video_sr;
+inline constexpr bool SelectPresentSr(bool carrier, bool unified_sr, bool video_sr) noexcept {
+  return carrier && unified_sr && !video_sr;
 }
 
 inline constexpr bool CanUpscale(uint32_t width, uint32_t height, uint32_t target_width, uint32_t target_height) noexcept {
   return width && height && target_width > width && target_height > height;
 }
 
+inline constexpr bool CanPresentSr(uint32_t width, uint32_t height, uint32_t target_width,
+                                   uint32_t target_height, bool allow_dlaa) noexcept {
+  return CanUpscale(width, height, target_width, target_height)
+      || (allow_dlaa && width && height && width == target_width && height == target_height);
+}
+
 enum class State : uint8_t { NOT_ATTACHED, PREPARING, ACTIVE, UNAVAILABLE, UNSUPPORTED, FAILED, BUSY, OFF };
+
+struct CarrierFrame {
+  uint64_t window = 0, generation = 0, display_epoch = 0, sequence = 0;
+  bool operator==(const CarrierFrame&) const = default;
+};
 
 struct Observation {
   State state = State::NOT_ATTACHED;
@@ -53,7 +64,22 @@ struct Observation {
   int preset = 0;
   const char* sr_motion = "none";
   const char* sr_depth = "none";
+  bool measured_jitter = false;
   const char* reason = "not_attached";
+  CarrierFrame carrier;
+  int64_t accepted_ns = 0;
+  bool restored_ui = false, preparing_sr = false;
+  uint64_t clean_layer_accepted = 0;
+
+  // The overlay can run during the next base. The accepted record itself
+  // was matched to the exact carrier sequence at Present.
+  bool CurrentCarrier(const CarrierFrame& current, int64_t now, int64_t max_age) const noexcept {
+    return state == State::ACTIVE && accepted && accepted_ns > 0 && now >= accepted_ns && now - accepted_ns <= max_age
+        && carrier.window && carrier.window == current.window && carrier.generation && carrier.generation == current.generation
+        && carrier.display_epoch && carrier.display_epoch == current.display_epoch
+        && carrier.sequence && current.sequence >= carrier.sequence
+        && CanPresentSr(input_width, input_height, output_width, output_height, true);
+  }
 };
 
 struct OutputStatus {

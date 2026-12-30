@@ -30,6 +30,16 @@ function Test-BridgeComponents {
     }
     $lock = Join-Path $PSScriptRoot '../../host/reshade-official.lock.json'
     Write-Fixture 'Bridge/reshade-official.lock.json' ([IO.File]::ReadAllText($lock))
+    # Carrier is x64, but the full payload includes both GameInput proxy architectures.
+    $gameInputFiles = @(foreach ($arch in 'x86','x64') {
+        $bits = if ($arch -eq 'x86') { 32 } else { 64 }
+        foreach ($name in 'GameInputRedist.dll','GameInputRawInputProxy.exe') {
+            $relative = "NR-Nexus/gameinput/$arch/$name"
+            New-FixtureImage (Join-Path $package $relative) $bits -Dll:($name.EndsWith('.dll'))
+            $relative
+        }
+    })
+    $base += $gameInputFiles
     Save-FixturePackage 2
     Test-DynamicSourceRoutes $runner
     Test-DisabledBridge $runner
@@ -90,6 +100,10 @@ function Test-BridgeComponents {
         foreach ($dll in 'd3d8.dll','d3d9.dll') { Remove-TestReadOnlyInputLink $output (Join-Path $folder $dll) }
     }
     $dx = & $runner @run Install $exe
+    foreach ($relative in $gameInputFiles) {
+        $installed = Join-Path $game "NR-Nexus-Carrier/$relative"
+        Assert-Install ((Get-FileHash -LiteralPath $installed).Hash -ceq (Get-FixtureHash $relative)) "Carrier mixed-architecture payload $relative"
+    }
     $dxIni = [IO.File]::ReadAllText($ini)
     Assert-Install ($dx.payloadSchema -eq 2 -and $dx.proxy -eq 'dxgi.dll' -and 'nexus-dx10.dll' -in $dx.changed -and
         $dxIni.Contains('EnableProxyLibrary=1') -and $dxIni.Contains('ProxyLibrary=nexus-dx10.dll')) 'DX10 delegate'
@@ -205,11 +219,11 @@ function Test-SourceD3D9Install([string]$Runner) {
         ![IO.File]::Exists($early) -and ![IO.File]::Exists($proxy) -and [IO.File]::ReadAllText($ini) -ceq $original) 'Source D3D9 preview'
     $added = & $Runner @run Install $target
     $installed = [IO.File]::ReadAllText($ini)
-    Assert-Install ($added.fullscreenMode -eq 'Follow' -and !$added.builtInDxvk -and !$added.legacy -and
-        $installed.Contains('NRFullscreenMode=0') -and $installed.Contains('BasePath=..') -and
+    Assert-Install ($added.fullscreenMode -eq 'Auto' -and !$added.builtInDxvk -and !$added.legacy -and
+        $installed.Contains('NRFullscreenMode=2') -and $installed.Contains('BasePath=..') -and
         $installed.Contains('LoadFromDllMain=first.dll,escaped,,comma.dll,nexus-wgl32.dll') -and
         !$installed.Contains('ProxyLibrary') -and [IO.File]::Exists($proxy) -and [IO.File]::Exists($early) -and
-        ![IO.File]::Exists((Join-Path $folder 'bin/nexus-wgl32.dll'))) 'Default Follow installs at the redirected base, without a proxy delegate'
+        ![IO.File]::Exists((Join-Path $folder 'bin/nexus-wgl32.dll'))) 'Default Auto installs at the redirected base, without a proxy delegate'
     Assert-Install ((& $Runner @run Update $target -WhatIf).changed.Count -eq 0) 'Native D3D9 update is idempotent'
     $null = & $Runner @run Uninstall $target
     Assert-Install ([IO.File]::ReadAllText($ini) -ceq $original -and ![IO.File]::Exists($early) -and

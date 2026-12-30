@@ -14,6 +14,9 @@ import zipfile
 
 import xonotic as x
 
+sys.path.insert(0, str(x.ROOT / "tools"))
+from project_temp import project_temporary_directory
+
 
 def fake_pe(path, bits):
     header = bytearray(128)
@@ -22,6 +25,48 @@ def fake_pe(path, bits):
     struct.pack_into("<4sH", header, 80, b"PE\0\0", 0x14c if bits == 32 else 0x8664)
     struct.pack_into("<HH", header, 102, 0x20, 0x10b if bits == 32 else 0x20b)
     path.write_bytes(header)
+
+
+class RuntimeInventory(unittest.TestCase):
+    def test_database_inputs_match_native_fixture(self):
+        candidate = Path(self.enterContext(project_temporary_directory()))
+        lock = json.loads((x.ROOT / "host/nvidia-vfg-lock.json").read_text(encoding="utf-8-sig"))
+        for name in [x.ADDON, "bridge/" + x.carrier_guard.BRIDGE, "bridge/nexus-carrier.exe",
+                     "NR-Nexus/nexus-temporal.dll", "NR-Nexus/nvngx_dlssnr.dll",
+                     *("NR-Nexus/nvidia-vfg/nvvfx/libs/" + dll for dll in lock["runtime"])]:
+            (candidate / name).parent.mkdir(parents=True, exist_ok=True)
+            fake_pe(candidate / name, 64)
+        self.enterContext(patch.object(x, "host_paths", return_value=(candidate / x.ADDON,) * 2))
+        gameinput_artifacts = set()
+        for arch, bits in (("x86", 32), ("x64", 64)):
+            for name in ("GameInputRawInputProxy.exe", "GameInputRedist.dll"):
+                path = Path(f"NR-Nexus/gameinput/{arch}/{name}")
+                (candidate / path).parent.mkdir(parents=True, exist_ok=True)
+                fake_pe(candidate / path, bits)
+                gameinput_artifacts.add((x.PROCESSOR.parent / path).as_posix())
+        prefix = "NR-Nexus-Carrier/NR-Nexus/Database/"
+        script = """
+$ErrorActionPreference = 'Stop'
+. ./tests/cross_api/runtime.ps1
+$paths = [ordered]@{}
+Add-BridgeRuntimeInputs $paths -Build $env:TMP
+$paths.Keys | Where-Object { $_ -like 'NR-Nexus-Carrier/NR-Nexus/Database/*' }
+"""
+        expected = {"scene-feed.json", "LICENSE", "THIRD_PARTY_NOTICES.md", "sources/luma-license.md"}
+        for names in (set(), expected):
+            if names:
+                for name in names | {"local.json", "other.dll", "sources/unused.md"}:
+                    path = candidate / "NR-Nexus/Database" / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("fixture", encoding="utf-8")
+            wanted = {prefix + name for name in names}
+            links = {Path(item["relative"]).as_posix() for item in x.candidate_links(candidate, 64, True)}
+            self.assertEqual({name for name in links if name.startswith(prefix)}, wanted)
+            self.assertEqual({name for name in links if "/gameinput/" in name}, gameinput_artifacts)
+            env = os.environ | {key: str(candidate) for key in ("TEMP", "TMP", "TMPDIR")}
+            run = subprocess.run(x.runner.PS + [script], cwd=x.ROOT, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(set(run.stdout.splitlines()), wanted)
 
 
 class Xonotic(unittest.TestCase):
@@ -264,7 +309,7 @@ class Xonotic(unittest.TestCase):
         for mode in ("follow", "borderless"):
             ini = x.source_ini(mode, wgl=wgl)
             self.assertIn("[PROXY]\nEnableProxyLibrary=1\nProxyLibrary=nexus-wgl32.dll\n", ini)
-            self.assertEqual("LoadFromDllMain=nexus-wgl32.dll" in ini, mode == "borderless")
+            self.assertIn("LoadFromDllMain=nexus-wgl32.dll", ini)
         dxvk = x.source_ini("borderless", wgl=wgl, early_only=True)
         self.assertNotIn("[PROXY]", dxvk)
         self.assertIn("[ADDON]\nLoadFromDllMain=nexus-wgl32.dll", dxvk)
@@ -295,6 +340,16 @@ class Xonotic(unittest.TestCase):
                 "NR-BRIDGE WGL delegated=1 flags=0 generation=2 presented=1 visible=1\n"
                 "NR-WGL-FSE/2 action=virtual-leave display=TEST requested=0x0 observed=3840x2160 hz=120 result=0\n")
         self.assertTrue(x.wgl_proxy_evidence(text, plan, 2, True)["delegated"])
+        auto = dict(plan, fullscreen_mode="auto")
+        self.assertTrue(x.wgl_proxy_evidence(text, auto, 2, True)["virtual_fullscreen"])
+        ini = x.source_ini("auto", wgl=dict(dll="nexus-wgl32.dll"))
+        self.assertIn("NRFullscreenMode=2", ini)
+        self.assertIn("LoadFromDllMain=nexus-wgl32.dll", ini)
+        windowed_auto = dict(auto, display_mode="windowed")
+        auto_window = "NR-WGL-FSE/2 policy=1 installed=1 component=proxy\nNR-WGL-SWAP/1 import=1"
+        self.assertFalse(x.wgl_proxy_evidence(auto_window, windowed_auto, 2, False)["virtual_fullscreen"])
+        with self.assertRaises(ValueError):
+            x.wgl_proxy_evidence(text, windowed_auto, 2, False)
         for bad in ("installed=1", "import=1", "virtual-leave", "visible=1", "delegated=0"):
             with self.assertRaises(ValueError):
                 x.wgl_proxy_evidence(text.replace(bad, ""), plan, 2, True)

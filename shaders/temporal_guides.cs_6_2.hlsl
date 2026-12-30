@@ -1,28 +1,32 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 cbuffer Settings : register(b0) {
   uint width, height, analysis_width, analysis_height;
-  uint mode, warmed, transfer_function, history_ready;
-  uint anchor_width, anchor_height, anchor_chain_count, anchor_ready;
-  float viewport_scale_x, viewport_scale_y, viewport_offset_x, viewport_offset_y;
+  uint mode, warmed, transfer_function, reserved_history;
+  uint4 reserved_0;
+  float4 reserved_1;
   float4 motion_view;
   float2 motion_to_uv; uint has_native_motion, has_native_depth;
   float4 depth_view;
-  uint4 padding;  // Model sample bounds, or HQ search step and guide scheduling constants.
+  uint4 padding;  // Native-depth orientation, jitter, or HQ guide scheduling constants.
   float4 source_visible;
 }
 Texture2D<float4> Current : register(t0);
 Texture2D<float4> Previous : register(t1);
 Texture2D<int2> Flow : register(t2);
 Texture2D<uint> SceneChange : register(t3);
-StructuredBuffer<float> AnchorDepth : register(t4);
-Texture2D<float> PreviousDepth : register(t5);
-Texture2D<float2> MotionChain[8] : register(t6);
-Texture2D<float> CurrentConfidence : register(t14);
-Texture2D<float2> CurrentMotion : register(t15);
 Texture2D<float2> NativeMotion : register(t16);
 Texture2D<float> NativeDepth : register(t17);
 Texture2D<float4> CurrentSource : register(t18);
 Texture2D<float4> PreviousSource : register(t19);
+
+#include "temporal_depth_view.hlsli"
+
+float2 MotionSampleUV(float2 uv) {
+  if (all(motion_view.xy == 1.0)) return uv + motion_view.zw;
+  uint2 size;
+  NativeMotion.GetDimensions(size.x, size.y);
+  return GuideSampleUV(uv, motion_view, size);
+}
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
 // Independently verified current-grid seeds. xy is current-to-previous
 // displacement in analysis pixels, z is match confidence and w is peak separation.
@@ -32,7 +36,6 @@ ByteAddressBuffer ContourCandidates : register(t21);
 RWTexture2D<float4> Analysis : register(u0);
 RWTexture2D<float2> Motion : register(u1);
 RWTexture2D<float> Confidence : register(u2);
-RWStructuredBuffer<float> ModelInput : register(u3);
 RWTexture2D<float> Depth : register(u4);
 RWByteAddressBuffer Alignment : register(u5);
 SamplerState LinearClamp : register(s0);
@@ -582,88 +585,6 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
 // A negative encoded confidence means a previous-colour mismatch without a
 // compatible local source. The sentinel retains numeric zero after decoding.
 static const float kZeroConfidenceConflict = -1.0;
-float DecodeConfidence(float encoded) {
-  return encoded == kZeroConfidenceConflict ? 0.0 : abs(encoded);
-}
-
-float SampleConfidence(float2 uv) {
-  const float2 pos = clamp(uv * float2(width, height) - 0.5, 0.0, float2(width - 1, height - 1));
-  const int2 a = int2(floor(pos));
-  const int2 b = min(a + 1, int2(width, height) - 1);
-  const float4 encoded = float4(CurrentConfidence.Load(int3(a, 0)),
-      CurrentConfidence.Load(int3(b.x, a.y, 0)), CurrentConfidence.Load(int3(a.x, b.y, 0)),
-      CurrentConfidence.Load(int3(b, 0)));
-  if (all(encoded >= 0.0)) return CurrentConfidence.SampleLevel(LinearClamp, uv, 0);
-  const float2 f = frac(pos);
-  return lerp(lerp(DecodeConfidence(encoded.x), DecodeConfidence(encoded.y), f.x),
-      lerp(DecodeConfidence(encoded.z), DecodeConfidence(encoded.w), f.x), f.y);
-}
-
-float SampleModelDepth(float2 uv) {
-  uv = uv * float2(viewport_scale_x, viewport_scale_y) + float2(viewport_offset_x, viewport_offset_y);
-  const float2 position = clamp(uv * float2(anchor_width, anchor_height) - 0.5, float2(padding.xy), float2(padding.zw));
-  const int2 first = int2(floor(position));
-  const int2 second = min(first + 1, int2(padding.zw));
-  const float2 blend = frac(position);
-  return lerp(lerp(AnchorDepth[first.y * anchor_width + first.x], AnchorDepth[first.y * anchor_width + second.x], blend.x),
-      lerp(AnchorDepth[second.y * anchor_width + first.x], AnchorDepth[second.y * anchor_width + second.x], blend.x), blend.y);
-}
-
-float RelativeInverseDepth(float value) {
-  const float inverse_depth = max(value, 0.0);
-  return inverse_depth / (inverse_depth + 4.0);
-}
-
-void RecordUnknownDepth(float value) {
-  const float stored = f16tof32(f32tof16(value));
-  if (WaveActiveAnyTrue(!(stored > 0.0 && stored < 1.0)) && WaveIsFirstLane()) {
-    Alignment.InterlockedOr(20u, 1u);
-  }
-}
-
-bool InSourceView(float2 uv) {
-  return all(uv >= source_visible.zw) && all(uv <= source_visible.zw + source_visible.xy);
-}
-
-float SampleAnchor(float2 uv) {
-  if (!InSourceView(uv)) return 0.0;
-  if (anchor_chain_count != 0 && SampleConfidence(uv) < 0.5) return 0.0;
-  [loop] for (uint index = 0; index < anchor_chain_count; ++index) {
-    uv += MotionChain[index].SampleLevel(LinearClamp, uv, 0);
-    if (!InSourceView(uv)) return 0.0;
-  }
-  uv = (uv - source_visible.zw) / source_visible.xy;
-  if (any(uv < 0.0) || any(uv > 1.0)) return 0.0;
-  float value;
-  if (padding.w != 0u) {
-    value = SampleModelDepth(uv);
-  } else {
-    // Decoder-supplied anchors still carry their original model mapping.
-    uv = uv * float2(viewport_scale_x, viewport_scale_y) + float2(viewport_offset_x, viewport_offset_y);
-    const float2 position = uv * float2(anchor_width, anchor_height) - 0.5;
-    const int2 first = clamp(int2(floor(position)), int2(0, 0), int2(anchor_width, anchor_height) - 1);
-    const int2 second = min(first + 1, int2(anchor_width, anchor_height) - 1);
-    const float2 blend = frac(position);
-    value = lerp(lerp(AnchorDepth[first.y * anchor_width + first.x], AnchorDepth[first.y * anchor_width + second.x], blend.x),
-        lerp(AnchorDepth[second.y * anchor_width + first.x], AnchorDepth[second.y * anchor_width + second.x], blend.x), blend.y);
-  }
-  // One fixed monotone mapping anchors the relative inverse-depth domain.
-  // Later anchors are aligned to the propagated domain, not normalized per frame.
-  return RelativeInverseDepth(value);
-}
-
-void WriteXeFGDeviceDepth(uint2 pixel, float2 uv) {
-  const float2 local_uv = (uv - source_visible.zw) / source_visible.xy;
-  const bool covered = all(local_uv >= 0.0) && all(local_uv <= 1.0);
-  // Raw current inverse depth is in model units. Its zero denotes the
-  // virtual far plane, independently of NR's uncovered q=0 history.
-  const float model_inverse_z = (covered ? SampleModelDepth(local_uv) : 0.0);
-  const float inverse_z = depth_view.z + depth_view.w * max(model_inverse_z, 0.0);
-  Depth[pixel] = saturate(depth_view.x + depth_view.y * inverse_z);
-}
-
-groupshared float sums[6][64];
-
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
 void WriteGuide(uint3 dispatch_id, bool planning, bool finishing, inout GuideWorkRequest work) {
 #else
@@ -681,29 +602,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     Analysis[pixel] = float4(color, Luminance(PhotoColor(color, transfer_function)));
     return;
   }
-  if (mode == 2 || mode == 12) {
-    if (any(pixel >= uint2(anchor_width, anchor_height))) return;
-    const float2 uv = ((pixel + 0.5) / float2(anchor_width, anchor_height) - float2(viewport_offset_x, viewport_offset_y))
-        / float2(viewport_scale_x, viewport_scale_y);
-    float3 color = float3(0.485, 0.456, 0.406);
-    const bool image_texel = (mode == 12 ? all(pixel >= padding.xy) && all(pixel <= padding.zw)
-                                        : all(uv >= 0.0) && all(uv <= 1.0));
-    if (image_texel) {
-      float2 source_uv = uv * source_visible.xy + source_visible.zw;
-      if (mode == 12) {
-        const float2 half_texel = 0.5 / float2(width, height);
-        source_uv = clamp(source_uv, source_visible.zw + half_texel, source_visible.zw + source_visible.xy - half_texel);
-      }
-      color = PhotoColor(Current.SampleLevel(LinearClamp, source_uv, 0).rgb, transfer_function);
-    }
-    color = (color - float3(0.485, 0.456, 0.406)) / float3(0.229, 0.224, 0.225);
-    const uint offset = pixel.y * anchor_width + pixel.x;
-    const uint plane = anchor_width * anchor_height;
-    ModelInput[offset] = color.r;
-    ModelInput[offset + plane] = color.g;
-    ModelInput[offset + plane * 2] = color.b;
-    return;
-  }
   if (mode == 10) {
     const float2 center = (float2(pixel) + 0.5) / 8.0;
     float total = 0.0;
@@ -716,149 +614,83 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     Alignment.Store(group_index * 4u, asuint(total * 0.25));
     return;
   }
-  if (mode == 11) {
-    if (any(pixel >= uint2(width, height))) return;
-    WriteXeFGDeviceDepth(pixel, (pixel + 0.5) / float2(width, height));
-    return;
-  }
-  if (mode == 13 || mode == 14 || mode == 18) {
+  if (mode == 13) {
     if (any(pixel >= uint2(width, height))) return;
     const float2 uv = (pixel + 0.5) / float2(width, height);
     const float2 local_uv = (uv - source_visible.zw) / source_visible.xy;
     const bool covered = all(local_uv >= 0.0) && all(local_uv <= 1.0);
-    const float value = (covered ? (mode == 14 ? RelativeInverseDepth(SampleModelDepth(local_uv)) : 0.5) : 0.0);
-    Depth[pixel] = value;
-    if (mode == 14 && covered) RecordUnknownDepth(value);
+    Depth[pixel] = (covered ? 0.5 : 0.0);
     return;
   }
-  if (mode == 15) {
-    if (group_index == 0) Alignment.Store(20u, 0u);
-    return;
-  }
-  if (mode == 16 || mode == 17) {
-    if (any(pixel >= uint2(width, height))) return;
-    const bool plane = Alignment.Load(20u) != 0u;
-    if (mode == 16 && !plane) return;
-    const float2 uv = (pixel + 0.5) / float2(width, height);
-    // The same domain-wide decision applies to every consumer texel.
-    Depth[pixel] = (plane ? (InSourceView(uv) ? 0.5 : 0.0) : PreviousDepth.Load(int3(pixel, 0)));
-    return;
-  }
-  // The eight history bits cover the complete motion chain back to a retained anchor.
   const uint cut_history = (has_native_motion == 0 ? SceneChange.Load(int3(1, 0, 0)) & 0xffu : 0u);
-  const bool anchor_in_current_shot = anchor_ready != 0
-      && (cut_history == 0 || anchor_chain_count <= uint(firstbitlow(cut_history)));
-  if (mode == 4 || mode == 5) {
-    float total_weight = 0.0, x_sum = 0.0, y_sum = 0.0, xx_sum = 0.0, xy_sum = 0.0;
-    float visible_history = 0.0;
-    for (uint sample_index = group_index; sample_index < 2304; sample_index += 64) {
-      const float2 uv = (float2(sample_index % 64, sample_index / 64) + 0.5) / float2(64, 36);
-      const float2 old_uv = uv + CurrentMotion.SampleLevel(LinearClamp, uv, 0);
-      const float x = (anchor_in_current_shot ? SampleAnchor(uv) : 0.0);
-      const float y = PreviousDepth.SampleLevel(LinearClamp, old_uv, 0);
-      float weight = SampleConfidence(uv);
-      const bool covered = y > 0.0 && weight >= 0.5 && all(old_uv >= 0.0) && all(old_uv <= 1.0);
-      visible_history += covered ? 1.0 : 0.0;
-      if (!covered || x <= 0.0) weight = 0.0;
-      const float2 texel = 1.0 / float2(width, height);
-      const float edge = abs(y - PreviousDepth.SampleLevel(LinearClamp, old_uv + texel, 0));
-      weight *= saturate(1.0 - edge * 20.0);
-      if (mode == 5) {
-        const float2 fit = asfloat(Alignment.Load2(0));
-        weight *= min(1.0, 0.025 / max(abs(fit.x * x + fit.y - y), 1e-5));
-      }
-      total_weight += weight;
-      x_sum += weight * x; y_sum += weight * y;
-      xx_sum += weight * x * x; xy_sum += weight * x * y;
-    }
-    sums[0][group_index] = total_weight;
-    sums[1][group_index] = x_sum; sums[2][group_index] = y_sum;
-    sums[3][group_index] = xx_sum; sums[4][group_index] = xy_sum;
-    sums[5][group_index] = visible_history;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 32; stride != 0; stride >>= 1) {
-      if (group_index < stride) {
-        [unroll] for (uint item = 0; item < 6; ++item) sums[item][group_index] += sums[item][group_index + stride];
-      }
-      GroupMemoryBarrierWithGroupSync();
-    }
-    if (group_index == 0) {
-      const float denominator = sums[0][0] * sums[3][0] - sums[1][0] * sums[1][0];
-      const float scale = (sums[0][0] * sums[4][0] - sums[1][0] * sums[2][0]) / max(denominator, 1e-5);
-      const bool aligned = sums[0][0] >= 32.0 && denominator > 1e-5 && scale > 0.0 && scale < 8.0;
-      Alignment.Store4(0, asuint(float4(aligned ? scale : 1.0,
-          aligned ? (sums[2][0] - scale * sums[1][0]) / sums[0][0] : 0.0,
-          aligned ? 1.0 : 0.0, sums[5][0] / 2304.0)));
-      Alignment.Store2(16, uint2(asuint(float(cut_history)), 0u));
-    }
-    return;
-  }
   if (any(pixel >= uint2(width, height))) return;
   const float2 uv = (pixel + 0.5) / float2(width, height);
   const bool flow_ready = warmed != 0 && (cut_history & 0x0fu) == 0;
   if (mode == 9) {
-    const float value = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
+    const float value = NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(uv), 0);
     Depth[pixel] = saturate(padding.x != 0 ? value : 1.0 - value);
     return;
   }
-  if (mode == 3) {
-    if (!InSourceView(uv)) {
-      Depth[pixel] = 0.0;
-      return;
-    }
-    const float2 motion = CurrentMotion.Load(int3(pixel, 0));
-    const float2 previous_uv = uv + motion;
-    const float encoded_confidence = CurrentConfidence.Load(int3(pixel, 0));
-    const float confidence = DecodeConfidence(encoded_confidence);
-    float old_depth = history_ready != 0 && flow_ready && encoded_confidence >= 0.15 && InSourceView(previous_uv)
-        ? PreviousDepth.SampleLevel(LinearClamp, previous_uv, 0) : 0.0;
-    const float anchor = (anchor_in_current_shot ? SampleAnchor(uv) : 0.0);
-    float value = old_depth;
-    if (anchor > 0.0) {
-      const float2 fit = asfloat(Alignment.Load2(0));
-      const float aligned = saturate(fit.x * anchor + fit.y);
-      const float difference = abs(aligned - old_depth);
-      const float weight = old_depth <= 0.0 ? 1.0 : max(1.0 - confidence, difference > 0.12 ? 0.8 : 0.15);
-      value = lerp(old_depth, aligned, weight);
-    }
-    if (confidence < 0.15 && anchor <= 0.0) value = 0.0;
-    if (value <= 0.0 && history_ready != 0 && flow_ready) {
-      // An uncovered pixel can borrow only from a nearby matched surface
-      // of similar current color, never from the occluding old pixel.
-      const float luma = Luminance(PhotoColor(Current.SampleLevel(LinearClamp, uv, 0).rgb, transfer_function));
-      const float2 texel = 2.0 / float2(width, height);
-      float best = 0.055;
-      [unroll] for (uint side = 0; side < 4; ++side) {
-        const float2 offset = side == 0 ? float2(texel.x, 0.0) : side == 1 ? float2(-texel.x, 0.0)
-            : side == 2 ? float2(0.0, texel.y) : float2(0.0, -texel.y);
-        const float2 sample_uv = uv + offset;
-        const int2 sample_pixel = clamp(int2(pixel) + int2(round(offset * float2(width, height))),
-            0, int2(width, height) - 1);
-        const float neighbor_confidence = CurrentConfidence.Load(int3(sample_pixel, 0));
-        const float difference = abs(luma - Luminance(PhotoColor(Current.SampleLevel(LinearClamp, sample_uv, 0).rgb, transfer_function)));
-        const float2 neighbor_motion = CurrentMotion.Load(int3(sample_pixel, 0));
-        if (encoded_confidence < 0.0 || neighbor_confidence < 0.6 || difference >= best || !InSourceView(sample_uv)
-            || any(abs(neighbor_motion - motion) > texel)) continue;
-        const float2 old_sample = sample_uv + neighbor_motion;
-        if (!InSourceView(old_sample)) continue;
-        const float neighbor_depth = PreviousDepth.SampleLevel(LinearClamp, old_sample, 0);
-        if (neighbor_depth > 0.0) {
-          value = neighbor_depth;
-          best = difference;
-        }
+  if (mode == 6 && (padding.w == 1u || padding.w == 2u)) {
+    // UE4 writes sparse, non-jittered object velocities. Point-load the
+    // marker before subtracting the bias. An encoded zero is still valid.
+    float2 vector = 0.0;
+    bool valid = false;
+    if (padding.w == 2u) {
+      uint2 size;
+      NativeMotion.GetDimensions(size.x, size.y);
+      const float2 packed = NativeMotion.Load(int3((uv * motion_view.xy + motion_view.zw) * size, 0));
+      if (packed.x > 0.0) {
+        vector = (packed - asfloat(reserved_history)) * motion_to_uv;
+        valid = true;
       }
     }
-    const float stored = saturate(value);
-    Depth[pixel] = stored;
-    RecordUnknownDepth(stored);
+    // Sample the supplied depth once. Only the guide's output uses near-one
+    // normalization. The source matched its camera to the sampled Z domain.
+    const float z = NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(uv), 0);
+    if (has_native_depth != 0u) Depth[pixel] = saturate(transfer_function != 0u ? z : 1.0 - z);
+    if (!valid) {
+      const float2 ndc = uv * float2(2.0, -2.0) + float2(-1.0, 1.0);
+      const float4 here = float4(ndc, z, 1.0);
+      const float w = dot(asfloat(padding.xyz), here.xyz) + 1.0;
+      if (z >= 0.0 && z <= 1.0 && w > 0.0 && isfinite(w)) {
+        const float2 previous = float2(dot(asfloat(reserved_0), here), dot(reserved_1, here)) / w;
+        vector = (previous - ndc) * float2(0.5, -0.5);
+        valid = true;
+      }
+    }
+    valid = valid && all(abs(vector) <= 65504.0);
+    const float2 old_uv = uv + vector;
+    const bool covered = all(old_uv >= 0.0) && all(old_uv <= 1.0);
+    Motion[pixel] = valid ? vector : 0.0;
+    Confidence[pixel] = warmed != 0 && valid && covered ? 1.0 : 0.0;
+    return;
+  }
+  if (mode == 6 && (padding.w == 4u || padding.w == 5u)) {
+    // The decoded motion and coverage share the active rectangle at
+    // (0,0) within the larger transport slot. Preserve proved stationary
+    // pixels. Only holes can be replaced by the upstream camera fit.
+    const uint2 extent = reserved_0.xy;
+    const uint2 texel = min(uint2(uv * extent), extent - 1u);
+    const uint source = SceneChange.Load(int3(texel, 0));
+    const bool supplied = source == 2u || source == 1u; // game or reconstructed
+    float2 vector = 0.0;
+    if (supplied) vector = CurrentSource.Load(int3(texel, 0)).xy;
+    else if (padding.w == 5u) vector = NativeMotion.SampleLevel(LinearClamp, MotionSampleUV(uv), 0) * motion_to_uv;
+    const bool covered = all(uv + vector >= 0.0) && all(uv + vector <= 1.0);
+    Motion[pixel] = vector;
+    Confidence[pixel] = warmed != 0 && covered && (supplied || any(vector != 0.0)) ? 1.0 : 0.0;
     return;
   }
   if (mode == 6) {
-    const float2 vector = NativeMotion.SampleLevel(LinearClamp, uv * motion_view.xy + motion_view.zw, 0) * motion_to_uv
+    const bool cropped_picture = padding.w == 3u;
+    const float2 here = cropped_picture ? (uv - source_visible.zw) / source_visible.xy : uv;
+    const bool inside = !cropped_picture || (all(here >= 0.0) && all(here <= 1.0));
+    const float2 vector = NativeMotion.SampleLevel(LinearClamp, MotionSampleUV(here), 0) * motion_to_uv
         + asfloat(padding.yz);
-    const float2 old_uv = uv + vector;
-    const bool covered = all(old_uv >= 0.0) && all(old_uv <= 1.0);
-    Motion[pixel] = vector;
+    const float2 old_uv = here + vector;
+    const bool covered = inside && all(old_uv >= 0.0) && all(old_uv <= 1.0);
+    Motion[pixel] = cropped_picture ? (inside ? vector * source_visible.xy : 0.0) : vector;
     Confidence[pixel] = warmed != 0 && covered ? 1.0 : 0.0;
     return;
   }
@@ -881,7 +713,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   if (planning) work.taps += 3u + uint(has_native_depth != 0);
 #endif
   const float native_depth = has_native_depth != 0
-      ? NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0) : 0.0;
+      ? NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(uv), 0) : 0.0;
   uint flow_width, flow_height;
   Flow.GetDimensions(flow_width, flow_height);
   const int2 cell = min(int2(local_uv * float2(analysis_width, analysis_height) / 8.0), int2(flow_width, flow_height) - 1);
@@ -956,7 +788,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float2 candidate_uv = (((float2(cell + int2(x, y)) + 0.5) * 8.0) / float2(analysis_width, analysis_height))
           * source_visible.xy + source_visible.zw;
       const float candidate_depth = has_native_depth != 0
-          ? NativeDepth.SampleLevel(LinearClamp, candidate_uv * depth_view.xy + depth_view.zw, 0) : native_depth;
+          ? NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(candidate_uv), 0) : native_depth;
       const float depth_difference = abs(native_depth - candidate_depth) / max(max(abs(native_depth), abs(candidate_depth)), 0.01);
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
       if ((planning || finishing) && has_native_depth != 0 && matches_cell && depth_difference == 0.0) {
@@ -1086,7 +918,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
             float distance_penalty = 0.0005 * min(4.0, length((candidate - vector) / texel));
             if (has_native_depth != 0) {
               const float2 center_uv = (float2(neighbor) + 0.5) * 8.0 * texel * source_visible.xy + source_visible.zw;
-              const float neighbor_depth = NativeDepth.SampleLevel(LinearClamp, center_uv * depth_view.xy + depth_view.zw, 0);
+              const float neighbor_depth = NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(center_uv), 0);
               distance_penalty += 0.2 * abs(native_depth - neighbor_depth)
                   / max(max(abs(native_depth), abs(neighbor_depth)), 0.01);
             }

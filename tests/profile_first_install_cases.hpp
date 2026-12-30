@@ -38,14 +38,156 @@
     const bool saved_present_ready = runtime::temporal_vulkan_present_ready.exchange(true);
     const auto registered = profile::Snapshot(true);
     const auto balanced = data::Template(1, registered);
-    Check(registered == balanced, "Every registered profile fallback matches official Balanced.");
-    write_ini("[OTHER.ADDON]\r\nPersistent=17\r\n");
-    Check(runtime::first_install_evidence == Evidence::PROVEN_EMPTY && profile::Snapshot() == balanced,
-          "Fresh runtime settings match Balanced before the profile worker runs.");
+    const auto balanced_picture = [&]() {
+      return runtime::preset_ui::ReadSetting("NRHookPoint") == balanced.at("NRHookPoint")
+          && runtime::preset_ui::ReadSetting("NRPreset") == balanced.at("NRPreset")
+          && runtime::preset_ui::ReadSetting("NRResolutionScale") == balanced.at("NRResolutionScale");
+    };
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", (root / L"startup").c_str())) {
+      throw std::runtime_error("Cannot isolate the startup profile fixtures.");
+    }
+    const auto load_unbound = [&] {
+      seed();
+      write_ini("[OTHER.ADDON]\r\nPersistent=17\r\n");
+      Check(runtime::first_install_evidence == Evidence::PROVEN_EMPTY && balanced_picture()
+                && runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetUnifiedDlssSr.Get() == 0.f,
+            "A clean INI cannot arm SR or FG before ownership of existing profiles is known.");
+      profile::loaded = false;
+      Check(!profile::StartBoundLoad(), "Device startup cannot search for an unbound profile.");
+      profile::Initialize();
+      settle(false);
+      Check(profile::loaded && profile::writable, "The real worker read the isolated unbound profile directory.");
+    };
+    seed();
+    {
+      auto foreign = profile::state;
+      foreign.owner = "other-game";
+      std::ofstream manifest(profile::storage_path, std::ios::binary);
+      manifest << encoded(foreign).dump();
+      manifest.close();
+      if (!manifest) throw std::runtime_error("Cannot create other-game profile.");
+    }
+    load_unbound();
+    Check(profile::fresh_storage && runtime::CurrentFirstInstallEvidence() == Evidence::PROVEN_EMPTY,
+          "Another game's profile and unused directories leave this game eligible.");
+    runtime::kSetIntensity.Commit(.8125f);
+    Check(!profile::TryInitializeBalanced(runtime::CurrentFirstInstallEvidence(), supported)
+              && runtime::kSetIntensity.Get() == .8125f && !runtime::ReadPresentRestoreRaw("ProfileBalancedInitialized"),
+          "An NR edit before the device is ready cancels first-install application.");
+    load_unbound();
+    runtime::kSetFgInput.Commit(0.f);
+    Check(!profile::TryInitializeBalanced(runtime::CurrentFirstInstallEvidence(), supported)
+              && runtime::ReadPresentRestoreRaw("NRFrameGenerationInput") == "0"
+              && !runtime::ReadPresentRestoreRaw("ProfileBalancedInitialized"),
+          "A manual FG input during discovery is not replaced by Auto.");
+    load_unbound();
+    const auto saved_runtime = runtime::vk::runtime;
+    runtime::vk::runtime = {.device = reinterpret_cast<VkDevice>(uintptr_t{0xCA9108})};
+    Check(profile::TryInitializeBalanced(runtime::CurrentFirstInstallEvidence(), supported),
+          "The worker can confirm a new game even when other profiles already exist.");
+    settle();
+    const auto installed = disk();
+    const auto installed_path = profile::storage_path;
+    Check(profile::active == 1 && renodx::addons::dlss5::sr::profile_mode.load() == renodx::addons::dlss5::sr::GameMode::QUALITY
+              && installed.selected == data::SLOT_IDS[1]
+              && installed.last_applied == profile::Snapshot() && installed.slots[1].overrides.empty()
+              && profile::notice == "Restart required",
+          "Deferred first use saves a complete Balanced request and reports the need to restart.");
+    for (const auto& [key, value] : balanced.items()) {
+      Check(runtime::preset_ui::ReadSetting(key) == value, ("Fresh Balanced request: " + key).c_str());
+    }
+    const auto raw = runtime::ReadFgRouteRaw();
+    const auto intent = runtime::ReadFgRouteIntent();
+    const auto rate = renodx::addons::dlss5::fg_route_config::MfgRate(raw);
+    Check(intent.ImplicitXeSS() && static_cast<uint32_t>(intent.input) == 5u && rate.implicit_auto && rate.dynamic,
+          "A fresh request keeps implicit XeSS-FG and Auto input and cadence for runtime adaptation.");
+    const auto custom = profile::CaptureCurrentSlot();
+    Check(custom.at("NRIndependentFG") == 1u && custom.at("NRFrameGenerationInput") == 5u
+              && custom.at("NRPresentFrames") == 1u && custom.at("NRIndependentVFGModel") == 1u,
+          "A new Custom Slot keeps saved FG intent, frame handling and the portable VFG preference.");
+    for (const auto* key : {"NRIndependentFGBackend", "NRDLSSMFGModel", "NRDLSSMFGMultiplier",
+                            "NRDLSSMFGDynamic", "NRIndependentXeFGFrames", "NRIndependentXeFGDynamic"}) {
+      Check(!raw.contains(key) && !installed.slots[1].snapshot.contains(key) && !custom.contains(key),
+            ("A cold start must not pin the device-specific request: " + std::string(key)).c_str());
+    }
+    runtime::vk::runtime = saved_runtime;
+    const auto restart = [&] {
+      profile::loaded = false;
+      profile::active = -1;
+      profile::state = {};
+      runtime::LoadConfiguration();
+      Check(profile_sr::profile_mode.load() == profile_sr::GameMode::UNKNOWN,
+            "An INI binding alone does not identify the saved profile.");
+    };
+    const auto read_ahead = [&] {
+      Check(profile::StartBoundLoad() && !profile::StartBoundLoad(), "The first device starts one bound read.");
+      const auto deadline = GetTickCount64() + 10000;
+      for (;;) {
+        {
+          std::shared_lock lock(profile::worker.mutex);
+          if (profile::worker.ready) break;
+        }
+        if (GetTickCount64() >= deadline) throw std::runtime_error("Bound profile worker did not finish.");
+        Sleep(1);
+      }
+      Check(!profile::loaded && profile::active == -1 && !profile::StartBoundLoad(),
+            "The pre-Present read leaves selection to the overlay and survives device recreation.");
+    };
+    restart();
+    Check(runtime::first_install_evidence == Evidence::EXISTING && profile::Snapshot() == installed.last_applied
+              && runtime::ReadFgRouteIntent().ImplicitXeSS()
+              && renodx::addons::dlss5::fg_route_config::MfgRate(runtime::ReadFgRouteRaw()).implicit_auto,
+          "The first restart recovers Balanced from disk while keeping the backend and cadence implicit.");
+    const auto boot_ini = Bytes();
+    check_sr_answer(profile_sr::GameMode::UNKNOWN, {});
+    read_ahead();
+    check_sr_answer(profile_sr::GameMode::QUALITY, {2560, 1440});
+    check_sr_answer(profile_sr::GameMode::UNKNOWN, {1920, 1080}, NVSDK_NGX_PerfQuality_Value_MaxPerf);
+    profile::Initialize();
+    Check(profile::loaded && profile::active == 1 && !profile::Busy() && !profile::StartBoundLoad()
+              && Bytes() == boot_ini && encoded(disk()) == encoded(installed),
+          "The first Present consumes the same verified read without reapplying or rewriting Balanced.");
+
+    Check(WritePrivateProfileStringA(runtime::kConfigSection, "NRDLSSSRGlobalRatio", "7500", ini_path.c_str()) != FALSE,
+          "Override the saved ratio outside the game.");
+    WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini_path.c_str());
+    restart();
+    read_ahead();
+    Check(profile_sr::profile_mode.load() == profile_sr::GameMode::UNKNOWN,
+          "An external edit prevents early association even with the same profile ID.");
+    check_sr_answer(profile_sr::GameMode::UNKNOWN, {2880, 1620}, -1, NVSDK_NGX_PerfQuality_Value_MaxQuality);
+    profile::Initialize();
+    Check(profile::loaded && profile::active == -1 && !profile::Busy() && !profile::StartBoundLoad()
+              && runtime::ReadPresentRestoreRaw("NRDLSSSRGlobalRatio") == "7500" && encoded(disk()) == encoded(installed),
+          "Detached startup keeps the manual ratio and the saved profile intact.");
+    load_unbound();
+    data::State retained;
+    Check(!profile::fresh_storage && !profile::TryInitializeBalanced(runtime::CurrentFirstInstallEvidence(), supported)
+              && runtime::kSetUnifiedDlssSr.Get() == 0.f && runtime::kSetIndependentFg.Get() == 0.f
+              && !runtime::ReadPresentRestoreRaw("ProfileGameId") && !runtime::ReadPresentRestoreRaw("ProfileBalancedInitialized")
+              && data::Read(installed_path, profile::Validate, &retained) && encoded(retained) == encoded(installed),
+          "Removing the INI binding leaves this game's prior Slots intact and never starts a new pipeline.");
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", (root / L"appdata").c_str())) {
+      throw std::runtime_error("Cannot restore the profile fixture root.");
+    }
+    seed();
     write_ini(existing + "NRHookPoint=0\r\n");
     Check(runtime::first_install_evidence == Evidence::EXISTING && runtime::hook_point.load() == runtime::kHookUpscaled
-              && runtime::preset.load() == 2u && runtime::nr_resolution_scale.load() == 0.67f,
-          "An existing INI keeps its explicit Upscaled location; absent model and scale use Balanced.");
+              && renodx::addons::dlss5::sr::profile_mode.load() == renodx::addons::dlss5::sr::GameMode::UNKNOWN
+              && runtime::preset.load() == 2u && runtime::nr_resolution_scale.load() == 0.67f
+              && !runtime::ReadPresentRestoreRaw("NRUnifiedDLSSSR") && !runtime::ReadPresentRestoreRaw("NRIndependentFG"),
+          "An existing INI keeps its explicit location and does not acquire SR or FG requests.");
+    write_ini(existing + "NeuralUplift=0\r\nNRSceneFeed=0\r\nNRUnifiedDLSSSR=0\r\nNRDLSSSRPreset=0\r\n"
+                         "NRDLSSSRRatioNativeAA=5000\r\nNRIndependentFG=0\r\nNRFrameGenerationInput=0\r\n");
+    const auto before_upgrade = Bytes();
+    profile::fresh_storage = true;
+    Check(runtime::first_install_evidence == Evidence::EXISTING
+              && !profile::TryInitializeBalanced(runtime::first_install_evidence, supported)
+              && runtime::kSetEnabled.Get() == 0.f && runtime::kSetSceneFeed.Get() == 0.f
+              && runtime::kSetUnifiedDlssSr.Get() == 0.f && runtime::kSetDlssSrPreset.Get() == 0.f
+              && runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetFgInput.Get() == 0.f
+              && runtime::ReadPresentRestoreRaw("NRDLSSSRRatioNativeAA") == "5000" && Bytes() == before_upgrade,
+          "Ordinary upgrade preserves explicit off, SDK Auto, the old FG input and dormant per-mode ratios.");
     write_ini(existing + "NRHookPoint=2\r\nNRResolutionScale=1\r\n");
     Check(runtime::first_install_evidence == Evidence::EXISTING && runtime::nr_resolution_scale.load() == 1.f,
           "Vulkan preserves an existing explicitly saved 100% working scale on load.");
@@ -58,9 +200,9 @@
               && runtime::nr_resolution_scale.load() == 0.5f, "Explicit modern values take precedence.");
     const runtime::Setting* controls[]{&runtime::kSetHookPoint, &runtime::kSetPreset, &runtime::kSetResolutionScale};
     runtime::ResetSettings({controls});
-    Check(profile::Snapshot() == balanced, "Reset restores the registered Balanced recipe.");
+    Check(balanced_picture(), "Local reset restores the registered Balanced NR controls.");
     runtime::LoadConfiguration();
-    Check(profile::Snapshot() == balanced, "Balanced reset survives configuration reload.");
+    Check(balanced_picture(), "The NR controls survive configuration reload.");
     write_ini(saved_ini);
     runtime::temporal_vulkan_present_ready = saved_present_ready;
     runtime::stage_source_api = saved_api;
@@ -124,6 +266,14 @@
   profile::state.slots[0].overrides["NRIntensity"] = 0.5f;
   Check(!profile::TryInitializeBalanced(Evidence::PROVEN_EMPTY, supported), "Explicit old override blocks initialization.");
   profile::state.slots[0].overrides.clear();
+  profile::state.slots[4] = {.name = "Existing", .populated = true, .template_version = 4,
+                             .snapshot = {{"NRIntensity", .25f}, {"NRPresentGuides", 0u}}};
+  const auto existing_slots = encoded(profile::state);
+  const auto before_custom = Bytes();
+  Check(!profile::TryInitializeBalanced(Evidence::PROVEN_EMPTY, supported)
+            && encoded(profile::state) == existing_slots && profile::Snapshot() == original && Bytes() == before_custom,
+        "A pre-existing sparse custom Slot blocks a new-install recipe and stays byte-for-byte unchanged.");
+  profile::state.slots[4] = {};
   profile::writable = false;
   Check(!profile::TryInitializeBalanced(Evidence::PROVEN_EMPTY, supported), "Unavailable or corrupt storage blocks initialization.");
   profile::writable = true;
@@ -147,9 +297,14 @@
   profile::Request(profile::Action::SWITCH, 0);
   Check(profile::pending_action == profile::Action::NONE, "User action cannot interleave with first-install preparation.");
   settle();
-  Check(profile::active == 1 && profile::Snapshot() == expected && profile::state.last_applied == expected
-            && disk().selected == "official_balanced" && disk().last_applied == expected,
-        "Vulkan first install really applies the unified 67% Balanced and persists a matching association.");
+  const auto applied = profile::Snapshot();
+  const auto saved = disk();
+  Check(profile::active == 1 && profile::state.last_applied == applied
+            && saved.selected == "official_balanced" && saved.last_applied == applied,
+        "Vulkan first install persists the actual normalized pipeline intent.");
+  for (const auto& [key, value] : expected.items()) {
+    Check(runtime::preset_ui::ReadSetting(key) == value, ("Vulkan Balanced request: " + key).c_str());
+  }
   runtime::vk::runtime = saved_vk_runtime;
   runtime::temporal_vulkan_present_ready = saved_present_ready;
   runtime::stage_source_api = saved_api;

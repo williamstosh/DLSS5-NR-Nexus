@@ -64,6 +64,7 @@ struct Redaction {
   std::string profile;        // "C:\Users\Example UTF-8
   std::string profile_short;  // "C:\Users\EXAMPL~1 or empty when it has none
   std::string user;           // "Name"
+  std::vector<std::string> install_roots;  // actual report's game/Carrier/ReShade directories
 };
 
 // The running user's, from the process environment (USERPROFILE and
@@ -141,8 +142,31 @@ inline bool IsSensitiveReportKey(std::string_view key) {
       "credential", "credentials", "awsaccesskeyid", "awssecretaccesskey", "awssessiontoken",
       "githubtoken", "apitoken", "authtoken", "sessiontoken", "personalaccesstoken",
       "accesskeyid", "secretaccesskey", "secretkey", "privatekey",
-      "username", "userdomain", "computername"};
+      "username", "userdomain", "computername", "profilegameid",
+      "emailaddress", "accountid", "steamid", "steamaccountid", "discorduserid",
+      "ipaddress", "localip", "remoteip", "publicip", "privateip", "macaddress",
+      "serialnumber", "deviceserial", "boardserial", "gpuserial"};
   return std::find(std::begin(keys), std::end(keys), normalized) != std::end(keys);
+}
+
+// Numeric URL hosts expose an endpoint, unlike an ordinary version number in a
+// diagnostic log. Leave loopback/wildcard destinations useful for local diagnostics.
+inline bool IsReportIpv4Host(std::string_view host) {
+  if (host.starts_with("127.") || host == "0.0.0.0") return false;
+  for (unsigned part=0; part<4; ++part) {
+    const auto dot=host.find('.');
+    if ((part==3) != (dot==std::string_view::npos)) return false;
+    const auto digits=host.substr(0,dot);
+    if (digits.empty() || digits.size()>3) return false;
+    unsigned value=0;
+    for (const char c:digits) {
+      if(c<'0'||c>'9') return false;
+      value=value*10u+static_cast<unsigned>(c-'0');
+    }
+    if(value>255u)return false;
+    if(part!=3)host.remove_prefix(dot+1);
+  }
+  return true;
 }
 
 inline std::string RedactText(std::string_view text, const Redaction& redaction) {
@@ -152,7 +176,7 @@ inline std::string RedactText(std::string_view text, const Redaction& redaction)
     // Export runs before preview and again after optional fields are added.
     // Do not reinterpret our markers as real usernames (e.g. Windows "User").
     bool marker = false;
-    for (const std::string_view replacement : {"%USERPROFILE%", "<user>", "<redacted>", "<report-link>"}) {
+    for (const std::string_view replacement : {"%USERPROFILE%", "%GAME_DIR%", "<user>", "<redacted>", "<report-link>"}) {
       if (text.substr(at).starts_with(replacement)) {
         out.append(replacement);
         at += replacement.size();
@@ -183,6 +207,18 @@ inline std::string RedactText(std::string_view text, const Redaction& redaction)
         const size_t userinfo = authority.rfind('@');
         const size_t host_at = authority_at + (userinfo == std::string_view::npos ? 0 : userinfo + 1);
         auto host = text.substr(host_at, authority_end - host_at);
+        const auto bracket = host.starts_with("[") ? host.find(']') : std::string_view::npos;
+        const auto address = bracket != std::string_view::npos ? host.substr(0,bracket+1)
+                                                              : host.substr(0,host.find(':'));
+        const bool ipv6 = bracket != std::string_view::npos && address!="[::1]" && address!="[::]"
+            && std::count(address.begin(),address.end(),':')>=2;
+        if (ipv6 || IsReportIpv4Host(address)) {
+          out.append(text.substr(at,authority_at-at));
+          if (userinfo!=std::string_view::npos) out += "<redacted>@";
+          out += "<redacted>";
+          at=host_at+address.size();
+          continue;
+        }
         host = host.substr(0, host.find(':'));
         bool report_host = false;
         for (const std::string_view known : {"litterbox.catbox.moe", "litter.catbox.moe", "files.catbox.moe", "temp.sh"}) {
@@ -288,6 +324,17 @@ inline std::string RedactText(std::string_view text, const Redaction& redaction)
           continue;
         }
       }
+    }
+    size_t matched_root=0;
+    // Match the longest known installation root: a Carrier folder can be a
+    // child of the current game's directory. Keep the relative file suffix.
+    for (const auto& root: redaction.install_roots) {
+      matched_root=(std::max)(matched_root,MatchPath(text,at,root));
+    }
+    if(matched_root!=0) {
+      out += "%GAME_DIR%";
+      at += matched_root;
+      continue;
     }
     size_t matched = MatchPath(text, at, redaction.profile);
     if (matched == 0) matched = MatchPath(text, at, redaction.profile_short);

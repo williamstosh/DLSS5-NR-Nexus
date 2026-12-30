@@ -1,5 +1,13 @@
-/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+/*
+ * Copyright (C) 2026
+ * Copyright (c) 2026 ImDreamt
+ * SPDX-License-Identifier: MIT
+ */
 #pragma once
+
+namespace video {
+inline bool UsesGuides();
+}  // namespace video
 
 // Included by dlssnr.hpp inside internal. These records belong to the
 // application's frame, not to the SR feature or to the generated presents.
@@ -10,6 +18,80 @@ using fg::input::Lease;
 using fg::input::Source;
 using temporal_backend::client::GuideSubmission;
 using Microsoft::WRL::ComPtr;
+
+struct GameInputObservation {
+  std::optional<Source> source;
+  bool competing = false;
+
+  bool BlocksIndependent() const noexcept { return competing || source.has_value(); }
+};
+
+struct GameInputProbe {
+  output_framerate::GameInputBinding binding;
+  output_framerate::OutputIdentity receiver;
+  uint64_t xe_revision = 0;
+  GameInputObservation observed;
+
+  bool BlocksPrepare(int64_t now) const {
+    if (observed.BlocksIndependent()) return true;
+    if (!binding.output) return false;
+    const auto current = output_framerate::ReadGameInputBinding(binding.output.swapchain, now);
+    if (!fg::input::route.Automatic()) return current.output != binding.output || current.fsr_epoch != 0;
+    if (current != binding) return true;
+    if (receiver.view) {
+      // A new SetEnabled can invalidate Off without replacing the proxy.
+      return output_framerate::FindPresentColorOwnerForRoute(receiver) != binding.output
+          || xe_revision != fg::xefg::OwnershipRevision();
+    }
+    return xe_revision != fg::xefg::OwnershipRevision() && !output_framerate::IsCurrentOutput(receiver);
+  }
+};
+
+inline GameInputObservation ReadAutomaticGameInput(const output_framerate::OutputIdentity& output, int64_t now) {
+  constexpr GameInputObservation unresolved{.competing = true};
+  if (!output) return unresolved;
+  const auto application = (output.view != 0 ? output_framerate::FindPresentColorOwnerForRoute(output) : output);
+  const auto binding = output_framerate::ReadGameInputBinding(application.swapchain, now);
+  if (binding.output != application || (!binding.native_output && (output.view || binding.HasCandidate()))) {
+    return unresolved;
+  }
+
+  bool ambiguous = false;
+  const auto receiver = output_framerate::ResolveRegisteredPresentOutput(application, &ambiguous);
+  if (ambiguous || !receiver || (output.view && output != receiver)) return unresolved;
+  // A successful game FG Evaluate still owns its image without a public
+  // options record. A resource tag or a capability query alone does not.
+  if (binding.native_evaluated) return unresolved;
+  GameInputObservation result;
+  if (binding.mode.value_or(0) != 0) {
+    const auto viewport = output_framerate::NativeViewport(application);
+    uintptr_t viewport_output = 0;
+    if (!viewport || output_framerate::NativeViewportOutput(*viewport, &viewport_output) != application
+        || viewport_output != binding.native_output) return unresolved;
+    result.source = Source::DLSS_G;
+  }
+  if (binding.fsr_epoch) {
+    if (result.source) return unresolved;
+    const auto fsr = output_framerate::Read(application, now);
+    if (fsr.output != application || !fsr.native_fsr_submitted || fsr.native_fsr_multiplier < 2) return unresolved;
+    result.source = fsr.native_fsr30 ? Source::FSR_30_FG : Source::FSR_FG;
+  }
+  if (receiver.view) {
+    if (result.source) return unresolved;
+    const auto xe = fg::xefg::ReadStatus(receiver, false, true);
+    if (!xe || !xe->game_context || !*xe->game_context || xe->output != receiver
+        || output_framerate::FindPresentColorOwnerForRoute(receiver) != application) return unresolved;
+    if (!xe->owned && !xe->game_off) return unresolved;
+    if (xe->owned) result.source = Source::XESS_FG;
+  }
+  // A proxy makes IsCurrentOutput(application) false by construction.
+  // Recheck the physical registration and its exact receiver after reading
+  // the SDK state, without holding the output registry across SDK locks.
+  if (output_framerate::ReadGameInputBinding(application.swapchain, now) != binding
+      || output_framerate::ResolveRegisteredPresentOutput(application, &ambiguous) != receiver
+      || ambiguous) return unresolved;
+  return result;
+}
 
 struct Copy {
   ComPtr<ID3D12Resource> image;
@@ -22,7 +104,7 @@ struct Copy {
         && submission::ResourceReleasable(image.Get());
   }
 
-  bool Order(ID3D12CommandQueue* queue) const {
+  bool Order(ID3D12CommandQueue* queue, bool enqueue = true) const {
     if (!recording || !recording->submitted.load() || !recording->commands_closed.load()) return false;
     std::vector<std::pair<FenceRef, uint64_t>> tokens;
     const auto use = submission::UseSubmissionTokens(image.Get(), &tokens, recording.get(), true);
@@ -31,23 +113,27 @@ struct Copy {
     const auto& [fence, value] = tokens.front();
     if (!value || fence.empty()) return false;
     const auto completed = fence->GetCompletedValue();
-    return completed != UINT64_MAX && (completed >= value || SUCCEEDED(queue->Wait(fence.fence, value)));
+    return completed != UINT64_MAX && (completed >= value || !enqueue || SUCCEEDED(queue->Wait(fence.fence, value)));
   }
 };
 
-enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, EDITED_HUDLESS, EDITED_UI, COUNT };
+enum class Role : uint8_t { MOTION, DEPTH, HUDLESS, UI, EDITED_HUDLESS, EDITED_UI, PACKED_HUDLESS, COUNT };
 struct Image {
   ComPtr<ID3D12Resource> texture;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   uintptr_t identity = 0;
   uint32_t x = 0, y = 0, width = 0, height = 0;
   std::shared_ptr<Copy> snapshot;
+  bool copy_on_read = false;
+  // The layer detector delivers two views of the same picture, differing
+  // only under the overlay. SDK images need not have this relationship.
+  bool separated_overlay = false;
 
-  bool Ready(ID3D12CommandQueue* queue, ID3D12Device* device) const {
+  bool Ready(ID3D12CommandQueue* queue, ID3D12Device* device, bool enqueue = true) const {
     ComPtr<ID3D12Device> owner;
     return texture && SUCCEEDED(texture->GetDevice(IID_PPV_ARGS(&owner)))
         && renodx::utils::directx::SameNativeObject(owner.Get(), device)
-        && (!snapshot || snapshot->Order(queue));
+        && (!snapshot || snapshot->Order(queue, enqueue));
   }
 
   // The optional XeFG inputs share the base's color and texel domain.
@@ -63,56 +149,115 @@ struct Image {
   }
 };
 
+// RenoDX MFG Unlock 2.1.1, nr_sl_guides.hpp. Keep a packed depth plane
+// in its typeless family; the temporal shader selects its plane-zero SRV.
+inline DXGI_FORMAT GuideCopyFormat(DXGI_FORMAT format, bool depth) {
+  if (depth) {
+    const auto family = ::scene_feed::live_policy::DepthCopyFormat(format);
+    if (family == DXGI_FORMAT_R24G8_TYPELESS || family == DXGI_FORMAT_R32G8X24_TYPELESS) return family;
+    return ControlMaskDepthViewFormat(format);
+  }
+  switch (format) {
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SNORM: return format;
+    case DXGI_FORMAT_R16G16_UNORM: return DXGI_FORMAT_R16G16_UNORM;
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
+    default: return DXGI_FORMAT_UNKNOWN;
+  }
+}
+
+inline D3D12_RESOURCE_DESC GuideCopyShape(D3D12_RESOURCE_DESC source, bool depth) {
+  const auto format = GuideCopyFormat(source.Format, depth);
+  if (format != DXGI_FORMAT_UNKNOWN) {
+    source.Format = format;
+    source.Flags = D3D12_RESOURCE_FLAG_NONE;
+  }
+  return source;
+}
+
 // Only short-lived views require a copy. Never retain a swap-chain buffer;
 // the recorded identity is compared against the actual application color.
 inline std::array<std::vector<std::shared_ptr<Copy>>, static_cast<size_t>(Role::COUNT)> pools;
-inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESOURCE_DESC shape) {
-  auto& pool = pools[static_cast<size_t>(role)];
-  auto entry = std::ranges::find_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
-  if (entry == pool.end()) {
-    if (pool.size() >= StreamlineViewportState::kFrames) return {};
-    pool.push_back(std::make_shared<Copy>());
-    entry = pool.end() - 1;
+inline std::shared_ptr<Copy> AcquireFromPool(std::vector<std::shared_ptr<Copy>>& pool, ID3D12Device* device,
+                                             D3D12_RESOURCE_DESC shape, bool edited, bool target = false) {
+  const auto flags = (edited ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                             : target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE);
+  auto copy = scene_layers::AcquireSnapshot<StreamlineViewportState::kFrames>(
+      pool, device, shape, flags, edited ? &SupportsCodecFormat : nullptr);
+  if (copy) {
+    copy->read = {};
   }
-  auto& copy = **entry;
-  if (copy.image) {
-    const auto existing = copy.image->GetDesc();
-    ComPtr<ID3D12Device> owner;
-    if (existing.Width != shape.Width || existing.Height != shape.Height || existing.Format != shape.Format
-        || FAILED(copy.image->GetDevice(IID_PPV_ARGS(&owner))) || device != owner.Get()) {
-      copy.image.Reset();
-      copy.heap.Reset();
-    }
-  }
-  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  if (!copy.image) {
-    const bool edited = role == Role::EDITED_HUDLESS || role == Role::EDITED_UI;
-    if (edited && !SupportsCodecFormat(device, shape.Format)) return {};
-    D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-    shape.Flags = edited ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
-    shape.Alignment = 0;
-    shape.MipLevels = 1;
-    shape.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape,
-            read, nullptr, IID_PPV_ARGS(&copy.image)))) return {};
-  }
-  copy.read = {};
-  return *entry;
+  return copy;
 }
 
-inline bool NativeColorOnlyInput() {
-  const bool nr_guides = enabled.load(std::memory_order_relaxed)
-      && hook_point.load(std::memory_order_relaxed) == kHookPresent
-      && present_guides.load(std::memory_order_relaxed) != kPresentGuidesNever;
-  return UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire)) && !nr_guides;
+inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESOURCE_DESC shape) {
+  return AcquireFromPool(pools[static_cast<size_t>(role)], device, shape,
+                         role == Role::EDITED_HUDLESS || role == Role::EDITED_UI, role == Role::PACKED_HUDLESS);
+}
+
+// A depth-stencil source must be copied as a whole subresource. Keep the
+// active rectangle on the image; the shader selects it after the copy.
+inline void CopyGuideImage(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
+                           ID3D12Resource* resource, D3D12_RESOURCE_STATES state) {
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  const InjectedCommandScope injected;
+  Transition(commands, resource, state, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+  Transition(commands, destination, read, D3D12_RESOURCE_STATE_COPY_DEST);
+  CopyMip0(commands, destination, resource);
+  Transition(commands, destination, D3D12_RESOURCE_STATE_COPY_DEST, read);
+  Transition(commands, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
+}
+
+inline std::shared_ptr<ID3D12Resource> ReserveDepthCopy(std::vector<std::shared_ptr<Copy>>& pool,
+                                                        ID3D12Resource* source) {
+  ComPtr<ID3D12Device> device;
+  if (FAILED(source->GetDevice(IID_PPV_ARGS(&device)))) return {};
+  const auto shape = GuideCopyShape(source->GetDesc(), true);
+  try {
+    const auto copy = AcquireFromPool(pool, device.Get(), shape, false);
+    if (copy) return {copy, copy->image.Get()};
+  } catch (const std::bad_alloc&) {
+    // The other selected field can still be consumed.
+  }
+  return {};
+}
+
+inline void BindDepthState(GuideSubmission::NativeStates& states, const Image& depth,
+                           const std::shared_ptr<ID3D12Resource>& copy) {
+  if (copy) {
+    states.depth = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    states.depth_copy = {.source = depth.texture.Get(), .state = depth.state, .target = copy, .record = CopyGuideImage};
+  } else {
+    states.depth = depth.state;
+  }
+}
+
+inline bool RecordCopy(Copy& copy, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
+                       ID3D12GraphicsCommandList* commands, std::shared_ptr<submission::RecordingStatus> recording) {
+  if (!recording) return false;
+  copy.recording = std::move(recording);
+  submission::TrackUse(commands, copy.image.Get(), submission::UseKind::kIndependentGuide);
+  CopyGuideImage(commands, copy.image.Get(), resource, state);
+  return true;
+}
+
+inline bool NativeColorOnlyInput(Role role = Role::MOTION) {
+  if (!UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire))) return false;
+  // An independent reader may need one of the scene fields. It does not
+  // use the optional overlay layers of a guided FG submission.
+  return (role != Role::MOTION && role != Role::DEPTH)
+      || (!NeedsPresentNrGroup() && !EffectiveNativeDlaaEnabled() && !video::UsesGuides());
 }
 
 inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
                      uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-                     bool through_present, ID3D12GraphicsCommandList* commands) {
+                     bool through_present, ID3D12GraphicsCommandList* commands, bool listless_sl_tag = false) {
   // The Frayxel producer uses the already closed real color. Do not clone
   // native guides or HUD layers just to discard them at the handoff.
-  if (NativeColorOnlyInput()) return {};
+  if (NativeColorOnlyInput(role)) return {};
   if (!resource || state == UINT32_MAX) return {};
   renodx::utils::directx::NativeFromReShadeProxy(&resource);
   auto shape = resource->GetDesc();
@@ -124,26 +269,27 @@ inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES 
   Image image{.texture = resource, .state = state,
               .identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(resource)),
               .x = x, .y = y, .width = width, .height = height};
-  if (through_present && !(shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return image;
+  // Through-Present already owns the resource. Only a DSV with no legal
+  // depth SRV needs a private, shader-readable member of the same family.
+  if (through_present && !(shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+      && (role != Role::DEPTH || temporal_backend::dx12::NativeDepthSrvFormat(shape) != DXGI_FORMAT_UNKNOWN)) return image;
+  // SL permits a null command buffer for through-Present tags. Let the
+  // active game reader copy a non-SRV depth on its own application list.
+  if (listless_sl_tag && through_present && role == Role::DEPTH
+      && GuideCopyFormat(shape.Format, true) != DXGI_FORMAT_UNKNOWN) {
+    image.copy_on_read = true;
+    return image;
+  }
   if (!commands || (commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
                     && commands->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)) return {};
   ComPtr<ID3D12Device> device;
   if (FAILED(commands->GetDevice(IID_PPV_ARGS(&device)))) return {};
+  if (role == Role::MOTION || role == Role::DEPTH) shape = GuideCopyShape(shape, role == Role::DEPTH);
   const auto snapshot = Acquire(role, device.Get(), shape);
   if (!snapshot) return {};
-  auto& copy = *snapshot;
-  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  copy.recording = submission::ObserveRecording(commands);
-  if (!copy.recording) return {};
-  submission::TrackUse(commands, copy.image.Get(), submission::UseKind::kIndependentGuide);
-  const InjectedCommandScope injected;
-  Transition(commands, resource, state, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
-  Transition(commands, copy.image.Get(), read, D3D12_RESOURCE_STATE_COPY_DEST);
-  CopyMip0(commands, copy.image.Get(), resource);
-  Transition(commands, copy.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
-  Transition(commands, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
-  image.texture = copy.image;
-  image.state = read;
+  if (!RecordCopy(*snapshot, resource, state, commands, submission::ObserveRecording(commands))) return {};
+  image.texture = snapshot->image;
+  image.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   image.snapshot = snapshot;
   return image;
 }
@@ -154,6 +300,30 @@ struct Parameters {
   float jitter_x = 0.f, jitter_y = 0.f;
   bool inverted = false, jittered = false, reset = false;
   std::optional<StreamlineCameraConstants> camera;
+  bool motion_compatible = true;
+  bool depth_known = true;
+  std::array<float, 16> clip_to_previous{};
+
+  void BindCamera(GuideSubmission::NativeStates& states,
+                  const std::optional<StreamlineCameraConstants>& previous = {}) const noexcept {
+    if (reset || !scene_feed::Enabled() || PreferEstimatedMotion()) return;
+    // SL supplies an unjittered row-vector transform in the tagged depth's
+    // original Z domain. No M encoding or jitter phase is needed to project it.
+    temporal_backend::SceneMotionDx12 relative;
+    if (std::ranges::find(clip_to_previous, sl::INVALID_FLOAT) == clip_to_previous.end()
+        && ::scene_feed::live_policy::UnrealCamera(clip_to_previous.data(), relative.camera)) {
+      states.depth_camera = relative;
+    } else if (camera && previous) {
+      // XeFG provides absolute cameras. As in game_inputs::TakeCamera,
+      // project between the two application frames, including swapped pairs.
+      ::game_inputs::Camera now, before;
+      if (::game_inputs::CameraFromMatrices(camera->view.data(), camera->projection.data(), now)
+          && ::game_inputs::CameraFromMatrices(previous->view.data(), previous->projection.data(), before)
+          && ::game_inputs::ClipToPrevClip(now, before, relative.camera)) {
+        states.depth_camera = relative;
+      }
+    }
+  }
 };
 
 struct Frame {
@@ -169,8 +339,9 @@ struct Frame {
 struct Receipt {
   Lease lease;
   uint64_t epoch = 0, sequence = 0, token = 0;
-  bool ready = false;
+  bool ready = false;  // Protocol ownership only. Each reader checks the delivered fields.
   Image hudless, ui, edited_hudless, edited_ui;
+  std::optional<StreamlineCameraConstants> camera;
 
   bool Matches(uintptr_t frontend, uint64_t generation, uint64_t frame) const {
     return ready && lease.frontend == frontend && epoch == generation && frame == sequence
@@ -201,33 +372,47 @@ struct Batch {
     return frames.emplace_back(Frame{.token = token});
   }
 
-  std::optional<Frame> Take(const Lease& owner, uintptr_t color, bool color_only = false) {
-    if (owner != lease) return std::nullopt;
-    auto recorded = std::exchange(frames, {});
-    const auto target = std::exchange(present_id, {});
+  struct Match {
+    Frame* frame = nullptr;
+    Frame* legacy = nullptr;
+
+    const Image& Field(Image Frame::*role) const {
+      return legacy && !(frame->*role).texture ? legacy->*role : frame->*role;
+    }
+  };
+
+  // A discovery query must not advance the game's token or order any GPU work.
+  Match Peek(const Lease& owner, uintptr_t color) {
+    if (owner != lease) return {};
     Frame* match = nullptr;
     Frame* legacy = nullptr;
-    for (auto& frame : recorded) {
+    for (auto& frame : frames) {
       if (!frame.token) {
         legacy = &frame;
         continue;
       }
-      if ((target && frame.token != target) || (frame.backbuffer && frame.backbuffer != color)) continue;
-      if (match) return std::nullopt;
+      if ((present_id && frame.token != present_id) || (frame.backbuffer && frame.backbuffer != color)) continue;
+      if (match) return {};
       match = &frame;
     }
-    if (!match || match->token == last || (owner.source == Source::XESS_FG && !target)) return std::nullopt;
-    if (legacy && recorded.size() == 2 && (!legacy->backbuffer || legacy->backbuffer == color)) {
+    if (!match || match->token == last || (owner.source == Source::XESS_FG && !present_id)) return {};
+    if (!match->prepared && !present_id && (!color || match->backbuffer != color)) return {};
+    if (legacy && (frames.size() != 2 || (legacy->backbuffer && legacy->backbuffer != color))) legacy = nullptr;
+    return {match, legacy};
+  }
+
+  std::optional<Frame> Take(const Lease& owner, uintptr_t color) {
+    if (owner != lease) return std::nullopt;
+    const auto [match, legacy] = Peek(owner, color);
+    auto recorded = std::exchange(frames, {});
+    present_id.reset();
+    if (!match) return std::nullopt;
+    if (legacy) {
       if (!match->motion.texture) match->motion = std::move(legacy->motion);
       if (!match->depth.texture) match->depth = std::move(legacy->depth);
       if (!match->hudless.texture) match->hudless = std::move(legacy->hudless);
       if (!match->ui.texture) match->ui = std::move(legacy->ui);
     }
-    if (color_only) {
-      // A submitted protocol frame or explicit SetPresentId must still
-      // identify the source. Its motion/depth payload is immaterial.
-      if (!match->prepared && !target && (!color || match->backbuffer != color)) return std::nullopt;
-    } else if (!match->Complete()) return std::nullopt;
     last = match->token;
     return std::move(*match);
   }
@@ -317,12 +502,14 @@ inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants&
     frame.parameters = Parameters{.reset = values.reset == sl::eTrue};
     return;
   }
-  if (values.motionVectors3D == sl::eTrue || values.cameraMotionIncluded == sl::eFalse
-      || values.depthInverted == sl::eInvalid || values.motionVectorsJittered == sl::eInvalid) return;
   frame.parameters = Parameters{.scale_x = values.mvecScale.x, .scale_y = values.mvecScale.y,
       .jitter_x = values.jitterOffset.x, .jitter_y = values.jitterOffset.y,
       .inverted = values.depthInverted == sl::eTrue, .jittered = values.motionVectorsJittered == sl::eTrue,
-      .reset = values.reset == sl::eTrue, .camera = camera};
+      .reset = values.reset == sl::eTrue, .camera = camera,
+      .motion_compatible = values.motionVectors3D != sl::eTrue && values.cameraMotionIncluded != sl::eFalse
+          && values.motionVectorsJittered != sl::eInvalid,
+      .depth_known = values.depthInverted != sl::eInvalid,
+      .clip_to_previous = std::bit_cast<std::array<float, 16>>(values.clipToPrevClip)};
   frame.prepared = true;
 }
 
@@ -353,7 +540,8 @@ inline void ObserveTags(uint32_t view, std::optional<uint32_t> index, const sl::
     const auto image = ToStreamlineResourceRef(tag);
     *dst = Capture(role, image.resource, static_cast<D3D12_RESOURCE_STATES>(image.state),
                    image.extent.left, image.extent.top, image.extent.width, image.extent.height,
-                   tag.lifecycle == sl::ResourceLifecycle::eValidUntilPresent, list.Get());
+                   tag.lifecycle == sl::ResourceLifecycle::eValidUntilPresent, list.Get(),
+                   /*listless_sl_tag=*/commands == nullptr);
   }
 }
 

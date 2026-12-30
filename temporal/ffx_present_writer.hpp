@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "presentmon_writer.hpp"
+#include "present_diagnostic_overlay.hpp"
 #include "standalone_xefg_output_factory.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::ffx_present_writer {
@@ -38,6 +39,8 @@ struct Composition {
 
 class Pending {
  public:
+  explicit Pending(DXGI_COLOR_SPACE_TYPE initial_space) : space(initial_space) {}
+  const DXGI_COLOR_SPACE_TYPE space;
   void Record(Composition frame) noexcept {
     std::unique_lock lock(mutex_);
     // Multiple callbacks without a physical boundary are ambiguous.
@@ -62,10 +65,12 @@ class Pending {
 // original factory, queue, buffers, private data and pacing untouched.
 class Physical final : public IDXGISwapChain4 {
  public:
-  static void Observe(IDXGISwapChain1** output, const std::shared_ptr<void>& context) noexcept {
+  static void Observe(IDXGISwapChain1** output, IUnknown* device_or_queue, const std::shared_ptr<void>& context) noexcept {
     ComPtr<IDXGISwapChain4> native;
     if (FAILED((*output)->QueryInterface(IID_PPV_ARGS(&native))) || !native) return;
-    auto* chain = new (std::nothrow) Physical(std::move(native), std::static_pointer_cast<Pending>(context));
+    ComPtr<ID3D12CommandQueue> queue;
+    if (device_or_queue) device_or_queue->QueryInterface(IID_PPV_ARGS(&queue));
+    auto* chain = new (std::nothrow) Physical(std::move(native), std::static_pointer_cast<Pending>(context), queue.Get());
     if (!chain) return;
     (*output)->Release();
     *output = chain;
@@ -89,6 +94,7 @@ class Physical final : public IDXGISwapChain4 {
   }
 
   HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT flags) override {
+    DrawDiagnostic(flags);
     const auto frame = pending_->Take();
     if (!frame.destination || (flags & DXGI_PRESENT_TEST) || frame.thread != GetCurrentThreadId()) {
       return native_->Present(sync, flags);
@@ -114,16 +120,19 @@ class Physical final : public IDXGISwapChain4 {
     return result;
   }
   HRESULT STDMETHODCALLTYPE Present1(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) override {
+    DrawDiagnostic(flags);
     pending_->Take();
     return native_->Present1(sync, flags, parameters);
   }
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {
     pending_->Take();
+    if (diagnostic_context_) diagnostic_.resize(diagnostic_context_);
     return native_->ResizeBuffers(count, width, height, format, flags);
   }
   HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
                                            const UINT* masks, IUnknown* const* queues) override {
     pending_->Take();
+    if (diagnostic_context_) diagnostic_.resize(diagnostic_context_);
     return native_->ResizeBuffers1(count, width, height, format, flags, masks, queues);
   }
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override {
@@ -170,24 +179,47 @@ class Physical final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE space, UINT* flags) override {
     return native_->CheckColorSpaceSupport(space, flags);
   }
-  HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override { return native_->SetColorSpace1(space); }
+  HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override {
+    const auto result = native_->SetColorSpace1(space);
+    if (SUCCEEDED(result)) color_space_.store(space, std::memory_order_release);
+    return result;
+  }
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* value) override {
     return native_->SetHDRMetaData(type, size, value);
   }
 
  private:
-  Physical(ComPtr<IDXGISwapChain4> native, std::shared_ptr<Pending> pending) noexcept
-      : native_(std::move(native)), pending_(std::move(pending)) {}
+  Physical(ComPtr<IDXGISwapChain4> native, std::shared_ptr<Pending> pending, ID3D12CommandQueue* queue) noexcept
+      : native_(std::move(native)), pending_(std::move(pending)), color_space_(pending_->space) {
+    if (const auto* observer = physical_diagnostic_observer.load(std::memory_order_acquire); observer && queue) {
+      diagnostic_ = *observer;
+      diagnostic_context_ = diagnostic_.create(native_.Get(), queue);
+    }
+  }
+  ~Physical() {
+    if (diagnostic_context_) diagnostic_.destroy(diagnostic_context_);
+  }
+  void DrawDiagnostic(UINT flags) noexcept {
+    if (diagnostic_context_ && !(flags & DXGI_PRESENT_TEST)) {
+      const auto error = GetLastError();
+      diagnostic_.draw(diagnostic_context_, color_space_.load(std::memory_order_acquire));
+      SetLastError(error);
+    }
+  }
   std::atomic_ulong references_{1};
   ComPtr<IDXGISwapChain4> native_;
   std::shared_ptr<Pending> pending_;
+  std::atomic<DXGI_COLOR_SPACE_TYPE> color_space_;
+  PhysicalDiagnosticObserverDx12 diagnostic_{};
+  void* diagnostic_context_ = nullptr;
 };
 
-inline std::shared_ptr<Pending> Observe(HWND window, ComPtr<IDXGIFactory>& factory) noexcept {
+inline std::shared_ptr<Pending> Observe(HWND window, ComPtr<IDXGIFactory>& factory,
+                                       DXGI_COLOR_SPACE_TYPE color_space) noexcept {
   ComPtr<IDXGIFactory2> original;
   if (FAILED(factory.As(&original)) || !original) return {};
   try {
-    auto pending = std::make_shared<Pending>();
+    auto pending = std::make_shared<Pending>(color_space);
     auto* observing = new (std::nothrow) standalone_xefg_output::Factory(window, original.Get(), &Physical::Observe, pending);
     if (!observing) return {};
     factory.Attach(observing);

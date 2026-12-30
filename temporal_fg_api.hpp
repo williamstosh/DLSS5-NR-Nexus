@@ -6,9 +6,12 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <utility>
+
+#include "hdr/pass_settings.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend {
 
@@ -23,8 +26,13 @@ inline constexpr uint32_t HDR_FRONTEND_ABI_VERSION = 7;
 // export permits the caller to append this optional, owner-bound callback.
 inline constexpr uint32_t HDR_HOST_GUI_FRONTEND_ABI_VERSION = 8;
 inline constexpr char SUPPORTS_HDR_HOST_GUI_FRONTEND[] = "NexusTemporalSupportsHdrHostGuiFrontend";
+// v9 extends only the two frontend creation records. Retain v5 window
+// frames and the v7 HDR owner vtable for already installed companions.
+inline constexpr uint32_t HDR_TRANSPORT_FRONTEND_ABI_VERSION = 9;
+inline constexpr char SUPPORTS_HDR_TRANSPORT_FRONTEND[] = "NexusTemporalSupportsHdrTransportFrontend";
 inline constexpr bool IsHdrFrontendAbi(uint32_t version) noexcept {
-  return version == HDR_FRONTEND_ABI_VERSION || version == HDR_HOST_GUI_FRONTEND_ABI_VERSION;
+  return version == HDR_FRONTEND_ABI_VERSION || version == HDR_HOST_GUI_FRONTEND_ABI_VERSION
+      || version == HDR_TRANSPORT_FRONTEND_ABI_VERSION;
 }
 inline constexpr GUID HDR_OUTPUT_DXGI{0x518e148e, 0x77c0, 0x463d, {0xbf, 0xf7, 0x1a, 0x06, 0x28, 0x9e, 0xa9, 0xac}};
 // Optional owner receipt. A frontend may absorb an inapplicable metadata
@@ -37,6 +45,12 @@ struct HdrMetadataOutputDxgi {
 };
 inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 inline constexpr GUID VIDEO_OUTPUT_DXGI{0x674d7c35, 0x24b7, 0x4238, {0x8b, 0x41, 0x9d, 0x62, 0x7d, 0x2a, 0xb7, 0x78}};
+// Distinguish a same-process Scene Feed SR owner from VSR and Carrier SR.
+inline constexpr GUID SCENE_SR_FRONTEND_DXGI{0x63127c85, 0x401e, 0x43d3, {0x96, 0x31, 0x21, 0x88, 0x41, 0x55, 0x29, 0x6e}};
+inline constexpr GUID SCENE_SR_OUTPUT_FULLSCREEN_DXGI{0xc6551eb1, 0xef07, 0x480a, {0x81, 0x66, 0xd3, 0x96, 0xd1, 0x4e, 0x13, 0x5f}};
+inline constexpr GUID SCENE_SR_VIRTUAL_FULLSCREEN_DXGI{0xf273df9a, 0x25c1, 0x4705, {0xa2, 0xc8, 0x62, 0x52, 0x4b, 0x11, 0x24, 0xe1}};
+inline constexpr wchar_t HIDDEN_DX11_STORAGE_WINDOW[] = L"NRNexus.PrivateDX11Storage.63127C85";
+inline constexpr GUID VIDEO_OUTPUT_EXTENT_DXGI{0x83a5416b, 0x7189, 0x4f9a, {0x8d, 0x68, 0x6c, 0x0c, 0xde, 0x32, 0x72, 0x91}};
 
 template <typename T>
 inline HRESULT ReadVideoProperty(UINT* size, void* data, const T& value) noexcept {
@@ -588,6 +602,64 @@ struct WindowFrameDx12 {
   ID3D12Resource* complete_base = nullptr;
 };
 
+// Borrowed for the current FSR preparation only. The producer retains the
+// image until the same first-read receipt that covers motion and depth.
+struct FsrHudlessDx12 {
+  ID3D12Resource* texture = nullptr;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  ID3D12Fence* producer_fence = nullptr;
+  uint64_t producer_value = 0;
+  hdr::PassSettings color_transform{};
+  bool transform_color = false;
+};
+using ResolveFsrHudlessDx12Fn = bool (*)(IDXGISwapChain4*, const WindowFrameDx12*, FsrHudlessDx12*) noexcept;
+
+// Optional diagnostic callback across the existing companion DLL boundary.
+// Kept separate from the production Window/Generator ABI. The source is the
+// exact successful SDK prepare after all substitutions, on its own list.
+struct FgGuideObservationDx12 {
+  ID3D12GraphicsCommandList* commands = nullptr;
+  ID3D12Resource* motion = nullptr;
+  ID3D12Resource* depth = nullptr;
+  ID3D12Resource* color = nullptr;
+  D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  ID3D12Fence* fence = nullptr;
+  uintptr_t context = 0;
+  uint64_t epoch = 0, sequence = 0;
+  uint32_t width = 0, height = 0, output_width = 0, output_height = 0;
+  float scale_x = 0.f, scale_y = 0.f, jitter_x = 0.f, jitter_y = 0.f;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  bool inverted_depth = true, reset = false, fixed_depth = false;
+};
+enum class FgGuideEventDx12 : uint32_t { RECORD, SUBMITTED, ACCEPTED, DISCARD, QUERY };
+using FgGuideObserverDx12 = void* (*)(FgGuideEventDx12, const FgGuideObservationDx12*, void*, uint64_t) noexcept;
+using SetFgGuideObserverDx12Fn = void (*)(FgGuideObserverDx12) noexcept;
+
+// Each implementation module has a separate callback slot. The add-on
+// registers its own UI observer locally and, when available, across the
+// companion's optional export. Owners do not call UI implementation code.
+inline std::atomic<FgGuideObserverDx12> fg_guide_observer{nullptr};
+struct FgGuideTicketDx12 {
+  FgGuideObserverDx12 observer = nullptr;
+  void* cookie = nullptr;
+  static bool Wanted() noexcept {
+    const auto callback = fg_guide_observer.load(std::memory_order_relaxed);
+    return callback && callback(FgGuideEventDx12::QUERY, nullptr, nullptr, 0) != nullptr;
+  }
+  ~FgGuideTicketDx12() { if (cookie && observer) observer(FgGuideEventDx12::DISCARD, nullptr, cookie, 0); }
+  void Record(const FgGuideObservationDx12& input) noexcept {
+    observer = fg_guide_observer.load(std::memory_order_acquire);
+    if (observer) cookie = observer(FgGuideEventDx12::RECORD, &input, nullptr, 0);
+  }
+  void Submitted(uint64_t value) noexcept {
+    if (cookie && observer) observer(FgGuideEventDx12::SUBMITTED, nullptr, cookie, value);
+  }
+  void Accept() noexcept {
+    if (cookie && observer) observer(FgGuideEventDx12::ACCEPTED, nullptr, cookie, 0);
+  }
+};
+
+
 struct WindowReceiptDx12 {
   WindowResult result = WindowResult::FAILED;
   uint64_t backend_sequence = 0;
@@ -688,8 +760,34 @@ struct CreateFrontendDx11 {
   Dx11Callbacks callbacks;
   VideoOutputDx12* video = nullptr;
   HdrOutputDx12* hdr = nullptr;
-  RecordHdrHostGuiDx12Fn record_hdr_host_gui = nullptr;  // Only v8.
+  RecordHdrHostGuiDx12Fn record_hdr_host_gui = nullptr;  // v8 and later.
+  ResolveFsrHudlessDx12Fn resolve_fsr_hudless = nullptr;  // v9.
+  bool transport_only = false;
 };
+
+// Only read the fields present in the caller's creation record.
+template <typename Frontend>
+inline bool ValidFrontendAbi(const Frontend& info) noexcept {
+  switch (info.abi_version) {
+    case WINDOW_ABI_VERSION: return true;
+    case VIDEO_FRONTEND_ABI_VERSION: return info.video != nullptr;
+    case HDR_FRONTEND_ABI_VERSION: return info.hdr != nullptr;
+    case HDR_HOST_GUI_FRONTEND_ABI_VERSION: return info.hdr && info.record_hdr_host_gui;
+    case HDR_TRANSPORT_FRONTEND_ABI_VERSION: return info.hdr || (!info.transport_only && info.resolve_fsr_hudless);
+    default: return false;
+  }
+}
+
+inline bool NeedsHdrTransport(DXGI_FORMAT format) noexcept {
+  return format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+}
+
+// Engines can signal PQ before requesting the corresponding ten-bit surface.
+inline DXGI_COLOR_SPACE_TYPE FrontendColorSpace(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE previous) noexcept {
+  if (format == DXGI_FORMAT_R10G10B10A2_UNORM && previous == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) return previous;
+  return format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+}
 
 using CreateFrontendDx11Fn = WindowResult (*)(const CreateFrontendDx11*, void**, IDXGISwapChain4**) noexcept;
 // The owner is borrowed from the returned COM frontend; hold that COM object
@@ -719,6 +817,13 @@ struct Dx11PreEffectsSource {
 };
 using Dx11PreEffectsReader = void (*)(const Dx11PreEffectsSource&, void*) noexcept;
 using CapturePreEffectsWithReaderDx11Fn = bool (*)(IDXGISwapChain4*, Dx11PreEffectsReader, void*) noexcept;
+// Optional extension. The source is a same-format snapshot from the application
+// context. The converted layer is borrowed only during the synchronous reader.
+struct Dx11PreEffectsLayer {
+  ID3D11Texture2D* source = nullptr;
+  ID3D12Resource* converted = nullptr;
+};
+using CapturePreEffectsWithLayerDx11Fn = bool (*)(IDXGISwapChain4*, Dx11PreEffectsReader, void*, Dx11PreEffectsLayer*) noexcept;
 // Both inputs belong to the actual stock GUI draw on this exact frontend.
 // The application buffer must still have its complete FX color without GUI.
 using CaptureHostGuiFrontendDx11Fn = bool (*)(IDXGISwapChain4*, ID3D11Texture2D*, ID3D11Texture2D*) noexcept;

@@ -72,6 +72,8 @@ bool carrier = false;
 bool change_during_test = false;
 bool real_mode = false;
 bool refresh_only = false;
+bool simulate_native_switch = false;
+bool fail_native_restore = false;
 LONG test_result = DISP_CHANGE_SUCCESSFUL;
 
 HMODULE Module(const WCHAR* name) {
@@ -157,6 +159,13 @@ LONG WINAPI Original(Mode* mode, DWORD flags) {
     if (mode) mode->dmPelsHeight = 7;
     return test_result;
   }
+  if (simulate_native_switch) {
+    if (mode && flags == CDS_FULLSCREEN) real_mode = true;
+    else if (!flags) {
+      if (fail_native_restore) return DISP_CHANGE_FAILED;
+      real_mode = false;
+    }
+  }
   return DISP_CHANGE_SUCCESSFUL;
 }
 template <typename Char, typename Mode>
@@ -199,6 +208,8 @@ auto call(LONG(WINAPI*)(const Char*, Mode*, HWND, DWORD, void*)) { return &Origi
 #define LockResource Bytes
 #define EnumDisplayDevicesW Devices
 #define EnumDisplaySettingsW Settings
+#define MonitorFromWindow Monitor
+#define GetMonitorInfoW DisplayInfo
 #ifdef NR_TEST_STAGED_WGL
 #include <nexus_wgl_fullscreen.hpp>
 #include <nexus_wgl_swap.hpp>
@@ -219,8 +230,6 @@ auto call(LONG(WINAPI*)(const Char*, Mode*, HWND, DWORD, void*)) { return &Origi
 #define GetForegroundWindow Foreground
 #define GetAncestor Root
 #define GetWindowThreadProcessId WindowOwner
-#define MonitorFromWindow Monitor
-#define GetMonitorInfoW DisplayInfo
 #define ClientToScreen ToScreen
 #include "../../bridge/wgl_presentation.hpp"
 #undef ClientToScreen
@@ -248,6 +257,7 @@ struct Config {
       values = {enabled};
       return true;
     }
+    if (!strcmp(section, "NR-Nexus-Bridge") && !strcmp(key, "SourceWindowed")) return false;
     if (!strcmp(section, "NR-Nexus-Bridge") && !strcmp(key, "SourceBorderless")) {
       Check(missing, "explicit fullscreen setting must take precedence");
       if (!legacy) return false;
@@ -317,13 +327,62 @@ void Startup() {
   change_during_test = real_mode = false;
 }
 
+void HotNativeHandoff() {
+  auto mode = Description<DEVMODEA>(1600, 2160);
+  host::ledger.Configure(false, true);
+  simulate_native_switch = true;
+  const auto original = calls;
+  Check(host::Change(&mode, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL && real_mode
+            && calls == original + 1 && !host::ReadExclusive(window_handle)
+            && !host::ledger.HasNativeHandoff(), "Follow did not preserve the real game request");
+  host::ledger.Configure(true, true);
+  Check(host::ledger.HasNativeHandoff() && !host::AdoptExclusive(nullptr), "native handoff not pending");
+  Check(host::AdoptExclusive(window_handle) && !real_mode && calls == original + 2
+            && host::ReadExclusive(window_handle), "actual native display did not restore and transfer ownership");
+  Check(host::Change<DEVMODEA>(nullptr, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL
+            && !host::ReadExclusive(window_handle) && calls == original + 2,
+        "the game's matching restore was not consumed after hot virtualization");
+
+  host::ledger.Configure(false, true);
+  host::Change(&mode, CDS_FULLSCREEN);
+  host::ledger.Configure(true, true);
+  fail_native_restore = true;
+  const auto failure = calls;
+  Check(!host::AdoptExclusive(window_handle) && real_mode && calls == failure + 1
+            && !host::ledger.HasNativeHandoff() && !host::ReadExclusive(window_handle),
+        "failed restore was retried or claimed as virtual");
+  fail_native_restore = false;
+  host::ledger.Configure(false, true);
+  host::Change<DEVMODEA>(nullptr, 0);
+  Check(!real_mode && !host::ReadExclusive(window_handle), "native game restore was not forwarded");
+
+  // A foreign mode change is never converted, even when the monitor happens to
+  // be on the game's window. An ordinary window does not cause a mode change.
+  caller_module = other;
+  host::Change(&mode, CDS_FULLSCREEN);
+  caller_module = game;
+  host::ledger.Configure(true, true);
+  Check(!host::ledger.HasNativeHandoff() && !host::AdoptExclusive(window_handle) && real_mode,
+        "unowned native mode was converted");
+  host::Change<DEVMODEA>(nullptr, 0);
+  host::ledger.Configure(false);
+  simulate_native_switch = false;
+}
+
 void PixelFormat() {
   host::Attach(Config{false, nullptr, true, "1"});
   Check(host::PreferCopy(), "legacy borderless at bootstrap");
   host::Attach(Config{false, nullptr, false, "1"});
   Check(!host::PreferCopy(), "follow overrides legacy borderless");
   host::Attach(Config{false, nullptr, true, nullptr});
-  Check(!host::PreferCopy(), "missing settings follow the game");
+  Check(!host::PreferCopy() && host::automatic.load() && host::ledger.Forced(),
+        "fresh Auto waits for an actual virtual fullscreen request before preferring copy");
+  auto auto_mode = Description<DEVMODEA>();
+  Check(host::Change(&auto_mode, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL && host::ledger.Owned(DISPLAY)
+            && !host::ledger.Owned(SECOND) && host::ReadExclusive(window_handle) && !host::ReadExclusive(nullptr)
+            && host::PreferCopy(), "Auto selects only the requested display");
+  host::Change<DEVMODEA>(nullptr, CDS_FULLSCREEN);
+  Check(!host::ledger.Owned() && !host::PreferCopy(), "Auto leaves ordinary windows untouched after virtual exit");
   host::Attach(Config{true, "0"});
   Check(!host::PreferCopy(), "disabled bridge overrode WGL selection");
   host::Attach(Config{true, "1"});
@@ -717,6 +776,7 @@ int main() {
     ShortMode<DEVMODEA>(124, 0x007c0080);
     ShortMode<DEVMODEA>(124, 0x207c00a0);
     ShortMode<DEVMODEW>(188, 0x207c00a0);
+    HotNativeHandoff();
     PixelFormat();
     ArbFormat();
     Dxvk();

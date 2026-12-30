@@ -47,6 +47,20 @@ class VirtualControllerTests(unittest.TestCase):
             self.controller.press("A")
         self.assertEqual(self.child.stdin.getvalue(), "A\n")
 
+    def test_camera_pan_uses_one_direction_matched_neutral_receipt(self):
+        self.controller.process, self.controller.slot = self.child, 1
+        self.child.poll.return_value = None
+        receipt = dict(event="camera_pan", command="PAN_RIGHT", samples=48, held_ms=750, neutral=True)
+        with (patch.object(self.controller, "rows", return_value=[receipt]),
+              patch.object(pad.desktop, "require_foreground")):
+            self.assertEqual(self.controller.pan("right"), receipt)
+            with self.assertRaises(RuntimeError):
+                self.controller.pan("left")
+            receipt["neutral"] = False
+            with self.assertRaises(RuntimeError):
+                self.controller.pan("right")
+        self.assertEqual(self.child.stdin.getvalue(), "PAN_RIGHT\nPAN_LEFT\nPAN_RIGHT\n")
+
     def test_wrong_slot_stops_press_without_retry(self):
         self.controller.process = self.child
         self.controller.slot = 3

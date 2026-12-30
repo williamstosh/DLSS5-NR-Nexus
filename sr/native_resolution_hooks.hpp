@@ -36,6 +36,7 @@ struct Entry {
 static_assert(kMaxNgxSlots * 3 <= 32);
 inline std::array<Entry, kMaxNgxSlots * 3 * 2> getters;
 inline std::array<Entry, kMaxNgxSlots> callbacks;
+inline std::array<std::atomic_uint32_t, getters.size()> registered_owners{};
 // The game may fetch just one capability map while unrelated NR work owns
 // runtime_mutex. Serialize only callback registration, outside the SDK call.
 // Full removal follows the same callback drain as the NGX export slots.
@@ -87,7 +88,8 @@ inline NVSDK_NGX_Result NVSDK_CONV Optimal(NVSDK_NGX_Parameter* parameters) {
   if (!callback || !nesting.outermost || InsideDirectCall() || sr::SourceScope::current
       || !hooks_enabled.load() || !sr::enabled.load()
       || sr::native_resolution::Callback(parameters) != entry.address) return real(parameters);
-  return sr::native_resolution::GetOptimalSettings(parameters, real);
+  const auto owner = sr::sizing::Begin(sr::Source::NATIVE, parameters, nullptr, entry.address);
+  return sr::native_resolution::GetOptimalSettings(parameters, real, owner);
 }
 
 inline constexpr auto OPTIMAL_WRAPPERS = []<size_t... Index>(std::index_sequence<Index...>) {
@@ -109,6 +111,12 @@ inline NVSDK_NGX_Result NVSDK_CONV Parameters(NVSDK_NGX_Parameter** output) {
       std::lock_guard lock(callback_mutex);
       if (!shutting_down.load()) {
         Attach(callbacks, OPTIMAL_WRAPPERS, address, NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, 0);
+        const auto owners = registered_owners[Slot].load();
+        if (owners && !(owners & (owners - 1))) {
+          const auto family = std::countr_zero(owners) / kMaxNgxSlots;
+          sr::sizing::Register(sr::Source::NATIVE, static_cast<sr::Api>(family), getters[Slot].module,
+                               *output, owners, address);
+        }
       }
     });
   }
@@ -134,10 +142,13 @@ inline void Install(std::string_view api, int slot, HMODULE module) {
   for (const char* name : exports[family]) {
     Attach(getters, PARAMETER_WRAPPERS, reinterpret_cast<void*>(GetProcAddress(module, name)), name, owner);
   }
+  for (size_t i = 0; i < getters.size(); ++i) registered_owners[i].store(getters[i].owners);
 }
 
 inline void Release(std::string_view api, int slot) {
   const auto owner = 1u << (Family(api) * kMaxNgxSlots + slot);
+  sr::sizing::ReleaseGetter(owner);
+  for (auto& owners : registered_owners) owners.fetch_and(~owner);
   for (auto& entry : getters) {
     if (!(entry.owners & owner)) continue;
     entry.owners &= ~owner;

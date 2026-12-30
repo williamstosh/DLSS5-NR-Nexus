@@ -11,6 +11,8 @@
 #include <string_view>
 #include <vector>
 
+#include "fg_input.hpp"
+
 namespace renodx::addons::dlss5::fg_route_config {
 
 struct Route {
@@ -50,6 +52,7 @@ struct Intent {
   bool legacy_xefg_streamline = false;
   uint64_t revision = 0;
   LegacyMfgCandidate candidate;
+  fg::input::Request input = fg::input::Request::AUTO;
 
   constexpr bool ImplicitXeSS() const noexcept {
     return !explicit_route && route.backend == 3 && route.model == 1;
@@ -166,16 +169,18 @@ struct MfgRatePreference {
   bool implicit_auto = false;
 };
 
+// Saving an inherited local rate would make a new implicit route look like a legacy fixed request.
+inline constexpr std::array local_rates{"NRIndependentXeFGFrames", "NRIndependentXeFGDynamic",
+    "NRIndependentXeFGDynamicMaxMultiplier", "NRIndependentVFGMultiplier", "NRIndependentVFGDynamic",
+    "NRIndependentVFGDynamicMaxMultiplier", "NRIndependentFGDynamicTargetFps"};
+
 inline MfgRatePreference MfgRate(const Raw& raw) {
   // Absence is distinct from the old explicit fixed choice and from malformed
   // data. Never turn a historical saved rate into a newly opted-in Auto.
   constexpr std::array rate_keys{"NRDLSSMFGDynamic", "NRDLSSMFGMultiplier", "NRDLSSMFGDynamicTarget", "NRDLSSMFGDynamicMaximum"};
   const bool has_rate = std::ranges::any_of(rate_keys, [&](auto key) { return raw.contains(key); });
   const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);
-  const bool legacy = backend == 1 && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1;
-  constexpr std::array local_rates{"NRIndependentXeFGFrames", "NRIndependentXeFGDynamic",
-      "NRIndependentXeFGDynamicMaxMultiplier", "NRIndependentVFGMultiplier", "NRIndependentVFGDynamic",
-      "NRIndependentVFGDynamicMaxMultiplier", "NRIndependentFGDynamicTargetFps"};
+  const bool legacy = backend == 1u && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1u;
   const bool previously_independent = (backend ? *backend != 3 : !Number(raw, "NRDLSSMFGModel", 0, 3));
   const bool configured_other = previously_independent
       && std::ranges::any_of(local_rates, [&](auto key) { return raw.contains(key); });
@@ -220,18 +225,22 @@ inline Intent Decode(const Raw& raw, std::string_view owner = {}) {
   Intent intent;
   const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);
   const auto model = Number(raw, "NRDLSSMFGModel", 0, 3);
+  if (raw.contains(fg::input::kKey)) {
+    const auto input = Number(raw, fg::input::kKey, 0, fg::input::kLastRequest);
+    intent.input = fg::input::ReadRequest(input.value_or(0u));
+  }
   if (const auto saved = raw.find(PENDING_EDIT); saved != raw.end() && !saved->second.empty() && !owner.empty()) {
     const uint32_t algorithm = saved->second.front() == '2' ? 2u : 0u;
     if (saved->second == PendingEdit(raw, algorithm, owner)) intent.pending_algorithm = algorithm;
   }
   intent.explicit_route = backend.has_value() || (!raw.contains("NRIndependentFGBackend") && model.has_value());
   intent.route = {.backend = backend.value_or(3), .model = model.value_or(1)};
-  intent.legacy_xefg_streamline = backend == 1 && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1;
+  intent.legacy_xefg_streamline = backend == 1u && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1u;
   if (!intent.legacy_xefg_streamline) return intent;
 
   auto& candidate = intent.candidate;
   candidate.multiplier = 1 + Number(raw, "NRIndependentXeFGFrames", 1, 5).value_or(1);
-  candidate.dynamic = Number(raw, "NRIndependentXeFGDynamic", 0, 1) == 1;
+  candidate.dynamic = Number(raw, "NRIndependentXeFGDynamic", 0, 1) == 1u;
   candidate.dynamic_maximum = Number(raw, "NRIndependentXeFGDynamicMaxMultiplier", 2, 6).value_or(4);
   const auto soft = Number(raw, "NRIndependentFGDynamicTargetFps", 0, 1'000'000);
   const auto representable = [](uint32_t fps) { return fps >= 20 && fps <= 1000; };
@@ -246,7 +255,7 @@ inline Intent Decode(const Raw& raw, std::string_view owner = {}) {
   const auto sl_fps = Number(raw, "NRStreamlineLimitFps", 0, 1000).value_or(0);
   candidate.limit_fps = (representable(sl_fps) ? sl_fps : 0);
   if (!candidate.limiter_present && !candidate.limit_fps_present) {
-    if (candidate.dynamic && Number(raw, "NRIndependentXeFGDynamicTargetLimit", 0, 1) == 1) {
+    if (candidate.dynamic && Number(raw, "NRIndependentXeFGDynamicTargetLimit", 0, 1) == 1u) {
       if (soft && representable(*soft)) candidate.linked_limit_fps = *soft;
     } else if (const auto cap = Number(raw, "NRIndependentFGOutputFps", 20, 1000)) {
       candidate.limit_fps = *cap;

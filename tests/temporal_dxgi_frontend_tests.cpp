@@ -395,6 +395,59 @@ void RunNvidiaVfgFrontend() {
   std::cout << "PASS WARP NVIDIA VFG frontend BGRA, B-only, TEST, I/B retry, Present1, GUI, Resize and short-read retirement\n";
 }
 
+void CheckBgraGuiConversion(d3d12_test::Gpu& gpu, HWND window, DXGI_SWAP_CHAIN_DESC1 desc) {
+  using d3d12_test::Check;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  temporal_vfg_frontend_test::FrontendFixture fixture(gpu, window, desc, false, true);
+  auto* frontend = static_cast<dxgi::FrontendDx12*>(fixture.application.Get());
+  dxgi::FrontendSlot slot;
+  slot.closed_color = gpu.Texture(desc.Width, desc.Height, desc.Format);
+  constexpr auto rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+  const D3D12_DESCRIPTOR_HEAP_DESC views{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 3,
+                                         .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+  Check(SUCCEEDED(backend::AllocateVideoColor(gpu.device.Get(), {desc.Width, desc.Height}, rgba, &slot.converted_color))
+            && SUCCEEDED(gpu.device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&slot.conversion_descriptors))),
+        "slot-owned RGBA scratch and separate SRVs");
+  auto cpu = slot.conversion_descriptors->GetCPUDescriptorHandleForHeapStart();
+  gpu.device->CreateShaderResourceView(slot.closed_color.Get(), nullptr, cpu);
+  cpu.ptr += gpu.device->GetDescriptorHandleIncrementSize(views.Type);
+  gpu.device->CreateUnorderedAccessView(slot.converted_color.Get(), nullptr, nullptr, cpu);
+  ComPtr<ID3D12Resource> physical;
+  Check(SUCCEEDED(fixture.physical->GetBuffer(fixture.physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&physical)))
+            && physical->GetDesc().Format == rgba, "FFX presentation format for BGRA");
+  std::vector<uint8_t> base(desc.Width * desc.Height * 4u, 0x80);
+  for (size_t i = 0; i < base.size(); i += 4) base[i] = 0x20;
+  fixture.Upload(slot.closed_color.Get(), base);
+  auto expected = base;
+  for (size_t i = 0; i < expected.size(); i += 4) std::swap(expected[i], expected[i + 2]);
+  for (uint8_t red : {uint8_t{0xa0}, uint8_t{0xb0}}) {
+    auto clean = base;
+    for (size_t i = 0; i < clean.size(); i += 4) clean[i + 2] = red;
+    auto& capture = slot.host_gui;
+    capture.clean_fx = gpu.Texture(desc.Width, desc.Height, desc.Format);
+    fixture.Upload(capture.clean_fx.Get(), clean);
+    capture.producer = gpu.fence;
+    capture.value = gpu.serial;
+    Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&capture.reader))), "GUI reader fence");
+    slot.commands = gpu.list;
+    slot.Transition(slot.closed_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto* complete = frontend->PresentationColor(slot, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    slot.Transition(physical.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.list->CopyResource(physical.Get(), complete);
+    slot.Transition(physical.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+    slot.Transition(complete, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    Check(frontend->ConvertFfxGui(slot, capture), "second dispatch waits for this GUI producer");
+    gpu.Submit();
+    Check(fixture.Read(physical.Get()) == expected && fixture.Read(slot.closed_color.Get()) == base
+              && fixture.Read(capture.clean_fx.Get()) == clean, "physical B, dirty history and BGRA GUI source stay distinct");
+    for (size_t i = 0; i < clean.size(); i += 4) std::swap(clean[i], clean[i + 2]);
+    Check(fixture.Read(complete) == clean, "FFX receives the clean RGBA raster from this draw");
+    Check(SUCCEEDED(frontend->CompleteHostGui(&capture, true)), "retire the GUI read on the transfer queue");
+    gpu.Submit();
+    Check(SUCCEEDED(frontend->CompleteHostGui(&capture, true)) && !capture.reader, "reuse only after the GUI fence");
+  }
+}
+
 void RunBakedGuiFrontend(bool separate = false) {
   d3d12_test::Gpu gpu(false, 64, 64);
   const auto window = CreateWindowExW(0, L"STATIC", L"Nexus baked GUI frontend fixture", WS_OVERLAPPEDWINDOW,
@@ -407,6 +460,7 @@ void RunBakedGuiFrontend(bool separate = false) {
       .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
       .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
       .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
+  if (separate) CheckBgraGuiConversion(gpu, window, desc);
   temporal_vfg_frontend_test::FrontendFixture fixture(gpu, window, desc, !separate, separate);
   fixture.admit_interpolation = true;
   auto& app = fixture.application;
@@ -459,13 +513,66 @@ void RunBakedGuiFrontend(bool separate = false) {
   }
 }
 
+void RunPhysicalCreationObservation() {
+  using d3d12_test::Check;
+  d3d12_test::Gpu gpu(false, 256, 128);
+  ComPtr<IDXGIFactory2> factory;
+  Check(SUCCEEDED(gpu.factory.As(&factory)), "native factory");
+  const auto cached_create = reinterpret_cast<dxgi::FactoryCreateHwnd>((*reinterpret_cast<void***>(factory.Get()))[15]);
+  const auto window = CreateWindowExW(0, L"STATIC", L"Nexus private physical observation", WS_OVERLAPPEDWINDOW,
+      CW_USEDEFAULT, CW_USEDEFAULT, 272, 168, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  Check(window != nullptr, "private test window");
+  ShowWindow(window, SW_SHOWNOACTIVATE);
+  const DXGI_SWAP_CHAIN_DESC1 desc{.Width = 256, .Height = 128, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
+      .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+      .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
+  ComPtr<IDXGISwapChain1> chain;
+  // A Vulkan-created private DXGI writer has no application DXGI device
+  // callback. It still needs the same internal physical observer.
+  Check(dxgi::EnsureFactoryObservation(factory.Get()), "observe native factory without app callback");
+  struct PhysicalCreation {
+    IDXGISwapChain* chain = nullptr;
+    IUnknown* queue = nullptr;
+  } physical;
+  {
+    dxgi::InternalCreationScope creation(nullptr, nullptr,
+        +[](void* context, IDXGISwapChain* created, IUnknown* queue) noexcept {
+          *static_cast<PhysicalCreation*>(context) = {.chain = created, .queue = queue};
+        }, &physical);
+    Check(SUCCEEDED(cached_create(factory.Get(), gpu.queue.Get(), window, &desc, nullptr, nullptr, &chain)),
+          "physical private factory creation");
+  }
+  Check(physical.chain == chain.Get() && physical.queue == gpu.queue.Get(),
+        "native callback receives the actual chain and queue");
+  chain.Reset();
+  uint32_t external_calls = 0;
+  Check(dxgi::InstallFactoryCallbacks({.create = +[](const dxgi::FactoryRequest*, IDXGISwapChain4**, void* owner) noexcept {
+          ++*static_cast<uint32_t*>(owner);
+          return S_FALSE;
+        }, .context = &external_calls}, factory.Get()), "external callback registration");
+  Check(dxgi::EnsureFactoryObservation(factory.Get()), "reuse physical observation without clearing external callback");
+  Check(SUCCEEDED(cached_create(factory.Get(), gpu.queue.Get(), window, &desc, nullptr, nullptr, &chain))
+            && external_calls == 1,
+        "application policy remains active");
+  chain.Reset();
+  dxgi::UninstallFactoryCallbacks();
+  DestroyWindow(window);
+  std::cout << "PASS WARP private physical creation, actual chain/queue and existing external callback" << std::endl;
+}
+
 int wmain(int argc, wchar_t** argv) {
   try {
     if (argc == 2 && std::wstring_view{argv[1]} == L"--nvidia-vfg") {
       RunNvidiaVfgFrontend();
       return 0;
     }
+    if (argc == 2 && std::wstring_view{argv[1]} == L"--physical-observation") {
+      RunPhysicalCreationObservation();
+      return 0;
+    }
     if (argc == 2 && std::wstring_view{argv[1]} == L"--baked-gui") {
+      RunPhysicalCreationObservation();
       RunBakedGuiFrontend();
       RunBakedGuiFrontend(true);
       return 0;

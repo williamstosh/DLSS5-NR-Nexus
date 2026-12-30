@@ -2,6 +2,7 @@
 #include "../../bridge/depth_source_dx10.hpp"
 #include "parity_receipt.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -333,8 +334,8 @@ struct Stream {
   api::swapchain* chain = reinterpret_cast<api::swapchain*>(&view.slice);
   uint64_t ticket = 0;
 
-  Stream() {
-    d::Attach(device, queue, list, 0xa100);
+  explicit Stream(bool threaded = false) {
+    d::Attach(device, queue, list, 0xa100, threaded);
     c::Retired retired;
     auto& owner = State();
     owner.Chain(chain, true, retired);
@@ -438,6 +439,81 @@ void CheckActivation() {
   }
   Require(!d::recording.load(), "destruction of last active queue closes draw gate");
   CheckUnlockedDraw(a.list);
+}
+
+void CheckCameraHandoff() {
+  Stream stream(true);
+  auto& owner = stream.State();
+  // The mock device and list are opaque identities. Exercise the same
+  // producer upload and Map callbacks without dispatching a device vtable.
+  using Events = c::CameraEvents<[](api::device* device, api::command_list* list, auto visit) {
+    d::Observe(device, list, [&](d::Owner& entry) { visit(entry.events); });
+  }>;
+  const api::resource buffer{77};
+  constexpr float FX = 1080.f / 1920.f;
+  std::array<float, 16> rows{FX, 0, 0, -FX, 0, 1, 0, 0, 0, 0, 0, .125f, 0, 0, 1, -.5f};
+  const api::resource_desc desc(sizeof(rows), api::memory_heap::gpu_only, api::resource_usage::constant_buffer);
+  const api::subresource_data initial{rows.data()};
+  Events::Init(stream.device, desc, &initial, api::resource_usage::general, buffer);
+  const auto upload = [&] {
+    Require(!Events::Update(stream.device, rows.data(), buffer, 0, UINT64_MAX), "CB upload is never replaced");
+  };
+  upload();
+  auto cold = stream.Begin();
+  Require(!owner.Take(stream.chain, cold, true) && cold.claimed, "request the next camera with depth");
+  stream.End();
+
+  const api::buffer_range range{buffer, 0, UINT64_MAX};
+  const auto render = [&](bool overwrite) {
+    owner.Bind(stream.view.Id());
+    Hold(owner, stream.view);
+    owner.events.camera.Bind({{}, 1, 0, 1, api::descriptor_type::constant_buffer, &range});
+    stream.Draw();
+    owner.Bind(0);
+    if (overwrite) {
+      // Post-processing reuses the constant buffer without writing the held DSV.
+      const std::array<float, 16> post{};
+      Require(!Events::Update(stream.device, post.data(), buffer, 0, sizeof(post)), "post upload forwarded");
+    }
+  };
+  const auto consume = [&](bool motion, bool overwrite = false) {
+    std::thread(render, overwrite).join();
+    auto sample = stream.Begin();
+    auto depth = owner.Take(stream.chain, sample, motion);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (dx::cpu_enabled && overwrite) {
+      const auto& frame = owner.trace->chains.at(stream.chain).current;
+      dx::dev::Interval report;
+      report.Add(frame);
+      Require(report.camera_armed && report.camera_bound && report.camera_readable && report.camera_copied
+                  && report.camera_bytes == sizeof(rows) && report.camera_selected && report.camera_saved
+                  && report.camera_borrowed && frame.counts.camera.slot == 1 && !frame.counts.camera.offset,
+              "DX10 telemetry identifies the selected overwritten VS range");
+    }
+#endif
+    stream.End();
+    Require(depth && depth.reversed && depth.texture.Get() == &stream.view.resource.texture,
+            "worker-produced MSAA depth remains independent of camera availability");
+    return depth.camera.world_to_clip;
+  };
+
+  const std::array<double, 16> none{};
+  Require(consume(true) == none, "idle uploads do not seed an active camera");
+  upload();
+  Require(consume(true)[3] == -FX, "VS upload follows the retained worker interval");
+  rows[3] = -FX * 1.5f;
+  upload();
+  Require(consume(true, true)[3] == rows[3], "worker camera survives a post-process overwrite before Present");
+  Require(consume(true) == none, "the next depth interval sees only the post-process upload");
+  rows[3] = -FX * 1.25f;
+  upload();
+  Events::Map(stream.device, buffer, 0, UINT64_MAX, api::map_access::write_discard, nullptr);
+  Require(consume(true) == none, "write-only Map invalidates the preceding CPU camera");
+  upload();
+  Require(consume(true)[3] == rows[3], "a new upload restores camera motion");
+  Require(consume(false) == none && !c::Observer::camera_users.load(), "depth-only demand retires camera reads");
+  upload();
+  Require(consume(true) == none && consume(true) == none, "resuming cannot resurrect an old camera");
 }
 
 void CheckImmediateHandoff() {
@@ -554,6 +630,7 @@ void CheckThreadTrace() {
     return owner.Seal(chain, 1920, 1080);
   };
   const auto current = [&]() -> const dx::dev::Frame& { return owner.trace->chains.at(chain).current; };
+  (void)owner.Seal(chain, 1920, 1080);  // Pending claim, no prior writer thread.
   auto idle = frame();
   Require(worker != present && current().present_tid == present && !current().demand_tid
               && current().resource.clear.first == worker && !current().resource.clear.wrong
@@ -592,8 +669,8 @@ void CheckDiagnostics() {
     (void)idle.Begin();
     idle.End();
     idle.Draw();
-    Require(d::recording.load() && idle.State().events.current.draws == 1,
-            "diagnostic collection survives an idle Present");
+    Require(!d::recording.load() && !idle.State().events.current.draws,
+            "diagnostics cannot renew a scene request");
   }
   Require(!d::recording.load(), "diagnostic queue removed");
   namespace log = b::depth10::dev;
@@ -606,11 +683,13 @@ void CheckDiagnostics() {
   view.Samples(1);
   view.desc.BindFlags |= D3D10_BIND_SHADER_RESOURCE;
   owner.AddView(100, 1, view.desc, view.slice, true);
+  auto cold = owner.Seal(chain, 1920, 1080);
+  Require(!owner.Take(chain, cold) && cold.claimed, "request a depth interval with diagnostics");
   owner.Bind(100);
   owner.events.Viewport(FULL);
   const auto seal = [&] {
     auto sample = owner.Seal(chain, 1920, 1080);
-    Require(!owner.Take(chain, sample) && !sample.claimed && !sample.texture, "diagnostics do not arm source");
+    Require(!owner.Take(chain, sample) && sample.claimed && !sample.texture, "diagnostics cannot supply a missing texture");
     return owner.trace->chains.at(chain).current;
   };
   owner.Clear(100, 1, 0, nullptr);
@@ -722,13 +801,15 @@ int main() {
   }
   CheckRetirement();
   CheckActivation();
+  CheckCameraHandoff();
   CheckImmediateHandoff();
   dx::source_enabled = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   dx::cpu_enabled = true;
-  CheckDiagnostics();
   dx::source_enabled = true;
+  CheckDiagnostics();
   CheckThreadTrace();
+  CheckCameraHandoff();
   CheckImmediateHandoff();
   CheckSource(4, true);
   CheckRetirement();

@@ -37,6 +37,22 @@ DWORD FixtureOwner(HWND window, DWORD* pid) {
 #undef GetAncestor
 #undef GetWindowThreadProcessId
 
+// Record which window the real fullscreen policy elects, without installing
+// an HWND hook. The placement controller itself is tested in source_borderless.
+#include "../../bridge/source_borderless.hpp"
+namespace renodx::addons::dlss5::bridge {
+struct FixturePlacement : SourceBorderless {
+  static inline HWND target = nullptr;
+  static std::optional<Receipt> Select(const void*, HWND window, bool = false, SIZE = {}) {
+    target = window;
+    return std::nullopt;
+  }
+};
+}
+#define SourceBorderless FixturePlacement
+#include "../../bridge/fullscreen.hpp"
+#undef SourceBorderless
+
 // Exercise the actual add-on entry points and event callbacks. This EXE
 // supplies the ReShade exports they resolve, without loading a graphics layer.
 #include "../../bridge/frontend.cpp"
@@ -49,7 +65,7 @@ void Check(bool valid, const char* reason) {
   std::exit(1);
 }
 
-std::map<Event, void*> callbacks;
+std::map<Event, std::vector<void*>> callbacks;
 bool registered = false;
 using Setting = std::pair<std::string_view, std::string_view>;
 std::map<Setting, char> config;
@@ -60,13 +76,15 @@ unsigned interval_warnings = 0;
 unsigned vk_acquired_notices = 0;
 unsigned vk_window_notices = 0;
 bool host_forced = false;
+bool virtual_exclusive = false;
 unsigned selections = 0;
 bool dispatch_active = true;
 const void* marked_subject = nullptr;
 
 template <Event event>
 auto Callback() {
-  auto* callback = callbacks.at(event);
+  // Core lifecycle callbacks register after the optional source observers.
+  auto* callback = callbacks.at(event).back();
   Check(callback != nullptr, "missing event");
   return reinterpret_cast<typename reshade::addon_event_traits<event>::decl>(callback);
 }
@@ -214,7 +232,7 @@ void CheckControl() {
   bridge::FullscreenControl control;
   unsigned applied = 0;
   const auto apply = [&](uint32_t mode) {
-    Check(control.request == -1 && mode <= 1, "valid command consumed before apply");
+    Check(control.request == -1 && mode <= bridge::FULLSCREEN_AUTO, "valid command consumed before apply");
     ++applied;
     return true;
   };
@@ -224,34 +242,37 @@ void CheckControl() {
   control.request = 1;
   control.Receive(apply);
   Check(applied == 1 && control.preference == 1 && control.request == -1, "enable borderless");
-  for (const LONG invalid : {-2L, 2L}) {
+  control.request = 2;
+  control.Receive(apply);
+  Check(applied == 2 && control.preference == 2 && control.request == -1, "source confirms Auto");
+  for (const LONG invalid : {-2L, 3L}) {
     control.request = invalid;
     control.Receive(apply);
-    Check(applied == 1 && control.preference == 1 && control.request == -1, "invalid command discarded");
+    Check(applied == 2 && control.preference == 2 && control.request == -1, "invalid command discarded");
   }
   control.request = 0;
   control.Receive([&](uint32_t mode) {
-    Check(mode == 0 && control.preference == 1, "do not publish before successful application");
+    Check(mode == 0 && control.preference == 2, "do not publish before successful application");
     ++applied;
     return false;
   });
-  Check(applied == 2 && control.preference == 1 && control.request == -1, "failed apply retains preference");
+  Check(applied == 3 && control.preference == 2 && control.request == -1, "failed apply retains preference");
   control.request = 0;
   control.Receive(apply);
-  Check(applied == 3 && !control.preference && control.request == -1, "return to Follow");
+  Check(applied == 4 && !control.preference && control.request == -1, "return to Follow");
   control.Receive(apply);
-  Check(applied == 3 && !control.preference, "idle command is not replayed");
+  Check(applied == 4 && !control.preference, "idle command is not replayed");
   std::printf("NR_RELEASE_PARITY cross-api-fullscreen control applied=%u invalid=discarded failed=retained "
               "final=%ld pending=%ld\n", applied, control.preference, control.request);
 }
 
-enum class Mode { FOLLOW, WINDOWED, BORDERLESS };
+enum class Mode { FOLLOW, WINDOWED, BORDERLESS, AUTO };
 
 void CheckFullscreen(Mode mode) {
   using Type = api::device_api;
   const bool windowed = mode != Mode::FOLLOW;
-  const bool borderless = mode == Mode::BORDERLESS;
-  Check(bridge::fullscreen_mode.load() == static_cast<uint32_t>(borderless) && host_forced == borderless,
+  const bool borderless = mode == Mode::BORDERLESS || mode == Mode::AUTO;
+  Check(bridge::fullscreen_mode.load() == (mode == Mode::AUTO ? 2u : static_cast<uint32_t>(borderless)) && host_forced == borderless,
         "source and host mode preference");
   Check(callbacks.contains(Event::create_swapchain) && callbacks.contains(Event::set_fullscreen_state),
         "enabled source registers both presentation handlers");
@@ -363,6 +384,42 @@ void CheckPresentation(HMODULE module) {
   constexpr Setting windowed{"NR-Nexus-Bridge", "SourceWindowed"};
   constexpr Setting borderless{"NR-Nexus-Bridge", "SourceBorderless"};
   constexpr Setting interval{"NR-Nexus-Bridge", "SourceSyncInterval"};
+  config.clear();
+  Check(AddonInit(module, module), "new install defaults to Auto");
+  CheckFullscreen(Mode::AUTO);
+  {
+    Device device;
+    device.type = Type::d3d11;
+    NativeChain native;
+    Chain chain(&device);
+    chain.native = reinterpret_cast<uintptr_t>(static_cast<IDXGISwapChain*>(&native));
+    chain.window = fixture_window;
+    for (const auto style : {DWORD(WS_OVERLAPPEDWINDOW), DWORD(WS_POPUP | WS_VISIBLE)}) {
+      fixture_style = style;
+      bridge::Fullscreen::Mode(2);
+      bridge::Fullscreen::Present(&chain, fixture_window);
+      Check(!bridge::FixturePlacement::target, "Auto leaves both ordinary and already-borderless output unchanged");
+    }
+    virtual_exclusive = true;
+    bridge::Fullscreen::Mode(2);
+    bridge::Fullscreen::Present(&chain, fixture_window);
+    Check(bridge::FixturePlacement::target == fixture_window, "Auto converts an actual virtual exclusive request");
+    virtual_exclusive = false;
+    Check(!bridge::Fullscreen::Set(&chain, false, nullptr), "game may leave its virtual exclusive mode");
+    bridge::Fullscreen::Present(&chain, fixture_window);
+    Check(!bridge::FixturePlacement::target, "Auto releases the target on exclusive exit");
+    fixture_style = 0;
+    bridge::Fullscreen::Release(&chain, false);
+  }
+  AddonUninit(module, module);
+  config = {{mode, '2'}, {borderless, '0'}};
+  Check(AddonInit(module, module), "explicit Auto wins over legacy");
+  CheckFullscreen(Mode::AUTO);
+  AddonUninit(module, module);
+  config = {{borderless, '0'}};
+  Check(AddonInit(module, module), "explicit legacy zero keeps Follow");
+  CheckFullscreen(Mode::FOLLOW);
+  AddonUninit(module, module);
   config = {{windowed, '1'}};
   Check(AddonInit(module, module), "legacy windowed");
   CheckFullscreen(Mode::WINDOWED);
@@ -446,7 +503,7 @@ void CheckPresentation(HMODULE module) {
   fixture_style = fixture_ex_style = 0;
   AddonUninit(module, module);
 
-  config = {{interval, '0'}};
+  config = {{mode, '0'}, {interval, '0'}};
   Check(AddonInit(module, module) && callbacks.contains(Event::create_swapchain)
             && callbacks.contains(Event::set_fullscreen_state), "independent sync opt-in");
   const auto create = Callback<Event::create_swapchain>();
@@ -484,11 +541,15 @@ void CheckPresentation(HMODULE module) {
 #ifdef _M_IX86
 #pragma comment(linker, "/EXPORT:ReShadeNexusVirtualFullscreenV1=_ReShadeNexusVirtualFullscreenV1@4")
 #pragma comment(linker, "/EXPORT:ReShadeNexusSetFullscreenPolicyV1=_ReShadeNexusSetFullscreenPolicyV1@4")
+#pragma comment(linker, "/EXPORT:ReShadeNexusReadVirtualFullscreenV1=_ReShadeNexusReadVirtualFullscreenV1@4")
 #pragma comment(linker, "/EXPORT:ReShadeNexusSelectFullscreenV1=_ReShadeNexusSelectFullscreenV1@8")
 #endif
 extern "C" __declspec(dllexport) void WINAPI ReShadeNexusSetFullscreenPolicyV1(BOOL force) {
   Check(registered, "policy attached to live host");
   host_forced = force != FALSE;
+}
+extern "C" __declspec(dllexport) BOOL WINAPI ReShadeNexusReadVirtualFullscreenV1(api::swapchain*) {
+  return virtual_exclusive;
 }
 extern "C" __declspec(dllexport) BOOL WINAPI ReShadeNexusSelectFullscreenV1(api::swapchain* chain, HWND window) {
   Check(registered && host_forced && chain && chain->get_hwnd() == window && window == fixture_window,
@@ -532,11 +593,14 @@ extern "C" __declspec(dllexport) bool ReShadeGetConfigValue(void*, api::effect_r
   return true;
 }
 extern "C" __declspec(dllexport) void ReShadeRegisterEvent(Event event, void* handler) {
-  Check(registered && handler && callbacks.emplace(event, handler).second, "event registration");
+  auto& listeners = callbacks[event];
+  Check(registered && handler && std::find(listeners.begin(), listeners.end(), handler) == listeners.end(), "event registration");
+  listeners.push_back(handler);
 }
 extern "C" __declspec(dllexport) void ReShadeUnregisterEvent(Event event, void* handler) {
-  Check(registered && callbacks.at(event) == handler, "event unregistration");
-  callbacks.erase(event);
+  auto& listeners = callbacks.at(event);
+  Check(registered && std::erase(listeners, handler) == 1, "event unregistration");
+  if (listeners.empty()) callbacks.erase(event);
 }
 extern "C" __declspec(dllexport) void ReShadeLogMessage(void*, int level, const char* message) {
   if (std::strstr(message, "VulkanFullscreen available=1")) {
@@ -554,7 +618,9 @@ extern "C" __declspec(dllexport) void ReShadeLogMessage(void*, int level, const 
     ++interval_warnings;
     return;
   }
-  if (level == static_cast<int>(Level::warning) && std::strstr(message, "NRFullscreenMode=1 native_windowed=")) return;
+  if ((level == static_cast<int>(Level::info) || level == static_cast<int>(Level::warning))
+      && std::strstr(message, " NRFullscreenMode=") && std::strstr(message, " native_windowed=")) return;
+  if (level != static_cast<int>(Level::error)) std::fprintf(stderr, "Unexpected frontend log (%d): %s\n", level, message);
   Check(level == static_cast<int>(Level::error), "unexpected log");
   ++errors;
 }
@@ -593,7 +659,7 @@ int main() {
 
   config.clear();
   Check(AddonInit(module, module), "default reload");
-  CheckFullscreen(Mode::FOLLOW);
+  CheckFullscreen(Mode::AUTO);
   version = 0x9000;
   Check(!Callback<Event::create_device>()(api::device_api::d3d9, version) && version == 0x9000, "default upgrade off");
   CheckMark(nullptr);
@@ -607,7 +673,7 @@ int main() {
   std::printf("PASS bridge lifecycle evidence=CPU+MOCK bits=%zu loads=%u rollback=1 overlap=1 early=1 ordered=1 "
               "presentation=1 follow=1 config_priority=1 control=1 dispatch_marks=%u interval_warnings=%u\n",
               sizeof(void*) * 8, loads, marks, interval_warnings);
-  std::puts("NR_RELEASE_PARITY cross-api-fullscreen settings default=follow explicit=overrides-legacy "
+  std::puts("NR_RELEASE_PARITY cross-api-fullscreen settings default=auto explicit=overrides-legacy "
             "disabled=inactive sync=independent");
   std::printf("NR_RELEASE_PARITY cross-api-fullscreen d3d apis=9,10,11,12 upgrade=opt-in dispatch_marks=%u interval_warnings=%u "
               "native-unknown=passthrough exit=allowed\n", marks, interval_warnings);

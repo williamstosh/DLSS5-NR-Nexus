@@ -17,7 +17,7 @@ def verify_scene(out, owner):
         if target.get("game") == "witcher3" and target.get("scenario") == "smoke":
             return
         raise ValueError("Camera capture requires an already verified gameplay scene")
-    if steam_scene not in ("continue", "dead-city", SLOT2_SCENE, "hammerhead-05", "continue-103", "day-00", "continue-save"):
+    if steam_scene not in ("continue", "dead-city", SLOT2_SCENE, "hammerhead-05", "continue-103", "day-00", "continue-save", "checkpoint"):
         raise ValueError("Camera capture needs a confirmed gameplay scene, not a window or title probe")
     scene = read(out / "scene.json")
     identity = scene["identity"]
@@ -26,6 +26,11 @@ def verify_scene(out, owner):
     if steam_scene == "continue":
         api = {"bridge-curse-dx11": "d3d11", "bridge-curse-dx12": "d3d12"}.get(target.get("game"))
         if api and scene.get("api") == api and scene.get("evidence") == "known_checkpoint":
+            return
+    elif steam_scene == "checkpoint":
+        if (target["game"] == "re4-dx12" and scene.get("scene") == steam_scene
+                and scene.get("evidence") == "known_checkpoint" and target.get("reference_sha256")
+                and scene.get("reference_sha256") == target["reference_sha256"]):
             return
     elif steam_scene == SLOT2_SCENE:
         if (target.get("game") == "stray" and scene.get("scene") == SLOT2_SCENE and scene.get("slot") == 2

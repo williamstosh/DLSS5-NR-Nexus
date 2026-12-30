@@ -23,6 +23,11 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
   return std::ranges::any_of(kFoveatedLayoutSettings, [key](const Setting* setting) { return key == setting->key; });
 }
 
+inline bool IsSceneSetting(std::string_view key) noexcept {
+  return key == kSetSceneFeed.key || key == kSetScenePictureLayers.key || key == kSetSceneInterfaceStands.key
+      || key == kSetMotionEstimator.key || key == kSetAmdFlowRefinement.key;
+}
+
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
@@ -31,7 +36,7 @@ inline bool Allowed(std::string_view key) {
       kSetDlssMfgMultiplier.key, kSetDlssMfgDynamic.key, kSetDlssMfgDynamicMaximum.key, kSetDlssMfgDynamicTarget.key,
       kSetStreamlineLimiter.key, kSetStreamlineLimitFps.key,
       kSetIndependentVfgDynamic.key, kSetIndependentVfgDynamicMaximum.key, kSetIndependentFgDynamicTarget.key,
-      kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
+      kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       kSetIndependentXeFGDynamic.key, kSetIndependentXeFGDynamicMaximum.key,
       kSetIndependentVfgTargetLimit.key, kSetIndependentXeFGTargetLimit.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
@@ -43,7 +48,7 @@ inline bool Allowed(std::string_view key) {
       "NRControlMaskBlue", "NRControlMaskDepthNear", "NRControlMaskDepthFar",
       "NRControlMaskMotionEnabled", "NRControlMaskMotionStart", "NRControlMaskMotionEnd"};
   if (std::find(std::begin(base), std::end(base), key) != std::end(base)
-      || IsDlssSrSetting(key) || IsHdrSetting(key) || IsFoveatedLayoutSetting(key)) return true;
+      || IsDlssSrSetting(key) || IsSceneSetting(key) || IsHdrSetting(key) || IsFoveatedLayoutSetting(key)) return true;
   if (key.size() < 8 || !key.starts_with("NRPass") || key[6] < '2' || key[6] > '4') return false;
   constexpr std::string_view suffixes[] = {
       "Stage", "ResolutionMode", "ResolutionScale", "ControlMaskFollowPass1", "ControlMaskMode",
@@ -55,8 +60,8 @@ inline bool Allowed(std::string_view key) {
 }
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
-  if (key == kSetAmdFlowRefinement.key || key == kSetFrayxelHudProtection.key
-      || IsDlssSrSetting(key) || IsHdrSetting(key)
+  if (key == kSetFrayxelHudProtection.key
+      || IsDlssSrSetting(key) || IsSceneSetting(key) || IsHdrSetting(key)
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
       || key == kSetIndependentXeFGDynamic.key || key == kSetIndependentXeFGDynamicMaximum.key
       || key == kSetIndependentVfgMultiplier.key || key == kSetIndependentVfgDynamic.key
@@ -91,6 +96,101 @@ inline Json ProcessIdentityState() {
       {"process_created", process_known ? Json(std::to_string((uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime)) : Json(nullptr)}};
 }
 
+inline void AppendVulkanAttachmentSites(Json& row, const vk::NativeWsiDevice& owner, uint64_t configuration) {
+  using Site = vk::DevAttachmentSite;
+  constexpr const char* bins[] = {"other", "scaled", "exact"};
+  constexpr const char* steps[] = {"begin", "scan", "area", "pass", "depth", "registered", "framebuffer", "view", "copyable"};
+  row["device_game_queue"] = owner.dispatch.game_queue != VK_NULL_HANDLE;
+  const auto& sites = owner.dev_attachment_sites;
+  std::unique_lock lock(sites.mutex, std::try_to_lock);
+  if (!lock) return;
+  for (size_t i = 0; i < sites.samples.size(); ++i) {
+    const auto& hit = sites.samples[i];
+    if (hit.configuration.load(std::memory_order_relaxed) != configuration) continue;
+    const auto& site = hit.value;
+    const auto& area = site.area;
+    auto& item = row["device_sites"][bins[i]];
+    item = {{"reached", steps[site.step]}, {"area", {area.offset.x, area.offset.y, area.extent.width, area.extent.height}}};
+    if (site.step < Site::PASS) continue;
+    const auto& d = site.depth;
+    item["attachments"] = d.count;
+    item["pass_next"] = d.pass_next;
+    if (d.index != VK_ATTACHMENT_UNUSED) {
+      item["depth"] = {{"index", d.index}, {"multiple", d.multiple}, {"format", d.format},
+          {"store", d.store}, {"flags", d.flags}, {"samples", d.samples}, {"final_layout", d.final_layout},
+          {"reference_layout", d.reference_layout}, {"reference_aspects", d.reference_aspects}, {"view_mask", d.view_mask},
+          {"subpass_next", d.subpass_next}, {"reference_next", d.reference_next}, {"attachment_next", d.attachment_next}};
+    }
+    if (site.step >= Site::VIEW) {
+      item["view"] = {{"format", site.view_format}, {"aspects", site.aspects}, {"mip", site.mip}, {"layer", site.layer},
+          {"writable", site.writable}, {"layout_ok", site.layout_ok}};
+      item["resource"] = {{"type", site.type}, {"usage", site.usage}, {"copy_source", site.copy_src},
+          {"size", {site.width, site.height}}, {"levels", site.levels}, {"layers", site.layers}, {"samples", site.samples}};
+    }
+  }
+}
+
+// Sample only on explicit DEV requests. Missing sections mean unavailable,
+// including when a producer is updating that section during this request.
+inline Json VulkanAttachmentDepth(uint64_t configuration) {
+  auto rows = Json::array();
+  std::shared_lock windows(vk::present_windows.mutex, std::try_to_lock);
+  if (!windows) return nullptr;
+  const auto generation = scene_feed::Generation();
+  for (const auto& [_, window] : vk::present_windows.windows) {
+    const auto& id = window->identity;
+    auto& row = rows.emplace_back(Json{{"output_generation", id.generation},
+        {"size", {window->extent.width, window->extent.height}}});
+    {
+      std::shared_lock devices(vk::native_wsi_mutex, std::try_to_lock);
+      if (devices) {
+        const auto device = vk::native_wsi_devices.find(id.device);
+        if (device != vk::native_wsi_devices.end()) {
+          const auto& owner = *device->second;
+          row["device_classic_pass_seen"] = owner.dev_classic_pass.load(std::memory_order_relaxed) == configuration;
+          row["device_copyable_depth_seen"] = owner.dev_copyable_depth.load(std::memory_order_relaxed) == configuration;
+          AppendVulkanAttachmentSites(row, owner, configuration);
+        }
+      }
+    }
+    uint64_t acquire = 0;
+    {
+      std::unique_lock census(vk::attachment_depth_mutex, std::try_to_lock);
+      if (!census) continue;
+      const auto entry = vk::attachment_depth_windows.find({id.device, id.generation});
+      const bool current = entry != vk::attachment_depth_windows.end()
+          && entry->second.configuration == configuration && entry->second.discovery_generation == generation;
+      row["tracking"] = current;
+      if (!current) continue;
+      const auto& state = entry->second;
+      acquire = state.dev_accepted_acquire;
+      row.update({{"accepted_acquire", acquire}, {"submitted_uses", state.dev_submitted_uses},
+          {"recorded_uses", state.dev_recorded_uses}, {"foreign_uses", state.dev_foreign_uses},
+          {"sdk_silence_remaining", 0u}, {"sdk_depth_fed", state.census.SdkDepthFed()},
+          {"tracked_targets", state.census.TrackedTargets()},
+          {"selected", state.census.HasSelection()}, {"copy_requested_acquire", state.dev_copy_requested_acquire}});
+      if (state.dev_copy_requested_acquire) row["copy_direction_known"] = state.dev_direction_known;
+    }
+    std::shared_lock slots(window->native_guides_mutex, std::try_to_lock);
+    if (!slots || !acquire) continue;
+    for (const auto& slot : window->images) {
+      if (slot.presented_acquire != acquire) continue;
+      bool recorded = false, submitted = false;
+      for (const auto& copy : slot.attachment_depth) {
+        if (copy->acquire != acquire || copy->discovery_generation != generation || !copy->guides.depth.buffer) continue;
+        recorded = true;
+        submitted |= copy->proof->latest.load(std::memory_order_acquire) != 0;
+      }
+      if (recorded || slot.acquire_id == acquire) {
+        row["snapshot_recorded"] = recorded;
+        row["snapshot_submitted"] = submitted;
+      }
+      break;
+    }
+  }
+  return rows;
+}
+
 inline Json Snapshot(bool include_spatial = false) {
   auto state = ProcessIdentityState();
   state.update({{"version", kAddonVersion}, {"available", false}, {"reason", "runtime_busy"}});
@@ -101,6 +201,30 @@ inline Json Snapshot(bool include_spatial = false) {
   if (!lock.owns_lock()) return state;
   const auto identity = Identity();
   const auto now = SteadyNowNs();
+  {
+    namespace lv = ui::layer_view;
+    const auto requested = lv::GetRequest();
+    if (requested.mode != lv::Mode::OFF) {
+      {
+        std::lock_guard gui_lock(lv::gui_mutex);
+        for (const auto& [runtime, surface] : lv::gui_surfaces) {
+          if (!surface.final_vk) continue;
+          state["layer_view_final_vk"] = {{"imported_sequence", surface.imported_sequence},
+              {"signaled_sequence", surface.signaled_sequence}, {"published_sequence", surface.published_sequence},
+              {"next_fence", surface.next_value}, {"completed_fence", surface.device->get_completed_fence_value(surface.fence)},
+              {"retained_reads", surface.reads.size()}};
+        }
+      }
+      if (const auto preview = lv::ReadPreview(requested.consumer)) {
+        if (preview->history_status) {
+          state["layer_view_history"] = {{"consumer", static_cast<uint32_t>(preview->details.consumer)},
+              {"sequence", preview->details.sequence}, {"epoch", preview->details.epoch},
+              {"status", preview->history_status}, {"copied_current", preview->history_copied},
+              {"reset", preview->details.reset}};
+        }
+      }
+    }
+  }
   Json settings = Json::object();
   settings[kSetFullscreenMode.key] = static_cast<uint32_t>(kSetFullscreenMode.Get());
   if (const auto source = bridge::ReadSourceIdentity()) {
@@ -221,7 +345,10 @@ inline Json Snapshot(bool include_spatial = false) {
         {"last_evaluate", {{"sequence", observed.sequence}, {"observed_ns", observed.observed_ns},
             {"api_returned", observed.api_returned}, {"result", static_cast<uint32_t>(observed.result)},
             {"pass", observed.pass + 1}, {"requested", stage_plan::Name(observed.requested)},
-            {"planned", stage_plan::Name(observed.planned)}, {"gpu_complete", false}}},
+            {"planned", stage_plan::Name(observed.planned)},
+            {"guides_accepted", observed.scene.usable},
+            {"motion", scene_feed::Name(observed.scene.motion)}, {"depth", scene_feed::Name(observed.scene.depth)},
+            {"gpu_complete", false}}},
         {"completion", std::move(completion)}});
   }
   const auto adaptive = CopyAdaptiveStatus();
@@ -236,6 +363,7 @@ inline Json Snapshot(bool include_spatial = false) {
   const auto output = output_framerate::Read(selected_output, now);
   // A routed SDK view can differ from the registered application swapchain.
   // Never substitute a submission rate or a different output for a missing group.
+  Json independent_fg = nullptr;
   Json streamline = nullptr;
   if (selected_output && output.output == selected_output && independent_fg_enabled.load(std::memory_order_relaxed)) {
     const auto registration = selected_output.view == 0 ? selected_output
@@ -244,9 +372,19 @@ inline Json Snapshot(bool include_spatial = false) {
     if (registration && entry != present_streams.end()) {
       const auto& stream = entry->second;
       const auto& actual = stream.temporal_fg_ui;
-      if (stream.application_output == selected_output && stream.temporal_fg_owner && stream.temporal_registered_frontend
-          && !actual.dlss_game_streamline && actual.dlss_rate
-          && output_framerate::internal::Fresh(stream.temporal_fg_status_ns, now, output_framerate::PresenterCadence::STALE_NS)) {
+      const bool current = stream.application_output == selected_output && stream.temporal_fg_owner
+          && stream.temporal_registered_frontend
+          && output_framerate::internal::Fresh(stream.temporal_fg_status_ns, now, output_framerate::PresenterCadence::STALE_NS);
+      // The frontend can report DISABLED without submitting any SDK group.
+      if (current && stream.temporal_fg_status) {
+        independent_fg = {{"output_generation", selected_output.generation}, {"sampled_ns", stream.temporal_fg_status_ns},
+            {"installed_engine", actual.installed_engine ? Json(static_cast<uint32_t>(*actual.installed_engine)) : Json(nullptr)},
+            {"window_result", static_cast<uint32_t>(*stream.temporal_fg_status)},
+            {"disabled", stream.temporal_fg_status == temporal_backend::WindowResult::DISABLED},
+            {"first_color_read_submitted", actual.first_color_read_submitted},
+            {"generation_scheduled", actual.generation_scheduled}};
+      }
+      if (current && !actual.dlss_game_streamline && actual.dlss_rate) {
         const auto group = MonitorStreamlineGroup::FromIndependent(
             actual, stream.temporal_fg_status == temporal_backend::WindowResult::DISABLED);
         if (group && !group->disabled) {
@@ -586,6 +724,7 @@ inline Json Snapshot(bool include_spatial = false) {
           {"evidence", "requested_mode_not_activation"}}},
       {"adaptive_caches", std::move(caches)},
       {"nvidia_vfg", std::move(nvidia_vfg)},
+      {"independent_fg", std::move(independent_fg)},
       {"streamline", std::move(streamline)},
       {"output_framerate", {{"available", output.available}, {"reason", output_framerate::ReasonText(output.reason)},
           {"source", output_framerate::SourceText(output.source)}, {"source_generation", output.source_generation},
@@ -638,6 +777,7 @@ inline Json Snapshot(bool include_spatial = false) {
           {"recorded_groups", group.groups}, {"model_evaluates", group.model_evaluates},
           {"configuration", group.configuration}, {"source_generation", group.source_generation},
           {"source_sequence", group.source_sequence}, {"recorded_ns", group.recorded_ns},
+          {"motion", scene_feed::Name(group.inputs.motion)}, {"depth", scene_feed::Name(group.inputs.depth)},
           {"reference_size", {group.width, group.height}}, {"grids", grids}});
     }
     const auto& mixed = vk::dev_mixed_association;
@@ -647,6 +787,7 @@ inline Json Snapshot(bool include_spatial = false) {
         {"exact", mixed.exact.load()}, {"unique", mixed.unique.load()}, {"competing", mixed.competing.load()},
         {"incomplete", mixed.incomplete.load()}, {"overwritten", mixed.overwritten.load()}};
     state["vulkan_stage_execution"] = {{"groups", groups}, {"native_sr_consumed", vk::dev_render_consumed},
+        {"attachment_depth", VulkanAttachmentDepth(configuration)},
         {"present_write_submitted", vk::dev_present_submitted.load(std::memory_order_relaxed)},
         {"evidence", "recorded_group_and_accepted_downstream_events_not_physical_display"}};
     state["vulkan_nr_gpu"] = {
@@ -717,7 +858,660 @@ inline Json Snapshot(bool include_spatial = false) {
   return state;
 }
 
-inline Json Execute(const Json& request) {
+// The pipe worker formats the bounded snapshot after releasing the registry.
+inline Json SrChangesDx11(const sr::internal::ChangesDx11& history) {
+  const auto describe = [](const sr::internal::KeyDx11& key) {
+    return Json{{"width", key.width}, {"height", key.height}, {"output_width", key.output_width},
+                {"output_height", key.output_height}, {"game_mode", static_cast<uint32_t>(key.game_mode)},
+                {"hdr", key.hdr}, {"auto_exposure", key.auto_exposure}, {"motion_low_res", key.motion_low_res},
+                {"motion_jittered", key.motion_jittered}, {"depth_inverted", key.depth_inverted},
+                {"enabled", key.settings.enabled}, {"preset", key.settings.preset}};
+  };
+  const auto input = [](sr::RenderExtent render, const sr::internal::KeyDx11& key) {
+    return Json{{"width", render.width}, {"height", render.height},
+                {"inferred_quality", sr::QualityFromDimensions(render.width, render.height,
+                                                               key.output_width, key.output_height)}};
+  };
+  Json events = Json::array();
+  const auto first = history.count > history.events.size() ? history.count - history.events.size() : 0;
+  for (auto i = first; i < history.count; ++i) {
+    const auto& event = history.events[i % history.events.size()];
+    const auto* source = event.source == sr::Source::TEMPORAL ? "temporal" : event.source == sr::Source::FFX ? "ffx"
+        : event.source == sr::Source::XESS ? "xess" : "native";
+    Json item{{"serial", event.serial}, {"observed_ns", event.observed_ns}, {"reason", event.reason}, {"source", source},
+              {"lifetime", event.lifetime}, {"old_token", event.old_token}, {"token", event.token},
+              {"requested", {{"enabled", event.requested.enabled}, {"preset", event.requested.preset},
+                             {"mode", event.mode_request}}},
+              {"key", describe(event.key)}, {"input", input(event.render, event.key)}};
+    if (event.previous.output_width) {
+      item["previous_key"] = describe(event.previous);
+      item["previous_input"] = input(event.previous_render, event.previous);
+      item["changed"] = Json::array();
+      for (const auto& [name, value] : item.at("previous_key").items()) {
+        if (value != item.at("key").at(name)) item.at("changed").push_back(name);
+      }
+    }
+    if (event.create_ns) item["create_ns"] = event.create_ns;
+    if (event.retry_after_ns) item["retry_after_ns"] = event.retry_after_ns;
+    if (event.result) item["sdk_result"] = event.result;
+    events.push_back(std::move(item));
+  }
+  return {{"count", history.count}, {"events", std::move(events)}};
+}
+
+struct NativeSrSnapshot12 {
+  struct Window {
+    uint64_t generation = 0, sequence = 0, token = 0, rr_generation = 0;
+    int64_t begin_ns = 0, present_ns = 0, returned_ns = 0;
+    bool owner = false, exact = false, current = false, fresh = false, upstream = false;
+    SrOutputStatus display;
+    PresentStream::PresentWork work;
+    bool depth_owner = false;
+    uint8_t depth_pause = 0, depth_misses = 0;
+    NativeOutput12 confirmed;
+  };
+  NativeSrTrace12 native;
+  std::array<Window, 4> windows{};
+  size_t count = 0;
+  int64_t sampled_ns = 0;
+
+  // Called under the stage snapshot's runtime lock. No COM objects, command
+  // lists or UI runtime references cross into the worker's response.
+  void ReadLocked() {
+    native = native_sr_trace12;
+    sampled_ns = SteadyNowNs();
+    if (!d3d12_device_seen.load(std::memory_order_relaxed)) return;
+    for (const auto& [_, stream] : present_streams) {
+      const auto& activity = stream.present_sr_activity;
+      const auto route = stream.application_output;
+      if (!route || activity.d3d11) continue;
+      const auto physical = output_framerate::FindPresentColorOwnerForRoute(route);
+      const auto& observation = activity.observation;
+      windows[count++] = {.generation = route.generation, .sequence = stream.application_sequence,
+          .token = observation.native_token12, .rr_generation = observation.rr_generation12,
+          .begin_ns = stream.standalone_source_begin_ns,
+          .present_ns = stream.application_time_ns, .returned_ns = observation.returned_ns,
+          .owner = physical && physical == observation.owner, .exact = observation.exact_output,
+          .current = CurrentSrActivity(stream, activity, physical, false, configuration_generation.load()),
+          .fresh = stream.application_time_ns > 0 && sampled_ns >= stream.application_time_ns
+              && sampled_ns - stream.application_time_ns <= scene_feed::MAX_AGE_NS,
+          .upstream = stream.present_sr == PresentSrChoice::GAME_SR,
+          .display = DescribeSrOutput(scene_feed::Read(route), sampled_ns, &stream, nullptr),
+          .work = stream.present_work,
+          .depth_owner = static_cast<bool>(stream.ordinary_depth_owner),
+          .depth_pause = stream.ordinary_depth_pause, .depth_misses = stream.ordinary_depth_misses};
+      if (const auto* confirmed = LastConfirmedNativeOutput12(stream, sampled_ns)) windows[count - 1].confirmed = *confirmed;
+      if (count == windows.size()) break;
+    }
+  }
+
+  Json Report() const {
+    Json active = Json::array();
+    for (size_t i = 0; i < count; ++i) {
+      const auto& item = windows[i];
+      const auto& status = item.display;
+      active.push_back({{"generation", item.generation}, {"sequence", item.sequence}, {"native_token", item.token},
+          {"rr_generation", item.rr_generation}, {"begin_ns", item.begin_ns}, {"present_ns", item.present_ns}, {"returned_ns", item.returned_ns},
+          {"owner_match", item.owner}, {"exact", item.exact}, {"current", item.current},
+          {"fresh", item.fresh}, {"game_sr", item.upstream},
+          {"path", status.path ? status.path : ""}, {"detail", status.detail ? status.detail : ""},
+          {"last_call", status.last_call}, {"control_token", status.sr_token},
+          {"render", {status.size.render_width, status.size.render_height}},
+          {"output", {status.size.output_width, status.size.output_height}}});
+      const auto& work = item.work;
+      active.back()["present_work"] = {
+          {"sdk_physical", work.sdk_physical}, {"sdk_base", work.sdk_base}, {"selected", work.selected},
+          {"guides", work.guides}, {"written", work.written}, {"accepted", work.accepted}};
+      const auto& reader = work.nr_reader;
+      auto& decision = active.back()["present_work"]["nr_reader"];
+      if (reader.reason) {
+        decision = {{"sequence", reader.sequence}, {"same_sequence", reader.sequence == item.sequence},
+                    {"reason", reader.reason}, {"candidate", reader.candidate}, {"sr_sequence", reader.sr_sequence},
+                    {"in_window", reader.in_window}, {"single_sr", reader.single_sr}, {"reader", reader.reader},
+                    {"forwarded", reader.forwarded}, {"same_queue", reader.same_queue}, {"game_waited", reader.game_waited},
+                    {"writes", reader.writes}, {"submitted_writes", reader.submitted_writes},
+                    {"sdk_frame", reader.sdk_frame}, {"ordered_capture", reader.ordered_capture},
+                    {"ordered_scene", reader.ordered_scene}, {"sdk_snapshot", reader.sdk_snapshot},
+                    {"single_view_submit", reader.single_view_submit},
+                    {"selected", reader.selected}, {"picked", reader.picked}};
+      }
+      const auto& audit = work.depth;
+      auto& depth = active.back()["ordinary_depth"];
+      depth = {{"attempts", audit.attempts}, {"admitted", audit.admitted}, {"active", audit.active},
+               {"armed", audit.armed}, {"confirmed", audit.confirmed}, {"owner", item.depth_owner},
+               {"pause", item.depth_pause}, {"misses", item.depth_misses}, {"last_unarmed", nullptr}};
+      const auto impact = [](const auto& reason) -> Json {
+        return {{"indirect", reason.indirect ? Json(reason.indirect) : Json(nullptr)},
+                {"foreign_unproven", reason.foreign_unproven}};
+      };
+      const auto& armed = audit.last_armed;
+      if (armed.frame.sequence) {
+        depth["last_armed"] = {{"epoch", armed.frame.epoch}, {"sequence", armed.frame.sequence},
+            {"rtvs", armed.rtvs}, {"unmatched_size", armed.unmatched_size}, {"paired_clears", armed.paired_clears},
+            {"draws", armed.draws}, {"qualified", armed.qualified},
+            {"first_draw_reject", armed.first_draw_reject ? armed.first_draw_reject : ""},
+            {"closed", armed.closed}, {"invalid", armed.invalid}, {"transitioned", armed.transitioned},
+            {"direct", armed.direct}, {"copied", armed.copied}, {"producer", armed.producer},
+            {"submitted", armed.submitted}, {"after_submit", armed.after_submit}, {"foreign", armed.foreign},
+            {"invalid_window", armed.invalid_window}, {"seal", armed.seal}, {"registered", armed.registered},
+            {"forwarded", armed.forwarded}, {"confirmed", armed.confirmed}};
+        auto& result = depth["last_armed"];
+        result["impact"] = impact(armed.impact);
+        result["borrowed"] = armed.borrowed;
+        result["tail"] = {{"draws", armed.tail_draws}, {"directions", armed.tail_directions},
+                          {"written", armed.tail_written}, {"foreign_depth", armed.foreign_depth}};
+        if (armed.tail_state) result["tail"]["state"] = static_cast<uint32_t>(*armed.tail_state);
+        if (armed.impact.indirect) result["same_surface"] = armed.same_surface;
+        const auto& submitted = armed.queue;
+        const auto& events = submitted.events;
+        result["queue"] = {{"lists", submitted.lists}, {"unobserved", submitted.unobserved},
+            {"last_lists", submitted.last_lists}, {"clears", events.clears}, {"draws", events.draws},
+            {"color", events.color}, {"backbuffer", events.backbuffer}, {"transitions", events.transitions}};
+        if (events.clears) result["queue"]["last_clear"] = events.last_clear;
+        if (events.transitions) {
+          result["queue"]["last_after"] = events.last_after;
+          result["queue"]["last_flags"] = events.last_flags;
+        }
+      }
+      if (audit.last_unarmed_sequence) {
+        depth["last_unarmed"] = {{"sequence", audit.last_unarmed_sequence}, {"epoch", audit.last_unarmed_epoch},
+                                 {"status", audit.status}, {"surfaces", audit.surfaces}, {"matched", audit.matched},
+                                 {"selected", audit.selected}, {"hooks", audit.hooks}};
+        const auto& lists = audit.native_lists;
+        depth["last_unarmed"]["impact"] = impact(lists.impact);
+        depth["last_unarmed"]["submission"] = {
+            {"first_failure", lists.first_failure ? lists.first_failure : ""},
+            {"host_flush", audit.host_flush}, {"dxgi_calls", audit.dxgi_calls}, {"ignored_dxgi", lists.ignored_dxgi},
+            {"known", lists.known}, {"unmapped", lists.unmapped}, {"open", lists.open}, {"wrong_device", lists.wrong_device},
+            {"incomplete", lists.incomplete}, {"unordered", lists.unordered}, {"depth_draws", lists.draws},
+            {"list_budget", audit.list_budget}, {"surface_budget", audit.surface_budget}};
+        const auto site = [](const auto& observed) -> Json {
+          if (!observed.call) return nullptr;
+          return {{"call", observed.call}, {"count", observed.count}, {"dxgi", observed.dxgi},
+                  {"same_thread", observed.same_thread}, {"pending", observed.pending},
+                  {"single", observed.single}, {"host", observed.host}};
+        };
+        auto& submission = depth["last_unarmed"]["submission"];
+        submission["first_unmapped"] = site(lists.first_unmapped);
+        if (lists.first_unmapped.call) submission["first_unmapped"]["index"] = lists.first_unmapped.index;
+        submission["turn_end"] = site(lists.turn_end);
+        if (lists.turn_end.call) submission["turn_end"]["neutral"] = lists.turn_end.neutral;
+        if (lists.views[0].layout.width) {
+          auto& views = depth["last_unarmed"]["depth_views"];
+          views["scope"] = audit.matched ? "matched" : "observed";
+          for (const auto& sample : lists.views) {
+            const auto& layout = sample.layout;
+            if (!layout.width) continue;
+            const auto& vp = sample.viewport;
+            Json view{{"format", layout.format}, {"resource_format", layout.resource_format},
+                      {"allocation", {layout.width, layout.height}}, {"viewport", {vp.x, vp.y, vp.width, vp.height}}};
+            if (sample.states) view["draw_states"] = sample.states;
+            views["samples"].push_back(std::move(view));
+          }
+          if (audit.matched == 2) views["same_resource"] = lists.same_resource;
+        }
+      }
+      const auto& link = item.confirmed;
+      const auto& observed = link.observation;
+      if (link.sequence) {
+        active.back()["last_confirmed"] = {
+            {"sequence", link.sequence}, {"returned_ns", observed.returned_ns},
+            {"proof", link.proof == NativeOutputProof12::OUTPUT ? "output"
+                : link.proof == NativeOutputProof12::FRAME_TAG ? "frame_tag"
+                : link.proof == NativeOutputProof12::FRAME_GENERATION ? "fg_view" : "present_start"},
+            {"native_token", observed.sr_token}, {"rr_generation", observed.rr_generation},
+            {"render", {observed.size.render_width, observed.size.render_height}},
+            {"output", {observed.size.output_width, observed.size.output_height}},
+            {"size_valid", observed.size.Valid()}};
+      }
+    }
+    const auto& view = fg::native_options::internal::view_diagnostics;
+    const auto marker = fg::native_options::frame_source::Snapshot();
+    return {{"sampled_ns", sampled_ns}, {"windows", std::move(active)},
+        {"links", {{"candidates", native.link_candidates}, {"queued", native.link_queued},
+                   {"unmatched", native.link_unmatched}, {"no_scope", native.link_no_scope},
+                   {"no_output", native.link_no_output}, {"status_changed", native.link_status_changed},
+                   {"outer_failed", native.link_outer_failed}, {"conflicts", native.link_conflicts},
+                   {"expired", native.link_expired}, {"no_view", native.link_no_view},
+                   {"no_frame", native.link_no_frame}, {"wrong_frame", native.link_wrong_frame},
+                   {"output", native.link_direct}, {"frame_tag", native.link_tag},
+                   {"marker_available", native.link_marker_seen}, {"marker_same_frame", native.link_marker_same},
+                   {"present_start", native.link_marker},
+                   {"missing_viewport", native.link_no_viewport}, {"zero_binding", native.link_zero},
+                   {"unbound_view", native.link_unbound}, {"other_owner", native.link_other_owner},
+                   {"binding_changed", native.link_rebound}, {"preserved", native.link_preserved},
+                   {"fg_view", native.link_fg}, {"late", native.link_late}, {"receipt_mismatch", native.link_stale_view},
+                   {"sdk", {{"hooks", fg::native_options::FrameHookFacts()}, {"calls", view.sdk.load()},
+                            {"registered", view.registered.load()}, {"backbuffer", view.buffer.load()},
+                            {"owner_bb", view.owner_bb.load()}, {"unbound", view.unbound.load()},
+                            {"invalid", view.invalid.load()}, {"changed", view.changed.load()},
+                            {"unbound_marker_bb", view.unbound_marker_bb.load()},
+                            {"binding", view.binding.load()}, {"marker", view.marker.load()},
+                            {"tag", view.tag.load()}, {"conflict", view.conflict.load()},
+                            {"marker_epoch", marker.marker_epoch}, {"marker_reason", marker.marker_reason ? marker.marker_reason : ""}}},
+                   {"tags", {{"backbuffer", view.bb.load()}, {"extent_only", view.extent.load()},
+                             {"clear", view.clear.load()}, {"unregistered", view.unregistered.load()},
+                             {"bound", view.bound.load()}, {"framed", view.framed.load()},
+                             {"scaling", view.scaling.load()}, {"scaling_framed", view.scaling_framed.load()},
+                             {"scaling_valid", view.scaling_valid.load()}, {"scaling_owner", view.scaling_owner.load()},
+                             {"hudless", view.hudless.load()}, {"hudless_framed", view.hudless_framed.load()},
+                             {"hudless_valid", view.hudless_valid.load()}, {"hudless_owner", view.hudless_owner.load()}}},
+                   {"fg", {{"ngx", view.ngx_fg.load()}, {"ngx_bb", view.ngx_bb.load()},
+                           {"ngx_input", view.ngx_input.load()}, {"ngx_owner", view.ngx_owner.load()},
+                           {"ngx_ok", view.ngx_ok.load()}, {"ngx_replaced", view.ngx_replaced.load()},
+                           {"ngx_receipt", view.ngx_receipt.load()}, {"ngx_known", view.ngx_known.load()},
+                           {"ngx_zero", view.ngx_zero.load()}, {"ngx_original_bb", view.ngx_original_bb.load()},
+                           {"public", view.fg.load()}, {"viewport", view.fg_view.load()},
+                           {"inner", view.fg_inner.load()}, {"direct", view.fg_direct.load()},
+                           {"published", view.fg_published.load()}}}}},
+        {"sl", {{"sr_rr_calls", intercepted_streamline_dlss_evaluations.load()},
+                {"rr_ok", sl_rr_ok.load()}, {"rr_failed", sl_rr_failed.load()}, {"rr_inner_seen", sl_rr_inner.load()},
+                {"tag_calls", intercepted_streamline_tag_calls.load()}, {"sr_ok", sl_sr_ok.load()},
+                {"viewport", sl_sr_viewport.load()}, {"inner_seen", sl_sr_inner.load()},
+                {"framed_match", sl_sr_framed_match.load()}, {"legacy_match", sl_sr_legacy_match.load()},
+                {"public_veto_attempts", sl_sr_public_veto.load()}}},
+        {"ngx", {{"successes", native.successes}, {"failures", native.failures}, {"no_token", native.no_token},
+                 {"rr_successes", native.rr_successes}, {"last_token", native.last_token},
+                 {"last_success_ns", native.last_success_ns}}},
+        {"rr", {{"generation", native.rr_generation}, {"last_success_ns", native.rr_last_ns},
+                {"failures", native.rr_failures}, {"routed", native.rr_routed},
+                {"exact", native.rr_exact}, {"device_only", native.rr_device_only}, {"size_valid", native.rr_size.Valid()},
+                {"render", {native.rr_size.render_width, native.rr_size.render_height}},
+                {"declared_output", {native.rr_size.output_width, native.rr_size.output_height}}}},
+        {"route", {{"routed", native.routed}, {"missing_device", native.missing_device},
+                   {"missing_color", native.missing_color}, {"ambiguous", native.ambiguous},
+                   {"backbuffer", native.backbuffer}, {"local_pair", native.local_pair},
+                   {"source_map", native.source_map}, {"device_only", native.device_only}}}};
+  }
+};
+
+// Only the control pipe worker calls this command. It owns the path and
+// writes CPU copies. Immediate-context work stays in the DX11 callbacks.
+inline Json SceneCapture(const Json& request) {
+  namespace capture = scene_feed::dx11;
+  static std::filesystem::path directory;
+  const auto id = request.value("id", std::string{});
+  if (id.empty() || id.size() > 96 || !std::ranges::all_of(id, [](unsigned char ch) {
+        return std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.';
+      })) return {{"ok", false}, {"reason", "invalid_request_id"}};
+  const auto action = request.value("action", Json(nullptr));
+  bool accepted = false;
+  Json result;
+  constexpr std::array<std::string_view, 3> comparisons{"auto", "estimated", "native"};
+  if (action == "census_arm" || action == "census_status" || action == "census_cancel") {
+    static std::filesystem::path census_directory;
+    if (action == "census_arm") {
+      if (!scene_feed::Enabled()) return {{"ok", false}, {"reason", "scene_feed_disabled"}};
+      const auto path = request.find("output_directory");
+      const auto frames = request.value("frames", Json(3u));
+      if (path != request.end() && path->is_string() && frames.is_number_unsigned() && frames <= 48u
+          && !scene_capture_active.load(std::memory_order_acquire)) {
+        const auto& utf8 = path->get_ref<const std::string&>();
+        std::filesystem::path resolved;
+        std::error_code ec;
+        if (screenshot::ResolveCaptureParent(std::filesystem::path(std::u8string(utf8.begin(), utf8.end())), &resolved)
+            && std::filesystem::is_empty(resolved, ec) && !ec && dev_census::Arm(frames.get<uint32_t>())) {
+          census_directory = std::move(resolved);
+          accepted = true;
+        }
+      }
+    } else if (action == "census_cancel") {
+      dev_census::Cancel();
+      census_directory.clear();
+      accepted = true;
+    } else {
+      std::filesystem::path resolved;
+      accepted = census_directory.empty() || (screenshot::ResolveCaptureParent(census_directory, &resolved)
+          && resolved == census_directory && dev_census::Save(census_directory));
+    }
+    result = dev_census::Status();
+  } else if (action == "layer_pixels" || action == "layer_cancel") {
+    namespace timing = temporal_backend::xefg_stage_timing;
+    uint32_t origin = timing::NO_LAYER_REQUEST;
+    if (action == "layer_pixels") {
+      const auto left = request.value("left", Json(nullptr));
+      const auto top = request.value("top", Json(nullptr));
+      constexpr auto limit = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION - timing::LAYER_SIDE;
+      if (!left.is_number_unsigned() || left > limit || !top.is_number_unsigned() || top > limit) {
+        return {{"ok", false}, {"reason", "invalid_layer_region"}};
+      }
+      origin = left.get<uint32_t>() | (top.get<uint32_t>() << 16);
+    }
+    timing::requested_layer_pixel.store(origin, std::memory_order_relaxed);
+    timing::requested_candidate_pixel.store(origin, std::memory_order_relaxed);
+    result["armed"] = origin != timing::NO_LAYER_REQUEST;
+    accepted = true;
+  } else if (action == "compare") {
+    const auto source = request.find("source");
+    if (source == request.end() || !source->is_string()) return {{"ok", false}, {"reason", "invalid_comparison"}};
+    const auto match = std::ranges::find(comparisons, source->get_ref<const std::string&>());
+    if (match == comparisons.end()) return {{"ok", false}, {"reason", "invalid_comparison"}};
+    scene_motion_comparison.store(static_cast<uint32_t>(match - comparisons.begin()), std::memory_order_release);
+    result["comparison"] = *match;
+    accepted = true;
+  } else if (action == "read") {
+    decltype(scene_feed::diagnostics.outputs) outputs{};
+    const auto read_outputs = [&] {
+      const std::shared_lock lock(scene_feed::diagnostics.mutex);
+      outputs = scene_feed::diagnostics.outputs;
+    };
+    result = {{"outputs", Json::array()}, {"schema", "scene-feed/1"}, {"version", kAddonVersion},
+              {"comparison", comparisons.at(scene_motion_comparison.load(std::memory_order_acquire))},
+              {"discovery_generation", scene_feed::Generation()},
+              {"fg_input", {{"request", static_cast<uint32_t>(fg::input::route.Requested())},
+                            {"selected", static_cast<uint32_t>(fg::input::route.Adopted())}}}};
+    // A rule looked up by this process is not proof of use on this frame.
+    // Serialize only on the DEV pipe worker, separately from output receipts.
+    const auto rules = scene_feed::database::SharedSnapshot();
+    auto& database = result["database"];
+    database = {{"ready", scene_feed::database::Ready()}, {"game_id", rules->game_id},
+                {"api", rules->api}, {"route", rules->route}, {"data_version", rules->data_version},
+                {"pending_version", rules->pending_version}, {"save_error", rules->save_error},
+                {"update_failed", rules->update_failed}, {"fields", Json::array()}};
+    for (const auto& field : rules->fields) {
+      database["fields"].push_back({{"field", field.field}, {"method", field.method},
+                                    {"route", field.route}, {"layout", field.layout}, {"state", field.state},
+                                    {"source", field.source}, {"score", field.score}, {"missing", field.missing}});
+    }
+    const auto& counts = scene_feed::refinements;
+    result["refinements"] = {
+        {"picture_layer_requests", counts.picture_requests.load(std::memory_order_relaxed)},
+        {"picture_layer_bindings", counts.layered_bindings.load(std::memory_order_relaxed)},
+        {"masked_motion_submissions", counts.masked_submissions.load(std::memory_order_relaxed)},
+        {"masked_motion_compositions", counts.masked_compositions.load(std::memory_order_relaxed)},
+        {"hudless_submissions", counts.hudless_submissions.load(std::memory_order_relaxed)},
+        {"standing_hudless_submissions", counts.standing_submissions.load(std::memory_order_relaxed)}};
+    // These controls only read atomic settings. Keep requested values separate
+    // from the delivered inputs and from the live FG owner's route.
+    for (const auto* setting : {&kSetHookPoint, &kSetStackPasses, &kSetPassStage[0], &kSetPassStage[1], &kSetPassStage[2],
+                                 &kSetSceneFeed, &kSetScenePictureLayers, &kSetSceneInterfaceStands,
+                                 &kSetMotionEstimator, &kSetUnifiedDlssSr, &kSetDlssSrMode,
+                                 &kSetIndependentFg, &kSetFgInput,
+                                 &kSetIndependentDxgiBackend, &kSetDlssMfgModel}) {
+      result["requested"][setting->key] = preset_ui::ReadSetting(setting->key);
+    }
+    // Process-wide last SDK acceptance per D3D stage. Do not attribute it to
+    // any swapchain or turn it into a GPU, delivery or display receipt.
+    struct BridgeSnapshot {
+      BridgeNrHistory history;
+      decltype(bridge_cpu_timing) cpu;
+      uint64_t waits, wait_ns, failures;
+    } bridge_snapshot{};
+    NativeSrSnapshot12 native_sr;
+    decltype(NrPassDiagnosticEpochs()) pass_epochs{};
+    const auto stages = [&]() -> std::optional<decltype(stage_telemetry)> {
+      // Only this DEV pipe worker waits. A double NR pass can occupy most
+      // of a frame. Never wait on the renderer or synthesize an old snapshot.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+      do {
+        RuntimeTryLock lock(runtime_mutex);
+        if (lock.owns_lock()) {
+          // Capture the scene plan together with the private reader and SDK receipts.
+          read_outputs();
+          native_sr.ReadLocked();
+          pass_epochs = NrPassDiagnosticEpochs();
+          bridge_snapshot = {bridge_nr_history, bridge_cpu_timing, bridge_completion_waits,
+                             bridge_completion_wait_ns, bridge_completion_failures};
+          return stage_telemetry;
+        }
+        Sleep(1);
+      } while (std::chrono::steady_clock::now() < deadline);
+      return {};
+    }();
+    if (!stages) read_outputs();
+    const auto now = SteadyNowNs();
+    result["nr_stages"] = nullptr;
+    result["nr_dx11_bridge"] = nullptr;
+    if (stages) {
+      const auto& history = bridge_snapshot.history;
+      Json recent = Json::array();
+      const auto retained = std::min<uint64_t>(history.count, history.recent.size());
+      for (uint64_t index = history.count - retained; index < history.count; ++index) {
+        const auto& create = history.recent[index % history.recent.size()];
+        recent.push_back({
+            {"sequence", index + 1}, {"stage", stage_plan::Name(create.stage)}, {"pass", create.pass},
+            {"source_generation", create.source_generation}, {"sr_token", create.sr_token},
+            {"configuration", create.configuration}, {"layout", create.layout},
+            {"started_ns", create.started_ns}, {"duration_ns", create.duration_ns},
+            {"extent", create.extent}, {"flags", create.flags}, {"hdr_mode", create.hdr_mode}, {"preset", create.preset},
+            {"created", create.created}, {"core", create.core}, {"result", create.result}, {"retry", create.retry},
+            {"first_resolution", create.first_resolution}, {"rebuild_existing", create.existing_model},
+            {"dimensions", create.dimensions}, {"configuration_changed", create.configuration_changed},
+            {"hdr_changed", create.hdr_changed}, {"flags_changed", create.flags_changed},
+            {"new_surfaces", create.new_surfaces}, {"new_workset", create.new_workset},
+            {"recycled_workset", create.recycled_workset}, {"issued", create.issued},
+            {"waited", create.waited}, {"wait_ns", create.wait_ns}});
+      }
+      const auto timing = [](const BridgeCpuTiming& cpu) {
+        return Json{{"samples", cpu.samples}, {"input_ns", cpu.input_ns}, {"submit_ns", cpu.submit_ns},
+                    {"completion_ns", cpu.completion_ns}, {"return_ns", cpu.return_ns}};
+      };
+      result["nr_dx11_bridge"] = {
+          {"count", history.count}, {"recent", std::move(recent)},
+          {"waits", bridge_snapshot.waits}, {"wait_ns", bridge_snapshot.wait_ns}, {"failures", bridge_snapshot.failures},
+          {"render", timing(bridge_snapshot.cpu[1])}, {"upscaled_or_present", timing(bridge_snapshot.cpu[0])}};
+      for (size_t index = 0; index < stages->size(); ++index) {
+        const auto& stats = (*stages)[index];
+        const auto& last = stats.last_evaluate;
+        Json passes = Json::array();
+        for (size_t pass = 0; pass < stats.pass_evaluations.size(); ++pass) {
+          const auto& observed = stats.pass_evaluations[pass];
+          Json row{{"pass", pass + 1}, {"accepted", observed.accepted}};
+          // An edit reuse, partial stack or skipped group has no new Evaluate for the missing Pass.
+          if (observed.sequence && observed.group == stats.groups && observed.epochs == pass_epochs
+              && !last.source_released && observed.source_generation == last.source_generation) {
+            row.update({{"sequence", observed.sequence}, {"observed_ns", observed.observed_ns},
+                        {"succeeded", observed.succeeded}, {"guides_accepted", observed.scene.usable}});
+            if (observed.scene.usable) {
+              row["motion"] = scene_feed::Name(observed.scene.motion);
+              row["depth"] = scene_feed::Name(observed.scene.depth);
+            }
+          }
+          passes.push_back(std::move(row));
+        }
+        result["nr_stages"][stage_plan::Name(static_cast<stage_plan::Stage>(index))] = {
+            {"group", stats.groups}, {"source_generation", last.source_generation}, {"passes", std::move(passes)},
+            {"accepted", stats.accepted}, {"sequence", last.sequence}, {"observed_ns", last.observed_ns},
+            {"released", last.source_released}, {"guides_accepted", last.scene.usable},
+            {"motion", scene_feed::Name(last.scene.motion)}, {"depth", scene_feed::Name(last.scene.depth)},
+            {"reset", last.reset_sent}, {"pass", last.sequence ? Json(last.pass + 1) : Json(nullptr)}};
+      }
+    }
+    const auto pass = sr::scene_dx11::Snapshot();
+    result["dx11"] = {{"matches", pass.matches}, {"decoded", pass.decoded}, {"ambiguous", pass.ambiguous},
+                      {"attempts", pass.attempts}, {"bypassed", pass.bypassed}, {"failed", pass.failed},
+                      {"commits", pass.commits}, {"undelivered", pass.undelivered},
+                      {"conditional", pass.conditional}, {"original", pass.original}, {"invalid_receipts", pass.invalid_receipts},
+                      {"write_rejected", pass.write_rejected}, {"stale_generation", pass.stale_generation},
+                      {"last_write_failure", scene_feed::dx11::ue4::WriteFailureName(pass.last_write_failure)},
+                      {"last_epoch", pass.last_epoch}, {"last_sequence", pass.last_sequence},
+                      {"render_width", pass.render_width}, {"render_height", pass.render_height},
+                      {"output_width", pass.output_width}, {"output_height", pass.output_height},
+                      {"upscaled_commits", pass.upscaled_commits},
+                      {"cpu_us", {{"decode", pass.decode_us}, {"gate", pass.gate_us},
+                                  {"evaluate", pass.evaluate_us}, {"write", pass.write_us}}},
+                      {"constants", scene_feed::dx11::ConstantStatus()}};
+    const auto& phase = pass.ue4_phase;
+    result["dx11"]["ue4_phase"] = {
+        {"checks", phase.checks}, {"prepare_failed", phase.prepare_failed}, {"not_queued", phase.not_queued},
+        {"pending", phase.pending}, {"failed", phase.failed}, {"invalid_view", phase.invalid_view},
+        {"mismatch", phase.mismatch}, {"verified", phase.verified}};
+    const auto& engine = pass.engine;
+    result["dx11"]["engine"] = {
+        {"id", scene_feed::engine::Name(engine.id)}, {"family", scene_feed::engine::FamilyName(engine.family)},
+        {"confidence", scene_feed::engine::ConfidenceName(engine.confidence)},
+        {"strong", engine.strong}, {"weak", engine.weak}, {"competing", engine.ambiguous},
+        {"major", engine.major}, {"minor", engine.minor}, {"modules_complete", engine.modules_complete},
+        {"matches", pass.engine_matches}, {"decoded", pass.engine_decodes}};
+    // Process-wide observation counters. Actual per-consumer bindings are
+    // recorded separately for each application output and source sequence.
+    namespace depth12 = scene_feed::dx12::depth_diagnostics;
+    result["dx12"]["sr"] = stages ? native_sr.Report() : Json(nullptr);
+    namespace fsr2 = embedded_fsr2::diagnostics;
+    result["dx12"]["embedded_fsr2"] = {
+        {"layouts", fsr2::layouts.load(std::memory_order_relaxed)}, {"listed", fsr2::listed.load(std::memory_order_relaxed)},
+        {"owned", fsr2::owned.load(std::memory_order_relaxed)}, {"armed", fsr2::armed.load(std::memory_order_relaxed)},
+        {"eligible", fsr2::eligible.load(std::memory_order_relaxed)}, {"shadows", fsr2::shadows.load(std::memory_order_relaxed)},
+        {"rooted", fsr2::rooted.load(std::memory_order_relaxed)}, {"heaps", fsr2::heaps.load(std::memory_order_relaxed)},
+        {"reflected", fsr2::reflected.load(std::memory_order_relaxed)}, {"input_views", fsr2::input_views.load(std::memory_order_relaxed)},
+        {"dispatches", fsr2::dispatches.load(std::memory_order_relaxed)}, {"bindings", fsr2::bindings.load(std::memory_order_relaxed)},
+        {"pyramids", fsr2::pyramids.load(std::memory_order_relaxed)}, {"inputs", fsr2::inputs.load(std::memory_order_relaxed)},
+        {"accumulations", fsr2::accumulations.load(std::memory_order_relaxed)},
+        {"readable_buffers", fsr2::readable.load(std::memory_order_relaxed)},
+        {"constants", fsr2::constants.load(std::memory_order_relaxed)}, {"matches", fsr2::matches.load(std::memory_order_relaxed)},
+        {"recorded_replacements", fsr2::replacements.load(std::memory_order_relaxed)}};
+    result["dx12"]["scene_depth"] = {
+        {"armed", depth12::armed.load(std::memory_order_relaxed)}, {"closed", depth12::closed.load(std::memory_order_relaxed)},
+        {"registered", depth12::registered.load(std::memory_order_relaxed)}, {"reused", depth12::reused.load(std::memory_order_relaxed)},
+        {"forwarded", depth12::forwarded.load(std::memory_order_relaxed)},
+        {"rejected_pending", depth12::rejected_pending.load(std::memory_order_relaxed)},
+        {"rejected_content", depth12::rejected_content.load(std::memory_order_relaxed)},
+        {"confirmed", depth12::confirmed.load(std::memory_order_relaxed)}, {"delivered", depth12::delivered.load(std::memory_order_relaxed)}};
+    result["dx11"]["graph"] = scene_feed::dx11::GraphStatus();
+    result["dx11"]["audit"] = {
+        {"active", pass.audit_active}, {"observations", pass.audited}, {"depth_frames", pass.depth_deliveries}};
+    result["dx11"]["unity_camera"] = {{"events", pass.unity_events}, {"fields", pass.unity_fields},
+                                      {"attempts", pass.unity_attempts}, {"commits", pass.unity_commits}};
+    if (pass.audit_active) {
+      result["dx11"]["audit"].update({
+          {"state", ::scene_feed::live_policy::AuditStateName(pass.audit_state)},
+          {"pairs", pass.audit_pairs}, {"skipped", pass.audit_skipped}, {"ratio", pass.audit_ratio},
+          {"flip_known", pass.flip_known}, {"partial_motion", pass.partial_motion},
+          {"depth_direction_known", pass.depth_direction_known}, {"camera_frames", pass.camera_frames},
+          {"depth_orientation_known", pass.depth_orientation_known}, {"depth_flipped", pass.depth_flipped},
+          {"watch_windows", pass.watch_windows}, {"motion_losses", pass.motion_losses},
+          {"jitter_candidates", pass.jitter_candidates}, {"jitter_period", pass.jitter_period},
+          {"phase_known", pass.phase_known}, {"camera_pair", pass.camera_pair},
+          {"motion_convention_known", pass.convention_known}, {"convention_votes", pass.convention_votes},
+          {"raw_includes_jitter", pass.raw_includes_jitter},
+          {"motion_checks", pass.motion_checks}, {"motion_receipts", pass.motion_receipts},
+          {"motion_deliveries", pass.motion_deliveries}});
+      if (pass.native_pixels || pass.reconstructed_pixels || pass.unknown_pixels) {
+        result["dx11"]["audit"]["coverage"] = {
+            {"game", pass.native_pixels}, {"reconstructed", pass.reconstructed_pixels}, {"unknown", pass.unknown_pixels}};
+      }
+    }
+    result["dx11"]["sr_changes"] = SrChangesDx11(sr::internal::ReadChangesDx11());
+    for (const auto& slot : outputs) {
+      if (!slot.frame.output) continue;
+      const auto& plan = slot.plan;
+      Json consumers = Json::object();
+      constexpr auto& names = scene_feed::CONSUMER_NAMES;
+      for (size_t i = 0; i < names.size(); ++i) {
+        const auto& receipt = slot.consumers[i];
+        consumers[names[i]] = {{"sequence", receipt.sequence}, {"count", receipt.count},
+            {"recent", slot.Recent(static_cast<scene_feed::Consumer>(i), now)},
+            {"motion", scene_feed::Name(receipt.motion)}, {"depth", scene_feed::Name(receipt.depth)}};
+      }
+      if (slot.rejected_input.Valid() && slot.LatestGameTaa() && slot.Recent(scene_feed::Consumer::GAME_TAA, now)) {
+        auto& original = consumers["game_taa"];
+        original["reason"] = "render_size_mismatch";
+        original["render"] = {slot.rejected_input.render_width, slot.rejected_input.render_height};
+        original["output"] = {slot.rejected_input.output_width, slot.rejected_input.output_height};
+      }
+      if (slot.sr_size.Valid() && slot.Recent(scene_feed::Consumer::SR, now)
+          && !(slot.LatestGameTaa() && slot.Recent(scene_feed::Consumer::GAME_TAA, now))) {
+        auto& sr_read = consumers["sr"];
+        sr_read["stage"] = plan.demand.sr_at_present ? "present" : "pre_postprocess";
+        sr_read["render"] = {slot.sr_size.render_width, slot.sr_size.render_height};
+        sr_read["output"] = {slot.sr_size.output_width, slot.sr_size.output_height};
+      }
+      result["outputs"].push_back({{"generation", slot.frame.output.generation}, {"epoch", slot.epoch},
+          {"sequence", slot.frame.source.sequence}, {"observed_ns", slot.observed_ns},
+          {"width", slot.frame.region.width}, {"height", slot.frame.region.height},
+          {"availability", scene_feed::Name(scene_feed::AvailabilityAt(slot, now))}, {"motion_available", plan.evidence.motion},
+          {"depth_available", plan.evidence.depth}, {"jitter", plan.evidence.jitter},
+          {"exact_view", plan.evidence.exact_view}, {"reliable_pair", plan.reliable_pair},
+          {"native_motion", plan.native_motion}, {"native_depth", plan.native_depth},
+          {"reconstructed_motion", plan.reconstructed_motion},
+          {"motion_source", scene_feed::Name(plan.evidence.motion ? plan.evidence.motion_source : scene_feed::Source::NONE)},
+          {"depth_source", scene_feed::Name(plan.evidence.depth ? plan.evidence.depth_source : scene_feed::Source::NONE)},
+          {"estimate_motion", plan.estimate_motion}, {"forced_flow", plan.forced_flow},
+          {"demand", {{"nr", plan.demand.nr}, {"sr", plan.demand.sr}, {"fg", plan.demand.fg},
+                      {"allow_estimation", plan.demand.allow_estimation},
+                      {"prefer_estimated_motion", plan.demand.prefer_estimated_motion},
+                      {"sr_at_present", plan.demand.sr_at_present},
+                      {"sr_requires_flow", plan.demand.sr && plan.demand.sr_at_present && plan.estimate_motion}}},
+          {"consumers", std::move(consumers)}});
+    }
+    accepted = true;
+  } else {
+    if (action == "arm") {
+      if (!scene_feed::Enabled()) return {{"ok", false}, {"reason", "scene_feed_disabled"}};
+      const auto path = request.find("output_directory");
+      const auto frames = request.value("frames", Json(nullptr));
+      const auto shader = request.value("shader", Json(0u));
+      const auto width = request.value("crop_width", Json(1280u));
+      const auto height = request.value("crop_height", Json(720u));
+      if (path != request.end() && path->is_string() && frames.is_number_unsigned() && frames <= 32u
+          && shader.is_number_unsigned() && shader <= UINT32_MAX
+          && width.is_number_unsigned() && width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+          && height.is_number_unsigned() && height <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+        const auto& utf8 = path->get_ref<const std::string&>();
+        std::filesystem::path resolved;
+        std::error_code ec;
+        if (screenshot::ResolveCaptureParent(std::filesystem::path(std::u8string(utf8.begin(), utf8.end())), &resolved)
+            && std::filesystem::is_empty(resolved, ec) && !ec
+            && !dev_census::active.load(std::memory_order_acquire)
+            && capture::ArmCapture(frames.get<uint32_t>(), shader.get<uint32_t>(), width.get<uint32_t>(),
+                                   height.get<uint32_t>())) {
+          directory = std::move(resolved);
+          scene_capture_active.store(true, std::memory_order_release);
+          accepted = true;
+        }
+      }
+    } else if (action == "cancel") {
+      capture::CancelCapture();
+      directory.clear();
+      accepted = true;
+    } else if (action == "status") {
+      std::filesystem::path resolved;
+      accepted = directory.empty() || (screenshot::ResolveCaptureParent(directory, &resolved)
+          && resolved == directory && capture::SaveCapture(directory));
+    }
+    result = capture::CaptureStatus();
+    if (!result["armed"].get<bool>() && result["pending"] == 0) {
+      scene_capture_active.store(false, std::memory_order_release);
+    }
+  }
+  return {{"ok", accepted}, {"status", accepted ? "complete" : "rejected"},
+      {"reason", accepted ? "" : "invalid_or_unavailable_scene_capture"}, {"state", ProcessIdentityState()},
+      {"scene_feed", std::move(result)}};
+}
+
+inline bool IsolatedProfileStorage() {
+  namespace scope = dev_artifact_scope;
+  const auto& path = profile_ui::storage_path;
+  return scope::requested && scope::redirected_profiles && !scope::directory.empty()
+      && profile_ui::loaded && path.filename() == L"slots.json"
+      && path.parent_path().parent_path() == scope::directory / L"Profiles";
+}
+
+// Only expose fixed positions and transaction state. Names and storage diagnostics may contain private data.
+inline Json ProfileStatus() {
+  namespace profile = profile_ui;
+  const bool pending = profile::Busy() || profile::pending_action != profile::Action::NONE
+      || profile::first_install.pending || profile::Resetting() || FgConfigurationPending();
+  const bool failed = profile::save_failed || profile::reset.recovery_failed;
+  const bool saved = profile::loaded && profile::state.revision != 0 && !pending && !profile::dirty && !failed;
+  auto populated = Json::array();
+  auto modified = Json::array();
+  for (const auto& slot : profile::state.slots) {
+    populated.push_back(profile::loaded && slot.populated);
+    if (modified.size() < 3) modified.push_back(profile::loaded && profile::HasOverrides(slot));
+  }
+  const auto plan = RequestedStagePlan();
+  return {{"isolated", IsolatedProfileStorage()}, {"loaded", profile::loaded}, {"writable", profile::ResetWritable()},
+          {"active", profile::loaded && profile::active >= 0 ? Json(profile::active + 1) : Json(nullptr)},
+          {"populated", std::move(populated)}, {"modified", std::move(modified)},
+          {"pending", pending}, {"applying", profile::applying}, {"dirty", profile::dirty},
+          {"saved", saved}, {"save_failed", failed}, {"serial", profile::serial}, {"revision", profile::state.revision},
+          {"lite_requested", LiteAutomaticRequested()}, {"lite_effective", LiteAutomatic()},
+          {"lite_present_candidate", LitePresentCandidate()},
+          {"planned_stage", plan.valid && plan.pass_count ? Json(stage_plan::Name(plan.effective[0])) : Json(nullptr)}};
+}
+
+inline Json Execute(const Json& request, reshade::api::effect_runtime* frame_runtime = nullptr) {
   const auto id = request.find("id");
   if (!request.is_object() || id == request.end() || !id->is_string()
       || id->get_ref<const std::string&>().empty() || id->get_ref<const std::string&>().size() > 96
@@ -1080,7 +1874,11 @@ inline Json Execute(const Json& request) {
   const bool hdr_roi_operation = *operation == "hdr_roi_capture";
   const bool fg_observation_operation = *operation == "fg_execution_observation";
   const auto fg_observation_action = (fg_observation_operation ? request.value("action", Json(nullptr)) : Json(nullptr));
-  const bool compact_operation = marker_operation || sr_marker_operation || consumer_operation || benchmark_operation
+  if (*operation == "profile_slot" && request.size() == 3 && request.value("action", Json(nullptr)) == "status") {
+    return {{"id", *id}, {"ok", true}, {"status", "observed"}, {"state", ProcessIdentityState()}, {"profile", ProfileStatus()}};
+  }
+  const bool compact_operation = *operation == "profile_slot" || marker_operation || sr_marker_operation
+      || consumer_operation || benchmark_operation
       || handoff_capture_operation || hdr_roi_operation || fg_observation_operation || frayxel_roi_operation
 #if defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
       || xefg_operation
@@ -1191,6 +1989,7 @@ inline Json Execute(const Json& request) {
     }
     if (compact_operation) {
       response["state"] = ProcessIdentityState();
+      if (*operation == "profile_slot") response["profile"] = ProfileStatus();
     } else {
       response["state"] = Snapshot();
       if (response["state"].value("available", false)) {
@@ -1244,6 +2043,67 @@ inline Json Execute(const Json& request) {
   const bool configuration_busy = shutting_down.load() || slider_pending != nullptr || stage_edit::pending || resolution_edit::pending
       || stage_edit_request.setting != nullptr || !resolution_edit_request.empty() || profile_ui::Busy()
       || profile_ui::pending_action != profile_ui::Action::NONE || preset_ui::manager_geometry.was_open;
+  if (*operation == "profile_slot") {
+    namespace profile = profile_ui;
+    response["reason"] = "invalid_profile_request";
+    const auto slot = request.find("slot");
+    const auto action = request.value("action", Json(nullptr));
+    const bool restore = action == "restore";
+    const bool confirm = request.contains("confirm");
+    if ((!restore && action != "switch") || (confirm && !restore) || request.size() != (confirm ? 5 : 4)
+        || slot == request.end() || !slot->is_number_unsigned() || *slot < 1u || *slot > (restore ? 3u : 6u)) return finish();
+    if (!IsolatedProfileStorage()) {
+      response["reason"] = "profile_not_isolated";
+      return finish();
+    }
+    const int index = slot->get<int>() - 1;
+    const bool manager_busy = [] {
+      std::shared_lock lock(preset_ui::worker.mutex);
+      return preset_ui::worker.busy || preset_ui::worker.ready;
+    }();
+    if (configuration_busy || manager_busy || hud_overlay_open.load() || hotkey_capture_target.load() != 0
+        || FgConfigurationPending() || profile::dirty || profile::first_install.pending || profile::Resetting()
+        || profile::slot_task != profile::SlotTask::NONE || (profile::interaction_busy && profile::interaction_busy())) {
+      response["reason"] = "configuration_busy";
+      return finish();
+    }
+    if (!frame_runtime || !profile::ResetWritable() || profile::save_failed || profile::reset.recovery_failed) {
+      response["reason"] = "profile_unavailable";
+      return finish();
+    }
+    const auto& target = profile::state.slots[index];
+    if (!target.populated || (index >= 3 && target.snapshot.empty())) {
+      response["reason"] = "empty_slot";
+      return finish();
+    }
+    if (restore) {
+      if (!profile::HasOverrides(target)) {
+        response.update({{"ok", true}, {"status", "unchanged"}, {"reason", "official_defaults"}});
+        return finish();
+      }
+      // Mirror the player's destructive confirmation, bound to this Slot and its saved revision.
+      const Json changes{{"restore_official_slot", *slot}, {"serial", profile::serial}, {"revision", profile::state.revision}};
+      const auto identity = Identity();
+      if (!confirm) {
+        response.update({{"status", "confirmation_required"}, {"reason", "confirmation_required"},
+                         {"identity", identity}, {"changes", changes}});
+        return finish();
+      }
+      if (request["confirm"] != Json{{"identity", identity}, {"changes", changes}}) {
+        response["reason"] = "proposal_changed";
+        return finish();
+      }
+    }
+    const auto serial = profile::serial;
+    response["serial_before"] = serial;
+    response["revision_before"] = profile::state.revision;
+    const auto profile_action = restore ? profile::Action::RESTORE : profile::Action::SWITCH;
+    profile::Request(profile_action, index, frame_runtime);
+    const bool accepted = profile::applying || profile::pending_action == profile_action || profile::serial != serial;
+    response.update({{"ok", accepted}, {"status", accepted ? "accepted" : "rejected"},
+                     {"reason", accepted ? "profile_requested" : "profile_rejected"}});
+    return finish();
+  }
   if (frayxel_roi_operation) {
     response["reason"] = "invalid_frayxel_roi_request";
     const auto capture = request.find("capture_id"), x = request.find("x"), y = request.find("y");
@@ -1348,6 +2208,7 @@ inline Json Execute(const Json& request) {
           switch (source) {
             case sr::Source::FFX: return "FSR";
             case sr::Source::XESS: return "XeSS";
+            case sr::Source::TEMPORAL: return "Scene Feed";
             default: return "DLSS";
           }
         };
@@ -1434,6 +2295,7 @@ inline Json Execute(const Json& request) {
         for (const auto* setting : kDlssSrSettings) {
           response["settings"][setting->key] = preset_ui::ReadSetting(setting->key);
         }
+        response["settings"][kSetSceneFeed.key] = preset_ui::ReadSetting(kSetSceneFeed.key);
         const auto video = sr::video::Snapshot();
         response["video_sr"] = {
             {"state", video_capture::StateName(video.state)}, {"mode", static_cast<uint32_t>(video.mode)},
@@ -1444,15 +2306,24 @@ inline Json Execute(const Json& request) {
             {"deferred_wait", video.flow_deferred},
             {"before", video.before}, {"after", video.after}, {"accepted", video.accepted}};
         const auto present_sr = sr::video::SnapshotPresentSr();
+        const auto carrier_size = internal::video::ConfirmedCarrierSize(present_sr);
         response["present_sr"] = {
             {"state", video_capture::StateName(present_sr.state)},
+            {"carrier", {{"size_confirmed", carrier_size.Valid()},
+                         {"accepted_ns", present_sr.accepted_ns},
+                         {"window", present_sr.carrier.window},
+                         {"generation", present_sr.carrier.generation},
+                         {"display_epoch", present_sr.carrier.display_epoch},
+                         {"sequence", present_sr.carrier.sequence}}},
             {"input_width", present_sr.input_width}, {"input_height", present_sr.input_height},
             {"output_width", present_sr.output_width}, {"output_height", present_sr.output_height},
             {"quality", present_sr.level}, {"preset", present_sr.preset},
             {"motion", present_sr.sr_motion}, {"depth", present_sr.sr_depth}, {"reason", present_sr.reason},
             {"sdk_result", present_sr.sdk_result},
             {"guide_width", present_sr.guide_width}, {"guide_height", present_sr.guide_height},
-            {"before", present_sr.before}, {"after", present_sr.after}, {"accepted", present_sr.accepted}};
+            {"before", present_sr.before}, {"after", present_sr.after}, {"accepted", present_sr.accepted},
+            {"restored_ui", present_sr.restored_ui}, {"clean_layer_accepted", present_sr.clean_layer_accepted},
+            {"preparing", present_sr.preparing_sr}};
         const bool ngx_reported = status.active && status.ngx_preset > 0;
         response["sr"] = {
             {"token", status.token}, {"source", status.token == 0 ? "unknown" : source_name(status.source)},
@@ -1952,7 +2823,7 @@ inline Json Execute(const Json& request) {
     return finish();
   }
   if (key == kSetFullscreenMode.key) {
-    if (!value.is_number_integer() || (value != 0 && value != 1)) {
+    if (!value.is_number_integer() || value < 0 || value > bridge::FULLSCREEN_AUTO) {
       response["reason"] = "invalid_value";
       return finish();
     }
@@ -2068,6 +2939,10 @@ inline Json Execute(const Json& request) {
     applied = resolution_edit::Confirm();
     error = resolution_edit::error;
     resolution_edit::Cancel();
+  } else if (IsSceneSetting(key)) {
+    const float requested = value.is_boolean() ? static_cast<float>(value.get<bool>()) : value.get<float>();
+    if (!unchanged && CanChooseSetting(*setting, requested, &error)) setting->Commit(requested);
+    applied = preset_ui::ReadSetting(key) == value;
   } else if (is_foveated_toggle) {
     // The live switch uses its menu setter, not the preset compatibility filter.
     if (!unchanged) {

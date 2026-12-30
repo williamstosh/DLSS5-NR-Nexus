@@ -70,6 +70,7 @@ std::string base_path;
 unsigned frontend_clears = 0;
 void* dev_reset_probe = nullptr;
 void* dev_destroy_probe = nullptr;
+std::map<Event, void*> dev_census_callbacks;
 
 void Check(bool condition, const char* message) {
   if (condition) return;
@@ -124,6 +125,21 @@ HMODULE LoadAddon(const fs::path& path) {
     Check(std::count(reset.begin(), reset.end(), dev_reset_probe) == 1
               && std::count(destroy.begin(), destroy.end(), dev_destroy_probe) == 1,
         "expected one actual registration of each DEV probe callback");
+  }
+  const auto census = reinterpret_cast<void* (*)(Event)>(GetProcAddress(module, "FixtureDevCensusCallback"));
+  Check(census != nullptr, "fixture cannot identify SDK-owned DEV census callbacks");
+  dev_census_callbacks.clear();
+  for (const auto event : {Event::reset_command_list, Event::execute_secondary_command_list,
+      Event::begin_render_pass, Event::end_render_pass, Event::push_descriptors,
+      Event::dispatch, Event::destroy_swapchain}) {
+    auto* callback = census(event);
+    Check((callback == nullptr) == (dev_reset_probe == nullptr), "inconsistent DEV census identity");
+    if (callback != nullptr) {
+      const auto& callbacks = host.events.at(event);
+      Check(std::count(callbacks.begin(), callbacks.end(), callback) == 1,
+          "expected one actual registration of DEV census callback");
+      dev_census_callbacks.emplace(event, callback);
+    }
   }
   return module;
 }
@@ -197,7 +213,7 @@ std::string_view Transfer(const AddonApi& addon) {
 
 void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
   // The direct fullscreen observer attaches last, after the permanent NR,
-  // output and camera callbacks. Its lifecycle is independent of EnableHooks.
+  // output, camera and Scene Feed raster callbacks. Its lifecycle is independent of EnableHooks.
   struct FullscreenRegistration {
     Event event;
     const char* name;
@@ -206,12 +222,12 @@ void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
   };
   constexpr FullscreenRegistration fullscreen_events[] = {
       {Event::init_device, "init_device", 1, 0},
-      {Event::destroy_device, "destroy_device", 2, 1},
+      {Event::destroy_device, "destroy_device", 3, 1},
       {Event::create_swapchain, "create_swapchain", 0, 0},
       {Event::init_swapchain, "init_swapchain", 2, 0},
       {Event::set_fullscreen_state, "set_fullscreen_state", 0, 1},
       {Event::present, "present", 2, 0},
-      {Event::destroy_swapchain, "destroy_swapchain", 2, 0},
+      {Event::destroy_swapchain, "destroy_swapchain", 2, 1},
   };
   Check(host.fullscreen_callbacks.empty(), "previous fullscreen observers still tracked");
   for (const auto& registration : fullscreen_events) {
@@ -235,9 +251,34 @@ void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
           && host.events[Event::reshade_overlay].size() == 1
           && host.overlays.size() == 1,
       "expected the device, runtime, present and permanent host GUI callbacks");
+  // The two permanent Scene Feed observers are registered, but safe mode
+  // must not reach the native dispatch recording or replace the game pass.
+  struct DispatchDevice final : nr::test::vk::DeviceApiStubs {
+    explicit DispatchDevice(reshade::api::device_api type) : api(type) {}
+    reshade::api::device_api get_api() const override { return api; }
+    reshade::api::device_api api;
+  };
+  struct DispatchList final : nr::test::vk::CommandListApiStubs {
+    explicit DispatchList(reshade::api::device* value) : device(value) {}
+    reshade::api::device* get_device() override { return device; }
+    reshade::api::device* device;
+  };
   const auto dispatch = host.events.find(Event::dispatch);
-  Check(dispatch == host.events.end() || dispatch->second.empty(),
-      "safe mode registered a compute dispatch hook");
+  Check(dispatch != host.events.end() && dispatch->second.size() == 2 + dev_census_callbacks.count(Event::dispatch),
+      "expected permanent Scene Feed and optional DEV census dispatch observers in safe mode");
+  for (auto* callback : dispatch->second) {
+    Check(std::count(dispatch->second.begin(), dispatch->second.end(), callback) == 1,
+        "a permanent Scene Feed dispatch observer was registered twice");
+    const auto invoke = reinterpret_cast<reshade::addon_event_traits<Event::dispatch>::decl>(callback);
+    for (const auto api : {reshade::api::device_api::d3d11, reshade::api::device_api::d3d12}) {
+      DispatchDevice device(api);
+      DispatchList commands(&device);
+      // Only get_device/get_api are provided. Native-resource or recording
+      // access throws through the existing fixture stubs.
+      Check(!invoke(&commands, 8, 8, 1), "safe mode replaced a compute dispatch");
+    }
+  }
+  std::puts("safe mode: distinct Scene Feed and optional DEV census observers, no DX11/DX12 dispatch replacement or native access");
   uint64_t before = 0;
   Check(addon.read_callbacks(&before) == 0, "previous runtime still registered");
   const auto device_baseline = host.events;
@@ -296,16 +337,20 @@ extern "C" __declspec(dllexport) void ReShadeUnregisterAddon(void* module) {
   if (host.module != module) return;
   for (const auto event : VULKAN_DEVICE_EVENTS) {
     const auto callbacks = host.events.find(event);
-    // The common DEV recorder is owned by the SDK add-on registration.
-    // Camera and Vulkan listeners have private lifecycles and must be gone.
+    // Common DEV recorder and census callbacks are SDK registration-owned;
+    // all private camera and Vulkan listeners must already be gone.
+    std::vector<void*> expected;
     if (event == Event::reset_command_list && dev_reset_probe != nullptr) {
-      Check(callbacks != host.events.end() && callbacks->second.size() == 1
-                && callbacks->second.front() == dev_reset_probe,
-          "only the identified DEV recorder reset may remain before add-on unregister");
-    } else {
-      Check(callbacks == host.events.end() || callbacks->second.empty(),
-          "camera or Vulkan callbacks were not explicitly released before add-on unregister");
+      expected.push_back(dev_reset_probe);
     }
+    if (const auto census = dev_census_callbacks.find(event); census != dev_census_callbacks.end()) {
+      expected.push_back(census->second);
+    }
+    const std::vector<void*> empty;
+    const auto& remaining = callbacks == host.events.end() ? empty : callbacks->second;
+    Check(remaining.size() == expected.size()
+              && std::is_permutation(remaining.begin(), remaining.end(), expected.begin(), expected.end()),
+        "only identified SDK-owned DEV callbacks may remain before add-on unregister");
   }
   // Live unload must detach the independent window observer before the SDK
   // retires all callbacks. The dedicated process-exit path has no live runtime.

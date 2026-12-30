@@ -115,6 +115,10 @@ inline Json ReadSetting(std::string_view key) {
 
 inline bool InScope(const presets::FieldRule& rule, presets::Scope scope, unsigned passes) {
   using Category = presets::FieldRule::Category;
+  if (scope == presets::Scope::LOCAL_PIPELINE) {
+    if (profiles::SlotMetadata(rule.key)) return false;
+    return rule.category == Category::COMPATIBILITY || std::string_view(rule.key) == kSetEnabled.key;
+  }
   if (rule.category == Category::EXCLUDED) {
     return false;
   }
@@ -128,9 +132,20 @@ inline bool InScope(const presets::FieldRule& rule, presets::Scope scope, unsign
          && (rule.pass == 0 || rule.pass <= passes);
 }
 
+// An old NR file may carry this retired value. Never add it to a new quality capture.
+inline bool StoredInScope(const presets::FieldRule& rule, presets::Scope scope, unsigned passes) {
+  return InScope(rule, scope, passes)
+      || ((scope == presets::Scope::QUALITY || scope == presets::Scope::QUALITY_MULTIPASS)
+          && std::string_view(rule.key) == kSetPresentGuides.key);
+}
+
 inline bool IsHotkeyBindingField(std::string_view key) {
   return key == "NRToggleKey" || key == "NRScreenshotKey" || key == "NROfficialCycleKey" || key == "NRCustomCycleKey"
-      || key == "NRMonitorKey" || key == "NRMonitorModeKey" || key == "NRToggleFGKey";
+      || key == "NRMonitorKey" || key == "NRMonitorModeKey" || key == "NRToggleFGKey" || key == "UiFloatingMenuKey";
+}
+
+inline bool PreserveKeyPresence(std::string_view key) {
+  return PreserveSrRequestPresence(key) || key == kSetPresentGuides.key;
 }
 
 inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
@@ -190,6 +205,9 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
     return number == 0
         || (std::floor(number) == number && ui::hotkey::ValidBinding(static_cast<uint32_t>(number)));
   }
+  if (key == kSetControllerChord.key || key == kSetControllerIcons.key) {
+    return setting != nullptr && setting->AcceptsValue(static_cast<float>(number));
+  }
   if (key == "NRIndependentXeFGHighMultiplierPacing") {
     return std::floor(number) == number && fg_route_config::ValidPacing(static_cast<uint32_t>(number));
   }
@@ -220,12 +238,17 @@ inline presets::Document Capture(presets::Scope scope, const Json& metadata) {
   presets::Document document{.metadata = metadata, .scope = scope, .settings = Json::object()};
   const unsigned passes = ReadSetting("NRPasses").get<unsigned>();
   const auto fg = ReadFgRouteRaw();
+  const bool implicit_rate = fg_route_config::MfgRate(fg).implicit_auto;
   for (const auto& rule : presets::FieldRules()) {
     const std::string_view name(rule.key);
+    if (name == kSetPresentGuides.key && !ReadPresentRestoreRaw(rule.key)) continue;
+    if ((name == kSetIndependentFg.key || name == kSetFgInput.key)
+        && !fg.contains(name)) continue;
     if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") continue;
     if ((name == "NRIndependentFGBackend" || name == "NRDLSSMFGModel" || name == "NRStreamlineLimiter"
          || name == "NRStreamlineLimitFps") && !fg.contains(name)) continue;
-    if (fg_route_config::MfgRate(fg).implicit_auto
+    if (!fg.contains(name) && std::ranges::find(fg_route_config::local_rates, name) != fg_route_config::local_rates.end()) continue;
+    if (implicit_rate
         && (name == "NRDLSSMFGMultiplier" || name == "NRDLSSMFGDynamic"
          || name == "NRDLSSMFGDynamicTarget" || name == "NRDLSSMFGDynamicMaximum")) continue;
     if (!InScope(rule, scope, passes)) {
@@ -269,6 +292,8 @@ struct Difference {
   std::string capability_reason;
   bool supplied = false;  // Includes fields translated from legacy keys.
   std::shared_ptr<const FgGroupUndo> fg_undo;
+  bool source_was_missing = false;
+  bool restore_source_absence = false;
 };
 
 // The official Slots and the picture reset resolve the same registered defaults.
@@ -292,22 +317,38 @@ inline presets::Document DefaultsDocument(int target) {
   for (const auto& rule : presets::FieldRules()) {
     const std::string_view key(rule.key);
     if (key == "EnableHooks" || key == "DX11Source" || key == "ForeignNr"
-        || key == "NRSdrBlackRestore") continue;
+        || key == "NRSdrBlackRestore" || key == kSetPresentGuides.key) continue;
     const auto* setting = FindSetting(key);
-    // SR routing and HDR output belong to Quality but remain game-specific
-    // across NR profile changes and imports without compatibility settings.
+    // Resetting an NR recipe leaves the master switch and game pipeline untouched.
     const bool game_quality = IsDlssSrSetting(key) || IsHdrSetting(key);
     bool owned = false;
-    if (profiles::UsesBalancedPageReset(target)) {
-      owned = key == "NeuralUplift" || game_quality;
-    } else if (target == 2) {
+    if (target == 2) {
       const bool runtime_policy = key == "NRMaxWorksets" || key == "NRWorksetFreePolicy"
           || key == "NRDisableRelease" || key == "NRShutdownQuiesce" || key == "NRVkStateRestore"
           || key == "DedupeMode" || key == "ListStateMode";
       owned = !runtime_policy && !game_quality && !ui::independent_fg_panel::OwnsSetting(key) && key != "NeuralUplift"
           && (rule.category == presets::FieldRule::COMPATIBILITY
           || (rule.category == presets::FieldRule::GENERAL && std::string_view(rule.group) != "Diagnostics"));
-    } else if (target == 4) {
+    } else if (target == ui::menu_navigation::kResetUpscaling) {
+      owned = setting != nullptr && IsDlssSrSetting(key);
+    } else if (target == ui::menu_navigation::kResetGeneral) {
+      const auto group = std::string_view(rule.group);
+      const bool calibration = key == "NRDepthMode" || key == "NRMVecScaleX" || key == "NRMVecScaleY";
+      const bool ui_preference = key == "UiTheme" || key == "UiLanguage" || key == "UiHudAnchor"
+          || key == "UiHudOffsetX" || key == "UiHudOffsetY";
+      // Scene and display settings are owned here. Old UI geometry, startup
+      // policies and external driver/source configuration aren't reset by this document.
+      // Fullscreen/Carrier preferences have their own row reset, outside FieldRules.
+      owned = (setting != nullptr && (group == "Motion estimation" || group == "Scene data"
+          || IsHdrSetting(key) || calibration
+          || (rule.category == presets::FieldRule::GENERAL && group != "Diagnostics"
+              && key != "NeuralUplift"))) || ui_preference;
+    } else if (target == ui::menu_navigation::kResetNr) {
+      // The picture uses the immutable Balanced recipe below. Here reset only
+      // the independent NR compatibility controls actually drawn on its page.
+      owned = setting != nullptr && (std::ranges::find(kNrFixesSettings, setting) != std::end(kNrFixesSettings)
+          || setting == &kSetPresentEncoding || setting == &kSetPresentWhite || setting == &kSetPresentUiCorrection);
+    } else if (target == ui::menu_navigation::kResetFrameGen || target == 4) {
       owned = setting != nullptr && ui::independent_fg_panel::OwnsSetting(key);
     } else if (target == 3) {
       owned = setting != nullptr || key == "UiTheme" || key == "UiLanguage" || key == "UiMode"
@@ -344,20 +385,80 @@ inline presets::Document DefaultsDocument(int target) {
       document.settings[key] = defaults::kListStateMode;
     }
   }
-  if (profiles::UsesBalancedPageReset(target)) {
+  if (profiles::UsesBalancedPageReset(target) || target == ui::menu_navigation::kResetNr) {
     // Resolve the immutable official recipe, never the user's edited Slot.
-    document.settings.update(profiles::Template(1, RegisteredProfileDefaults()));
+    const auto balanced = profiles::Template(1, RegisteredProfileDefaults());
+    for (const auto& [key, value] : balanced.items()) {
+      const auto* rule = presets::FindRule(key);
+      if (rule && profiles::ManagedField(*rule)
+          && (rule->category == presets::FieldRule::QUALITY || rule->category == presets::FieldRule::MULTIPASS)) {
+        document.settings[key] = value;
+      }
+    }
   }
   return document;
 }
 
+// Only a legacy Full backup can carry the former stand-alone DLAA request
+// into SR. A missing estimation flag can use the pre-migration local setting,
+// never Scene Feed's new default or a value copied from a picture Slot.
+inline void ResolveLegacyFull(Json& settings) {
+  if (settings.contains(kSetSceneFeed.key) || settings.contains(kSetDlssSrMode.key)) return;
+  if (const auto dlaa = settings.find("NRNativeDlaa"); dlaa != settings.end() && dlaa->is_number_integer() && *dlaa == 1u) {
+    const auto estimation = settings.find("NRTemporalGuideEstimation");
+    const bool estimation_enabled = estimation == settings.end() ? LegacyEstimationWasEnabled()
+        : (estimation->is_boolean() ? estimation->get<bool>() : estimation->is_number_integer() && *estimation == 1u);
+    // A partial file without an SR switch must not retarget the running SR configuration.
+    if (estimation_enabled && (settings.contains(kSetUnifiedDlssSr.key) || !sr::enabled.load())) {
+      const auto incoming = [&](const Setting& field) {
+        const auto item = settings.find(field.key);
+        return item == settings.end() ? ReadSetting(field.key) : *item;
+      };
+      const auto& native = kSetDlssSrRatios[static_cast<size_t>(sr::GameMode::NATIVE_AA)];
+      const auto active = incoming(kSetUnifiedDlssSr);
+      const auto unified = incoming(kSetDlssSrUnifiedRatio);
+      const auto global = incoming(kSetDlssSrGlobalRatio);
+      const auto local = incoming(native);
+      // Leave malformed fields for Preview to reject without masking the error.
+      if (active.is_boolean() && unified.is_boolean()
+          && ValidateValue(*presets::FindRule(kSetDlssSrGlobalRatio.key), global)
+          && ValidateValue(*presets::FindRule(native.key), local)) {
+        const auto selection = sr::MigrateLegacyDlaa(active.get<bool>(), unified.get<bool>(),
+            global.get<uint32_t>(), local.get<uint32_t>());
+        settings[kSetUnifiedDlssSr.key] = true;
+        settings[kSetDlssSrMode.key] = selection.mode;
+        if (selection.unified != unified.get<bool>()) settings[kSetDlssSrUnifiedRatio.key] = selection.unified;
+      }
+    }
+  }
+  // Old estimator backups predate the optional high-quality refinement.
+  // Sparse documents unrelated to motion must not reset it.
+  if (std::ranges::any_of(profiles::SHARED_MOTION_KEYS, [&](const char* key) { return settings.contains(key); })) {
+    const auto* refinement = presets::FindRule(kSetAmdFlowRefinement.key);
+    const auto value = settings.find(refinement->key);
+    if (value == settings.end() || !ValidateValue(*refinement, *value)) {
+      settings[refinement->key] = static_cast<uint32_t>(kSetAmdFlowRefinement.fallback);
+    }
+  }
+}
+
 inline std::vector<Difference> Preview(const presets::Document& document, bool compatibility,
-                                       bool builtin_reset = false, bool restore_missing = false) {
+                                       bool builtin_reset = false, bool restore_missing = false,
+                                       bool include_inactive_passes = false) {
   RuntimeLock lock(runtime_mutex);
   std::vector<Difference> differences;
   Json settings = document.settings;
   const auto fg = ReadFgRouteRaw();
-  if (!restore_missing) {
+  const bool slot = presets::IsSlotDocument(document);
+  if (slot) {
+    // Slot files carry sparse intent. Legacy archives survive sharing but do not request features.
+    for (auto it = settings.begin(); it != settings.end();) {
+      const auto* rule = presets::FindRule(it.key());
+      if (!rule || !profiles::ManagedField(*rule)) it = settings.erase(it);
+      else ++it;
+    }
+  } else if (!restore_missing) {
+    if (compatibility && !builtin_reset && document.scope == presets::Scope::FULL) ResolveLegacyFull(settings);
     for (const auto* setting : {&kSetOfficialCycleKey, &kSetCustomCycleKey}) {
       const auto flag = settings.find(LegacyCycleFlag(setting->key));
       if (flag == settings.end() || !flag->is_boolean()) continue;
@@ -377,7 +478,7 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
   }
   const auto keep_legacy_mode = look::MigrateAccumulationSettings(
       &settings, look::accumulation_migration::Input::PARTIAL);
-  for (uint32_t pass = 0; pass < kMaxNrPasses; ++pass) {
+  for (uint32_t pass = 0; !slot && pass < kMaxNrPasses; ++pass) {
     const char* start_key = (pass == 0 ? kSetControlMaskMotionStart.key : kSetPassControlMaskMotionStart[pass - 1].key);
     const char* end_key = (pass == 0 ? kSetControlMaskMotionEnd.key : kSetPassControlMaskMotionEnd[pass - 1].key);
     if (settings.contains(start_key) && settings.contains(end_key)
@@ -406,9 +507,12 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
       passes = selected->get<unsigned>();
     }
   }
+  if (include_inactive_passes) passes = kMaxNrPasses;
   for (const auto& [key, value] : settings.items()) {
+    if (key == "NRNativeDlaa" || key == "NRTemporalGuideEstimation" || key == "NRSceneTAA" || key == "NRSceneMotionPolicy") continue;
     const auto* rule = presets::FindRule(key);
     Difference row{.key = key, .before = ReadSetting(key), .after = value, .rule = rule, .supplied = true};
+    row.source_was_missing = PreserveKeyPresence(key) && !ReadPresentRestoreRaw(key.c_str());
     const bool legacy_sl = key == "NRIndependentXeFGStreamline";
     const bool legacy_driver = key == "NRIndependentVFGPreferDriverPacing";
     if (legacy_sl || legacy_driver) {
@@ -424,17 +528,22 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
     if (rule == nullptr || (row.before.is_null() && !startup && !legacy_sl && !legacy_driver && key != kSetIndependentFgOutputFps.key)
         || (startup && !row.before.is_null() && !ValidateValue(*rule, row.before))) {
       row.status = "Unsupported";
-    } else if (!builtin_reset && !InScope(*rule, document.scope, passes)) {
+    } else if (!builtin_reset && !StoredInScope(*rule, document.scope, passes)) {
       row.status = "Skipped (outside scope)";
     } else if (fg_route_config::Groups(key) && !compatibility) {
       row.status = "Skipped (compatibility)";
+    } else if (restore_missing && PreserveKeyPresence(key) && value.is_null()) {
+      row.restore_source_absence = true;
+      const auto* setting = FindSetting(key);
+      row.after = setting->b != nullptr ? Json(setting->fallback != 0.f) : Json(static_cast<uint32_t>(setting->fallback));
+      row.apply = !row.source_was_missing || row.before != row.after;
     } else if (!ValidateValue(*rule, value)) {
       row.status = "Invalid value";
     } else if (rule->category == presets::FieldRule::Category::COMPATIBILITY && !compatibility) {
       row.status = "Skipped (compatibility)";
     } else if (legacy_driver) {
       row.status = "Retired driver pacing; Nexus is used";
-    } else if (row.before != row.after || inherited_scope || (fg_route_config::Groups(key) && !fg.contains(key))
+    } else if (row.before != row.after || row.source_was_missing || inherited_scope || (fg_route_config::Groups(key) && !fg.contains(key))
                || (IsHotkeyBindingField(key) && value == 0u && ReadPresentRestoreRaw(key.c_str()) != "0")) {
       const bool legacy_candidate = legacy_sl && value == true
           && (settings.contains("NRIndependentFGBackend") ? settings["NRIndependentFGBackend"] == 1u
@@ -454,7 +563,8 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
     differences.push_back(std::move(row));
   }
   for (const auto& rule : presets::FieldRules()) {
-    if (rule.category == presets::FieldRule::Category::EXCLUDED || settings.contains(rule.key)) {
+    if (rule.category == presets::FieldRule::Category::EXCLUDED || settings.contains(rule.key)
+        || (slot && !profiles::ManagedField(rule))) {
       continue;
     }
     const Json current = ReadSetting(rule.key);
@@ -499,13 +609,30 @@ inline Json active_settings = Json::object();
 inline std::string active_name;
 inline std::string notice;
 
+// A menu action can span the host's asynchronous FG write. Keep its history
+// local to the initiating Slot until the remaining settings also commit.
+struct BatchResult {
+  using Completion = std::function<void(bool, const std::string&, std::vector<Difference>)>;
+
+  bool deferred = false;
+  bool lite_placement = false;
+  std::vector<Difference> changes;
+  Completion complete;
+
+  void Finish(bool ok, const std::string& error) {
+    if (auto callback = std::move(complete)) callback(ok, error, std::move(changes));
+  }
+};
+
 // ReShade's setters update its configuration cache. Verify them before
 // publishing any runtime values; this is not a disk/GPU atomic transaction.
 inline bool Apply(const presets::Document& document, bool compatibility, bool remember, std::string* error,
                   bool restore_missing = false, const ScopeSnapshot* restore_scope = nullptr, bool builtin_reset = false,
                   const Json* expected = nullptr, const fg_route_config::Changes* restore_fg = nullptr,
-                  const std::vector<Difference>* confirmed_rows = nullptr, std::shared_ptr<FgGroupUndo> confirmed_history = {}) {
-  if (!confirmed_rows) SettleSlider(true);
+                  const std::vector<Difference>* confirmed_rows = nullptr, std::shared_ptr<FgGroupUndo> confirmed_history = {},
+                  const std::shared_ptr<BatchResult>& batch = {}) {
+  const bool legacy_only = document.settings.size() == 1 && document.settings.contains(kSetPresentGuides.key);
+  if (!confirmed_rows && !legacy_only) SettleSlider(true);
   auto differences = (confirmed_rows ? *confirmed_rows : Preview(document, compatibility, builtin_reset, restore_missing));
   if (!confirmed_rows && !restore_missing && !document.settings.contains("UiHudAnchor")
       && (document.settings.contains("UiHudX") || document.settings.contains("UiHudY"))) {
@@ -533,7 +660,12 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
         capability_changed |= IsCapabilitySetting(row.key);
       }
     }
-    if (capability_changed && !ValidateConfigurationCapability(candidate, error)) return false;
+    if (capability_changed && !ValidateConfigurationCapability(candidate, error)) {
+      if (!batch || !batch->lite_placement || !ValidateConfigurationCapability(LitePresentSettings(candidate), error)) {
+        return false;
+      }
+      error->clear();
+    }
   }
   if (restore_missing) {
     for (auto& row : differences) {
@@ -574,7 +706,12 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
       candidate[row.key] = row.after;
       capability_changed |= IsCapabilitySetting(row.key);
     }
-    if (capability_changed && !ValidateConfigurationCapability(candidate, error)) return false;
+    if (capability_changed && !ValidateConfigurationCapability(candidate, error)) {
+      if (!batch || !batch->lite_placement || !ValidateConfigurationCapability(LitePresentSettings(candidate), error)) {
+        return false;
+      }
+      error->clear();
+    }
   }
   std::unique_lock config_lock(present_restore_configuration.mutex);
   std::unique_lock policy_lock(hdr_pedestal_policy_state.mutex);
@@ -595,7 +732,8 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   for (auto& row : changes) {
     const auto* setting = FindSetting(row.key);
     if (setting && IsDlssSrSetting(row.key)) sr_changes.emplace_back(setting, setting_value(row.after));
-    writes[row.key] = row.after;
+    writes[row.key] = (row.restore_source_absence ? Json(nullptr) : row.after);
+    if (setting == &kSetPresentGuides) continue;
     if (const auto* flag = LegacyCycleFlag(row.key)) writes[flag] = row.after != 0u;
     if (setting == nullptr || (!setting->IsModelSelection() && !setting->IsModelSteering())) {
       restore_configuration_changed |= setting != &kSetEditReuse;
@@ -658,8 +796,13 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
         || (document.settings.contains("NRDLSSMFGModel") && ReadFgRouteIntent().route.backend == 3);
     if (changes_route && !document.settings.contains("NRIndependentXeFGStreamline")) {
       fg_changes["NRIndependentXeFGStreamline"] = {};
+      fg_changes[fg_route_config::PENDING_EDIT] = {};
     }
-    fg_changes["NRIndependentVFGPreferDriverPacing"] = {};
+    if (changes_route || std::ranges::any_of(fg_changes, [](const auto& entry) {
+          return (fg_route_config::Groups(entry.first) & fg_route_config::VFG) != 0;
+        })) {
+      fg_changes["NRIndependentVFGPreferDriverPacing"] = {};
+    }
     if (builtin_reset && document.settings.contains("NRDLSSMFGDynamic")) {
       for (const auto* key : {"NRDLSSMFGMultiplier", "NRDLSSMFGDynamic",
                              "NRDLSSMFGDynamicTarget", "NRDLSSMFGDynamicMaximum"}) fg_changes[key] = {};
@@ -667,13 +810,13 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   }
   std::shared_ptr<FgGroupUndo> fg_history = std::move(confirmed_history);
   if (confirmed_rows) fg_changes.clear();
-  if ((remember || fg_render_callback) && !fg_changes.empty()) {
-    const auto before = ReadFgRouteRaw();
+  const auto fg_before = fg_changes.empty() ? fg_route_config::Raw{} : ReadFgRouteRaw();
+  if ((remember || fg_render_callback || batch) && !fg_changes.empty()) {
     fg_history = std::make_shared<FgGroupUndo>();
-    fg_history->expected = before;
+    fg_history->expected = fg_before;
     fg_route_config::Overlay(&fg_history->expected, fg_changes);
     for (const auto& [key, value] : fg_changes) {
-      const auto old = fg_route_config::Value(before, key);
+      const auto old = fg_route_config::Value(fg_before, key);
       if (old == value) continue;
       fg_history->before[key] = old;
       fg_history->after[key] = value;
@@ -683,15 +826,15 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   if (fg_render_callback && !fg_changes.empty()) {
     const auto scope = (restore_scope ? std::optional(*restore_scope) : std::nullopt);
     const auto expected_values = (expected ? std::optional(*expected) : std::nullopt);
-    const auto expected_raw = ReadFgRouteRaw();
     auto restored = (restore_missing ? std::make_shared<fg_route_config::Changes>() : nullptr);
     const auto original_undo = (undo.empty() ? nullptr : undo.front().fg_undo);
-    QueueFgEdit(std::move(fg_changes),
-        [document, compatibility, remember, restore_missing, scope, builtin_reset, expected_values,
+    const bool queued = QueueFgEdit(std::move(fg_changes),
+        [document, compatibility, remember, restore_missing, scope, builtin_reset, expected_values, batch,
          differences = std::move(differences), fg_history, restored, original_undo](bool applied) mutable {
           const auto now = ReadFgRouteRaw();
           if (!restore_missing && (!applied || !fg_route_config::SameGroup(now, fg_history->expected, fg_history->groups))) {
             notice = "Frame generation settings changed or were not writable. Reload before importing.";
+            if (batch) batch->Finish(false, notice);
             return;
           }
           // Publish on the menu thread only after the worker saw the complete group on disk.
@@ -704,27 +847,36 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
                         : ReadSetting(row.key) != row.before) row.apply = false;
               continue;
             }
-            if (row.apply && !fg_route_config::Groups(row.key) && ReadSetting(row.key) != row.before) {
+            if (row.apply && !fg_route_config::Groups(row.key)
+                && (ReadSetting(row.key) != row.before
+                    || (row.source_was_missing && ReadPresentRestoreRaw(row.key.c_str())))) {
               error = "Settings changed. Review the refreshed preview and confirm again.";
               break;
             }
           }
-          if (!error.empty() || !Apply(document, compatibility, remember, &error, restore_missing,
-                                       scope ? &*scope : nullptr, builtin_reset, expected_values ? &*expected_values : nullptr,
-                                       nullptr, &differences, fg_history)) {
+          const bool committed = error.empty() && Apply(document, compatibility, remember, &error, restore_missing,
+              scope ? &*scope : nullptr, builtin_reset, expected_values ? &*expected_values : nullptr,
+              nullptr, &differences, fg_history, batch);
+          if (!committed) {
             notice = error;
             auto rollback = fg_history->before;
             if (restored) std::erase_if(rollback, [&](const auto& entry) { return !restored->contains(entry.first); });
             if (!rollback.empty()) QueueFgEdit(std::move(rollback), {}, fg_history->expected);
           } else if (restore_missing && !applied) {
             notice = "Frame generation settings changed or were not writable. Reload before importing.";
-          } else if (restore_missing && !undo.empty() && undo.front().fg_undo == original_undo) {
+          } else if (restore_missing && !batch && !undo.empty() && undo.front().fg_undo == original_undo) {
             undo.clear();
             active_name.clear();
             active_settings.clear();
             notice = "Import undone. Later edits were kept.";
           }
-        }, expected_raw, restored);
+          if (batch) batch->Finish(committed && applied, notice);
+        }, fg_before, restored);
+    if (!queued) {
+      *error = "Frame generation settings changed or were not writable. Reload before importing.";
+      return false;
+    }
+    if (batch) batch->deferred = true;
     notice = "Waiting for configuration save";
     return true;
   }
@@ -780,7 +932,8 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   for (const auto& [key, value] : writes.items()) {
     verified &= matches(key, value);
   }
-  const bool fg_refused = verified && !fg_changes.empty() && !WriteFgRouteGroup(std::move(fg_changes));
+  const bool fg_refused = verified && !fg_changes.empty()
+      && !WriteFgRouteGroup(std::move(fg_changes), 0, {}, nullptr, nullptr, false, &fg_before);
   if (!verified || fg_refused) {
     bool restored = true;
     for (const auto& [key, value] : backup) {
@@ -807,6 +960,11 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     for (const auto& [setting, value] : sr_changes) setting->StoreLocked(value);
   }
   for (const auto& row : changes) {
+    if (row.key == kSetPresentGuides.key) {
+      // Mirror the verified import for export and undo without publishing a live setting edit.
+      present_guides.store(row.after.get<uint32_t>(), std::memory_order_relaxed);
+      continue;
+    }
     if (!sr_changes.empty() && IsDlssSrSetting(row.key)) continue;
     if (const auto index = IndependentFgConfigurationIndex(row.key); index && !fg_route_config::Groups(row.key)) {
       std::optional<uint32_t> value;
@@ -896,8 +1054,9 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
       }
     }
   }
+  if ((remember || batch) && fg_history && !changes.empty()) changes.front().fg_undo = std::move(fg_history);
+  if (batch) batch->changes = changes;
   if (remember) {
-    if (fg_history && !changes.empty()) changes.front().fg_undo = std::move(fg_history);
     undo = changes;
     active_settings = Json::object();
     for (const auto& row : differences) {
@@ -911,12 +1070,15 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     }
   }
   notice = (restart ? "Preset applied. Restart the game for hook policy changes." : "Preset applied.");
-  if (!changes.empty()) profile_commit_epoch.fetch_add(1, std::memory_order_relaxed);
-  fg::xefg::ReconcileNrService();
+  if (std::ranges::any_of(changes, [](const auto& row) { return row.key != kSetPresentGuides.key; })) {
+    profile_commit_epoch.fetch_add(1, std::memory_order_relaxed);
+    fg::xefg::ReconcileNrService();
+  }
   return true;
 }
 
-inline bool Undo(std::string* error, std::vector<Difference>* history = &undo) {
+inline bool Undo(std::string* error, std::vector<Difference>* history = &undo,
+                 const std::shared_ptr<BatchResult>& batch = {}) {
   presets::Document document{.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = Json::object()};
   std::optional<ScopeSnapshot> restore_scope;
   fg_route_config::Changes restore_fg;
@@ -946,11 +1108,12 @@ inline bool Undo(std::string* error, std::vector<Difference>* history = &undo) {
         restore_scope = row.scope_before;
         document.settings[row.key] = nullptr;
       } else {
-        document.settings[row.key] = row.before;
+        document.settings[row.key] = (row.source_was_missing ? Json(nullptr) : row.before);
       }
     }
   }
-  if (!Apply(document, true, false, error, true, (restore_scope ? &*restore_scope : nullptr), false, nullptr, &restore_fg)) {
+  if (!Apply(document, true, false, error, true, (restore_scope ? &*restore_scope : nullptr),
+             false, nullptr, &restore_fg, nullptr, {}, batch)) {
     return false;
   }
   if (fg_render_callback && !restore_fg.empty()) return true;
@@ -1048,14 +1211,22 @@ inline std::optional<presets::Document> export_document;
 
 inline presets::Document ExportSnapshot(presets::Scope scope, const Json& metadata) {
   if (!export_document) return Capture(scope, metadata);
-  auto document = *export_document;
-  document.metadata = metadata;
-  document.scope = scope;
+  // Only a complete Slot share carries inactive passes and archived values.
+  // A narrower export follows the selected picture scope, even for a saved Slot.
+  const bool share_slot = scope == presets::Scope::FULL;
+  auto document = (share_slot
+      ? presets::SlotDocument(metadata, export_document->settings)
+      : presets::Document{.metadata = metadata, .scope = scope, .settings = export_document->settings});
   const unsigned passes = document.settings.value("NRPasses", 1u);
   for (auto item = document.settings.begin(); item != document.settings.end();) {
     const auto* rule = presets::FindRule(item.key());
-    if (rule == nullptr || !InScope(*rule, scope, passes)) item = document.settings.erase(item);
-    else ++item;
+    const bool keep = rule && ((profiles::ManagedField(*rule) && (share_slot || InScope(*rule, scope, passes)))
+                               || (share_slot && profiles::SlotMetadata(item.key())));
+    if (!keep) {
+      item = document.settings.erase(item);
+    } else {
+      ++item;
+    }
   }
   return document;
 }
@@ -1237,12 +1408,6 @@ inline void Pump() {
     notice = "Preset folder opened.";
   } else if (worker.job == Job::READ || worker.job == Job::PARSE || worker.job == Job::CHOOSE_IMPORT) {
     preview = std::move(worker.document);
-    // Legacy preset imports predate the opt-in. Normalize before preview and slot assignment.
-    const auto* refinement = presets::FindRule(kSetAmdFlowRefinement.key);
-    const auto value = preview.settings.find(refinement->key);
-    if (value == preview.settings.end() || !ValidateValue(*refinement, *value)) {
-      preview.settings[refinement->key] = static_cast<uint32_t>(kSetAmdFlowRefinement.fallback);
-    }
     have_preview = true;
     compatibility = confirm_full = false;
     show_kept = false;
@@ -1290,8 +1455,24 @@ inline bool Dirty() {
 inline std::string PreviewValue(const presets::FieldRule* rule, const Json& value) {
   if (rule) {
     const std::string_view key(rule->key);
+    if (key == kSetDlssSrMode.key && ValidateValue(*rule, value)) {
+      return ui::Tr(kDlssSrTargetModes[value.get<uint32_t>()]);
+    }
+    if (key == kSetHookPoint.key && ValidateValue(*rule, value)) {
+      const auto plan = stage_plan::Build({.hook_point = value.get<uint32_t>()});
+      return ui::StageDisplayName(plan.requested[0]);
+    }
+    if (rule->pass >= 2 && rule->pass <= kMaxNrPasses && key == kSetPassStage[rule->pass - 2].key
+        && ValidateValue(*rule, value)) {
+      if (value == 0u) return ui::Tr(ui::text::kPreviousStage);
+      return ui::StageDisplayName(static_cast<stage_plan::Stage>(value.get<uint32_t>() - 1));
+    }
     if (IsHotkeyBindingField(key) && ValidateValue(*rule, value)) {
       return VirtualKeyName(value.get<uint32_t>());
+    }
+    if (key == kSetControllerChord.key && ValidateValue(*rule, value)) {
+      const auto buttons = value.get<uint32_t>();
+      return buttons ? ui::controller::ChordName(buttons, ui::controller::icon_style.load()) : ui::Tr("Unbound");
     }
     if ((key == kSetVideoSrMode.key || key == kSetVideoSrStrength.key || key == kSetVideoSrVulkanInput.key)
         && ValidateValue(*rule, value)) {
@@ -1328,6 +1509,8 @@ inline void DrawRows(const std::vector<Difference>& differences) {
   ui::Checkbox(ui::Tr("Show unchanged fields"), &show_kept);
   if (ImGui::BeginChild("##preset_differences", ImVec2(0.f, ImGui::GetFontSize() * 13.f), ImGuiChildFlags_Borders)) {
     for (const auto& row : differences) {
+      const bool retired = row.key == kSetPresentGuides.key || row.key == "NRNativeDlaa";
+      if (retired && std::string_view(row.status) != "Invalid value") continue;
       if (!show_kept && (std::string_view(row.status) == "Unchanged" || std::string_view(row.status) == "Kept (not in preset)")) {
         continue;
       }
@@ -1338,7 +1521,7 @@ inline void DrawRows(const std::vector<Difference>& differences) {
       if (row.rule != nullptr && row.rule->pass != 0) {
         ImGui::Text("%s %u", ui::Tr("Pass"), row.rule->pass);
       }
-      ImGui::TextWrapped("%s", row.rule != nullptr ? ui::Tr(row.rule->label) : row.key.c_str());
+      ImGui::TextWrapped("%s", row.rule != nullptr && !retired ? ui::Tr(row.rule->label) : row.key.c_str());
       ImGui::TextColored(row.apply ? ui::CurrentTheme().accent : ui::CurrentTheme().text_secondary,
                          "%s", ui::Tr(row.status));
       if (!row.capability_reason.empty()) {
@@ -1347,7 +1530,7 @@ inline void DrawRows(const std::vector<Difference>& differences) {
       if (row.key == "EnableHooks" || row.key == "DX11Source" || row.key == "ForeignNr"
           || row.key == "NRPresentBlockHudless") {
         ImGui::TextWrapped("%s", ui::Tr("Requires game restart"));
-      } else if (row.rule != nullptr && row.rule->category == presets::FieldRule::Category::COMPATIBILITY) {
+      } else if (!retired && row.rule != nullptr && row.rule->category == presets::FieldRule::Category::COMPATIBILITY) {
         ImGui::TextColored(ui::CurrentTheme().warn, "%s", ui::Tr("Game-dependent setting"));
       }
       const bool automatic = row.key == "EnableHooks" || row.key == "DX11Source" || row.key == "ForeignNr";
@@ -1361,15 +1544,36 @@ inline void DrawRows(const std::vector<Difference>& differences) {
   ImGui::EndChild();
 }
 
-inline std::vector<Difference> SlotPreview(int index) {
-  auto differences = Preview(preview, false);
-  const auto baseline = (profile_ui::state.slots[index].populated
-                             ? profile_ui::state.slots[index].snapshot
-                             : profile_ui::Snapshot());
-  for (auto &row : differences) {
-    if (!profile_ui::Managed(row.key))
-      continue;
-    row.before = baseline.value(row.key, Json(nullptr));
+inline std::vector<Difference> SlotPreview(int index, bool direct = true) {
+  const bool saved_slot = presets::IsSlotDocument(preview);
+  const bool full = preview.scope == presets::Scope::FULL;
+  std::vector<Difference> differences;
+  if (!saved_slot) {
+    // A real Full backup uses the same opt-in migrations as a game import.
+    // Without consent even the master switch (General) is outside the picture.
+    const bool include_game = full && compatibility;
+    differences = Preview(preview, include_game, false, false, direct);
+    std::erase_if(differences, [include_game](const auto& row) {
+      return !profile_ui::Managed(row.key)
+          || (!include_game && row.rule->category != presets::FieldRule::QUALITY
+              && row.rule->category != presets::FieldRule::MULTIPASS);
+    });
+  }
+  if (saved_slot || (!full && (direct || compatibility))) {
+    // Pre-v5 Slot files used a picture scope. Only their original estimator
+    // fields and archives may cross that boundary, never new SR or FG keys.
+    for (const auto& [key, value] : preview.settings.items()) {
+      const bool managed = saved_slot ? profile_ui::Managed(key)
+          : std::ranges::any_of(profiles::SHARED_MOTION_KEYS, [&](const char* field) { return key == field; });
+      if (!managed && !profiles::SlotMetadata(key)) continue;
+      differences.push_back({.key = key, .after = value, .rule = presets::FindRule(key),
+                             .status = profile_ui::Validate(key, value) ? "Unchanged" : "Invalid value",
+                             .supplied = true});
+    }
+  }
+  const auto& target = profile_ui::state.slots[index];
+  for (auto& row : differences) {
+    row.before = target.populated ? target.snapshot.value(row.key, Json(nullptr)) : Json(nullptr);
     if (!row.supplied) {
       row.after = row.before;
     } else if (std::string_view(row.status) == "Will change" ||
@@ -1381,21 +1585,27 @@ inline std::vector<Difference> SlotPreview(int index) {
   return differences;
 }
 
-inline bool AssignPreviewToSlot(int index) {
+inline bool AssignPreviewToSlot(int index, bool direct = true) {
   auto settings = (profile_ui::state.slots[index].populated
                        ? profile_ui::state.slots[index].snapshot
-                       : profile_ui::Snapshot());
-  const auto differences = SlotPreview(index);
-  for (const auto &row : differences) {
-    if (!profile_ui::Managed(row.key))
-      continue;
+                       : Json::object());
+  const auto differences = SlotPreview(index, direct);
+  bool eligible = false;
+  for (const auto& row : differences) {
     if (std::string_view(row.status) == "Invalid value") {
       notice =
           "Profile contains unsupported settings. Current settings were kept.";
       return false;
     }
-    if (row.apply || std::string_view(row.status) == "Unchanged")
+    if (row.supplied && (row.apply || std::string_view(row.status) == "Unchanged")) {
       settings[row.key] = row.after;
+      eligible = true;
+    }
+  }
+  const auto& target = profile_ui::state.slots[index];
+  if (!eligible || (target.populated && target.snapshot == settings)) {
+    notice = "Unchanged";
+    return eligible;
   }
   const auto serial = profile_ui::serial;
   profile_ui::Assign(index, settings);
@@ -1412,7 +1622,8 @@ inline void DrawManager() {
     const auto value = export_document->metadata.value("name", "");
     std::memcpy(name, value.c_str(), (std::min)(sizeof(name), value.size() + 1));
     Navigate(1);
-    scope_choice = 1;
+    scope_choice = static_cast<int>(presets::Scope::FULL);
+    export_scope = -1;
   }
   if (!ImGui::IsPopupOpen("###nr_preset_manager")) {
     manager_geometry.was_open = false;
@@ -1511,7 +1722,9 @@ inline void DrawManager() {
     if (mode == 0) {
       ImGui::TextWrapped("%s: %s", ui::Tr("Current"), profile_ui::Summary().c_str());
       if (ui::ActionButton(ui::Tr("Save current profile"), "preset_save_task")) {
+        if (export_document) scope_choice = static_cast<int>(presets::Scope::QUALITY_MULTIPASS);
         export_document.reset();
+        export_scope = -1;
         Navigate(1);
       }
       ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Import profile")).x + ImGui::GetStyle().FramePadding.x * 2.f);
@@ -1602,7 +1815,14 @@ inline void DrawManager() {
       ImGui::Separator();
     }
     if (mode == 2) {
-      if (ui::ActionButton(ui::Tr("Choose preset file"), "choose_import")) Start(Job::CHOOSE_IMPORT);
+      if (ui::ActionButton(ui::Tr(ui::controller::gamepad_mode ? "File path" : "Choose preset file"), "choose_import")) {
+        if (ui::controller::gamepad_mode) {
+          import_path_options = true;
+          ui::text_input::RequestControllerField(ui::Tr("File path"));
+        } else {
+          Start(Job::CHOOSE_IMPORT);
+        }
+      }
       if (ui::ActionButton(ui::Tr("Paste share text"), "paste_preset")) {
         std::string text;
         if (OpenClipboard(nullptr)) {
@@ -1641,22 +1861,25 @@ inline void DrawManager() {
       }
     } else if (mode == 1) {
       ImGui::TextWrapped("%s", ui::Tr(export_document ? "Exporting the saved custom slot snapshot." : "Exporting current game settings."));
-      if (export_document && ui::ActionButton(ui::Tr("Use current game settings"), "export_current")) export_document.reset();
+      if (export_document && ui::ActionButton(ui::Tr("Use current game settings"), "export_current")) {
+        export_document.reset();
+        scope_choice = static_cast<int>(presets::Scope::QUALITY_MULTIPASS);
+        export_scope = -1;
+      }
       ui::text_input::DrawLabeled(ui::Tr("Preset name"), name, sizeof(name));
       ui::Checkbox(ui::Tr("More options"), &save_options);
       if (save_options) {
-        const char* scopes[] = {"Quality preset", "Quality + Multi-Pass", "Full configuration backup"};
+        const char* scopes[] = {"Quality preset", "Quality + Multi-Pass",
+                                export_document ? "Preset" : "Full configuration backup"};
         if (ImGui::BeginCombo(ui::ControlLabel(ui::Tr("Export scope")).c_str(), ui::Tr(scopes[scope_choice]))) {
           for (int i = 0; i < 3; ++i) {
-            ImGui::BeginDisabled(export_document.has_value() && i == 2);
             if (ImGui::Selectable(ui::Tr(scopes[i]), i == scope_choice)) {
               scope_choice = i;
             }
-            ImGui::EndDisabled();
           }
           ImGui::EndCombo();
         }
-        if (scope_choice == 2) {
+        if (scope_choice == 2 && !export_document) {
           ImGui::TextColored(ui::CurrentTheme().warn, "%s", ui::Tr("Full backups are not guaranteed to work across games."));
         }
         ui::text_input::DrawLabeled(ui::Tr("Author (optional)"), author, sizeof(author));
@@ -1687,14 +1910,17 @@ inline void DrawManager() {
           ImGui::TextWrapped("%s: %s", ui::Tr("Preset library"), text.c_str());
         }
         if (ui::ActionButton(ui::Tr("Open preset folder"), "open_preset_folder")) Start(Job::OPEN_FOLDER);
-        if (ui::ActionButton(ui::Tr("Choose export file"), "choose_export")) {
+        if (ui::ActionButton(ui::Tr(ui::controller::gamepad_mode ? "Export file path" : "Choose export file"), "choose_export")) {
           std::filesystem::path filename;
           std::string error;
-          if (presets::MakeFilename(name, &filename, &error)) Start(Job::CHOOSE_EXPORT, filename);
+          if (ui::controller::gamepad_mode) ui::text_input::RequestControllerField(ui::Tr("Export file path"));
+          else if (presets::MakeFilename(name, &filename, &error)) Start(Job::CHOOSE_EXPORT, filename);
           else notice = error;
         }
-        ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Browse folder")).x + ImGui::GetStyle().FramePadding.x * 2.f);
-        if (ui::ActionButton(ui::Tr("Browse folder"), "choose_folder")) Start(Job::CHOOSE_FOLDER);
+        if (!ui::controller::gamepad_mode) {
+          ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Browse folder")).x + ImGui::GetStyle().FramePadding.x * 2.f);
+          if (ui::ActionButton(ui::Tr("Browse folder"), "choose_folder")) Start(Job::CHOOSE_FOLDER);
+        }
         ImGui::SetNextItemWidth(-1.f);
         ui::text_input::DrawLabeled(ui::Tr("Export file path"), path, sizeof(path));
         ImGui::BeginDisabled(*path == '\0');
@@ -1723,10 +1949,13 @@ inline void DrawManager() {
       if (preview.metadata.contains("source_game")) {
         ImGui::TextWrapped("%s: %s", ui::Tr("Source game (optional)"), preview.metadata.value("source_game", "").c_str());
       }
-      const char* scope_names[] = {"Quality preset", "Quality + Multi-Pass", "Full configuration backup"};
+      const bool saved_slot = presets::IsSlotDocument(preview);
+      const bool full_backup = preview.scope == presets::Scope::FULL && !saved_slot;
+      const char* scope_names[] = {"Quality preset", "Quality + Multi-Pass",
+                                   saved_slot ? "Preset" : "Full configuration backup"};
       ImGui::TextWrapped("%s: %s", ui::Tr("Export scope"), ui::Tr(scope_names[static_cast<int>(preview.scope)]));
       ImGui::TextWrapped("%s", ui::Tr("Review which settings will change before applying this preset."));
-      if (preview.scope == presets::Scope::FULL) {
+      if (full_backup) {
         ImGui::TextColored(ui::CurrentTheme().warn, "%s", ui::Tr("Full backups are not guaranteed to work across games."));
         ui::Checkbox(ui::Tr("Confirm the full backup scope shown below"), &confirm_full);
       }
@@ -1743,7 +1972,7 @@ inline void DrawManager() {
         ImGui::TextColored(ui::CurrentTheme().warn, "%s", ui::Tr("Unsupported model requests are preserved; the runtime uses the existing fallback policy."));
       }
       DrawRows(rows);
-      ImGui::BeginDisabled(preview.scope == presets::Scope::FULL && !confirm_full);
+      ImGui::BeginDisabled(full_backup && !confirm_full);
       if (ui::ActionButton(ui::Tr("Confirm and apply preset"), "apply_preset")) {
         const auto refreshed = Preview(preview, compatibility);
         const bool changed = rows.size() != refreshed.size() || !std::equal(rows.begin(), rows.end(), refreshed.begin(), [](const auto& left, const auto& right) { return left.key == right.key && left.before == right.before; });
@@ -1766,11 +1995,13 @@ inline void DrawManager() {
         profile_ui::confirm_replace = false;
       }
       ui::Checkbox(ui::Tr("Confirm replacing or clearing this slot"), &profile_ui::confirm_replace);
-      ImGui::BeginDisabled((preview.scope == presets::Scope::FULL && !confirm_full)
+      ImGui::BeginDisabled((full_backup && !confirm_full)
                            || !profile_ui::loaded || !profile_ui::writable
                            || (profile_ui::state.slots[profile_ui::edit_index].populated && !profile_ui::confirm_replace));
-      if (ui::ActionButton(ui::Tr("Assign NR fields to custom slot"), "import_to_slot")) {
-        AssignPreviewToSlot(profile_ui::edit_index);
+      const auto* import_label = saved_slot || (full_backup && compatibility)
+          ? "Import profile" : "Assign NR fields to custom slot";
+      if (ui::ActionButton(ui::Tr(import_label), "import_to_slot")) {
+        AssignPreviewToSlot(profile_ui::edit_index, false);
       }
       ImGui::EndDisabled();
       ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Cancel import")).x + ImGui::GetStyle().FramePadding.x * 2.f);
@@ -1799,14 +2030,16 @@ inline void DrawManager() {
   ImGui::EndPopup();
 }
 
-inline void DrawEntry(bool multipass = false, bool management_only = false) {
+inline void DrawEntry(bool multipass = false, bool management_only = false,
+                      reshade::api::effect_runtime* runtime = nullptr, float quick_width = 0.f,
+                      bool show_current_association = true, profile_ui::QuickButtonBand* button_band = nullptr) {
   ImGui::PushID("presets");
   bool open = false;
   if (!multipass && !management_only) {
-    open = profile_ui::DrawQuick();
+    open = profile_ui::DrawQuick(runtime, quick_width, show_current_association, button_band);
   }
   if (multipass && profile_ui::active >= 0) {
-    ImGui::TextWrapped("%s: %s", ui::Tr("NR Profiles"), profile_ui::Name(profile_ui::active).c_str());
+    ImGui::TextWrapped("%s: %s", ui::Tr("Pipeline profiles"), profile_ui::Name(profile_ui::active).c_str());
   }
   if (!multipass && management_only) {
     open = ui::ActionButton(ui::Tr("Manage profiles"), "open_presets");
@@ -1867,16 +2100,14 @@ inline void DrawEntry(bool multipass = false, bool management_only = false) {
                     (std::min)(sizeof(profile_ui::rename), value.size() + 1));
         path[0] = '\0';
         if (task == Task::EXPORT) {
-          document = {.metadata = {{"name", value}},
-                      .scope = presets::Scope::QUALITY_MULTIPASS,
-                      .settings = profile_ui::state.slots[index].snapshot};
           // Official snapshots cache the last application. Template + overrides
           // is authoritative even when this official slot is not active.
           try {
-            document.settings = profile_ui::ResolveSlot(index, profile_ui::state.slots[index]);
+            document = presets::SlotDocument({{"name", value}},
+                                             profile_ui::ResolveSlot(index, profile_ui::state.slots[index]));
           } catch (const std::exception& exception) {
             notice = exception.what();
-            document.settings = Json::object();
+            document = {};
           }
           if (library_path.empty()) {
             Start(Job::REFRESH);
@@ -2006,7 +2237,7 @@ inline void DrawEntry(bool multipass = false, bool management_only = false) {
               ImGui::TextWrapped("%s",
                                  ui::Tr("Copies the original official "
                                         "template, without personal changes."));
-              const char* sources[] = {"NR Lite", "NR Balanced", "NR Max"};
+              const char* sources[] = {"Lite", "Balanced", "Max"};
               ImGui::SetNextItemWidth(-1.f);
               const int chosen =
                   ui::Segmented("##copy_official", sources, 3,
@@ -2039,7 +2270,7 @@ inline void DrawEntry(bool multipass = false, bool management_only = false) {
               } else if (task == Task::CLEAR) {
                 profile_ui::ClearSlot(index);
               } else {
-                profile_ui::Request(profile_ui::Action::RESTORE, index);
+                profile_ui::Request(profile_ui::Action::RESTORE, index, runtime);
               }
               notice = profile_ui::notice;
               replace = false;
@@ -2052,20 +2283,21 @@ inline void DrawEntry(bool multipass = false, bool management_only = false) {
             ImGui::SetNextItemWidth(-1.f);
             ui::text_input::DrawLabeled(ui::Tr("Preset name"), name,
                                         sizeof(name));
-            if (ui::ActionButton(ui::Tr("Choose export file"),
+            if (ui::ActionButton(ui::Tr(ui::controller::gamepad_mode ? "Export file path" : "Choose export file"),
                                  "choose_export")) {
               std::filesystem::path filename;
               std::string error;
-              if (presets::MakeFilename(name, &filename, &error)) {
+              if (ui::controller::gamepad_mode) {
+                ui::text_input::RequestControllerField(ui::Tr("Export file path"));
+              } else if (presets::MakeFilename(name, &filename, &error)) {
                 Start(Job::CHOOSE_EXPORT, filename);
               } else {
                 notice = error;
               }
             }
-            ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Browse folder")).x +
-                               ImGui::GetStyle().FramePadding.x * 2.f);
-            if (ui::ActionButton(ui::Tr("Browse folder"), "choose_folder")) {
-              Start(Job::CHOOSE_FOLDER);
+            if (!ui::controller::gamepad_mode) {
+              ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Browse folder")).x + ImGui::GetStyle().FramePadding.x * 2.f);
+              if (ui::ActionButton(ui::Tr("Browse folder"), "choose_folder")) Start(Job::CHOOSE_FOLDER);
             }
             ImGui::SetNextItemWidth(-1.f);
             ui::text_input::DrawLabeled(ui::Tr("Export file path"), path,
@@ -2083,8 +2315,9 @@ inline void DrawEntry(bool multipass = false, bool management_only = false) {
             }
             ImGui::EndDisabled();
           } else if (task == Task::IMPORT) {
-            if (ui::ActionButton(ui::Tr("Choose preset file"), "choose_import")) {
-              Start(Job::CHOOSE_IMPORT);
+            if (ui::ActionButton(ui::Tr(ui::controller::gamepad_mode ? "File path" : "Choose preset file"), "choose_import")) {
+              if (ui::controller::gamepad_mode) ui::text_input::RequestControllerField(ui::Tr("File path"));
+              else Start(Job::CHOOSE_IMPORT);
             }
             ImGui::SetNextItemWidth(-1.f);
             ui::text_input::DrawLabeled(ui::Tr("File path"), path,
@@ -2098,25 +2331,25 @@ inline void DrawEntry(bool multipass = false, bool management_only = false) {
               ImGui::TextWrapped(
                   "%s",
                   ui::Tr("Review which settings will change before applying this preset."));
-              if (preview.scope == presets::Scope::FULL) {
+              const bool saved_slot = presets::IsSlotDocument(preview);
+              const bool full_backup = preview.scope == presets::Scope::FULL && !saved_slot;
+              if (full_backup) {
+                ui::Checkbox(ui::Tr("Include game compatibility settings"), &compatibility);
                 ui::Checkbox(
                     ui::Tr("Confirm the full backup scope shown below"),
                     &confirm_full);
               }
-              auto slot_rows = SlotPreview(index);
-              std::erase_if(slot_rows, [](const auto& row) {
-                return !profile_ui::Managed(row.key);
-              });
-              DrawRows(slot_rows);
+              DrawRows(SlotPreview(index));
               if (current.populated) {
                 ui::Checkbox(ui::Tr("Confirm replacing or clearing this slot"),
                              &replace);
               }
               ImGui::BeginDisabled(
                   (current.populated && !replace) ||
-                  (preview.scope == presets::Scope::FULL && !confirm_full));
-              if (ui::ActionButton(ui::Tr("Assign NR fields to custom slot"),
-                                   "import_to_slot")) {
+                  (full_backup && !confirm_full));
+              const auto* import_label = saved_slot || (full_backup && compatibility)
+                  ? "Import profile" : "Assign NR fields to custom slot";
+              if (ui::ActionButton(ui::Tr(import_label), "import_to_slot")) {
                 AssignPreviewToSlot(index);
                 replace = false;
               }

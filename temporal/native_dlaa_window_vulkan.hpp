@@ -17,6 +17,13 @@ struct PresentDlaaReceipt {
   uint64_t source_epoch = 0, source_sequence = 0;
   int64_t accepted_ns = 0;
   bool experimental_jitter = false;
+  // Keep the game's accepted write separate from a Present feature hit.
+  scene_feed::SrSize size;
+  sr::Source source = sr::Source::NATIVE;
+  sr::GameMode game_mode = sr::GameMode::UNKNOWN;
+  bool original_sdk = false;
+  uint64_t sr_token = 0;
+  int64_t upstream_ns = 0;
 };
 
 template <size_t Bytes>
@@ -34,7 +41,7 @@ static_assert(DlaaPrepareShader[0] == 0x07230203u && DlaaVertexShader[0] == 0x07
 
 struct DlaaWindowCommands {
   vulkan_backend::Device device;
-  static constexpr size_t SLOT_COUNT = 3;
+  static constexpr size_t SLOT_COUNT = temporal_backend::RING_SIZE;
   struct Slot {
     VkCommandBuffer list = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -138,13 +145,16 @@ struct DlaaWindowCommands {
 
 class NativeDlaaWindow {
  public:
-  explicit NativeDlaaWindow(const vulkan_backend::Device& device, VkImageUsageFlags usage, VkQueueFlags queue_flags)
-      : commands_(std::make_shared<DlaaWindowCommands>(device)), usage_(usage), queue_flags_(queue_flags) {}
+  NativeDlaaWindow(const vulkan_backend::Device& device, VkImageUsageFlags usage, VkQueueFlags queue_flags,
+                   sr::Settings settings)
+      : commands_(std::make_shared<DlaaWindowCommands>(device)), usage_(usage), queue_flags_(queue_flags),
+        settings_(settings) {}
   NativeDlaaWindow(const NativeDlaaWindow&) = delete;
   NativeDlaaWindow& operator=(const NativeDlaaWindow&) = delete;
 
-  bool NeedsReplacement(const std::shared_ptr<native_dlaa::RuntimeVk>& runtime, const VkRect2D& region) const noexcept {
-    return runtime_ != runtime
+  bool NeedsReplacement(const std::shared_ptr<native_dlaa::RuntimeVk>& runtime, const VkRect2D& region,
+                        const sr::Settings& settings) const noexcept {
+    return runtime_ != runtime || settings_ != settings
            || (phase_.load(std::memory_order_acquire) == Phase::FAILED && startup_.result == native_dlaa::ResultVk::BUSY)
            || (region_.extent.width != 0 && (region_.offset.x != region.offset.x || region_.offset.y != region.offset.y || region_.extent.width != region.extent.width || region_.extent.height != region.extent.height));
   }
@@ -237,9 +247,12 @@ class NativeDlaaWindow {
   }
 
   PresentDlaaWrite Record(reshade::api::device* host, const vulkan_backend::Source& source,
-                          const vulkan_backend::EstimatedMotionReceipt& receipt, float frame_ms) {
+                          const vulkan_backend::EstimateReceipt& receipt, float frame_ms) {
     using native_dlaa::ResultVk;
     using temporal_backend::MotionSourceDx12;
+    if (!EffectiveNativeDlaaEnabled() || sr::ReadSettings() != settings_) {
+      return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_settings_changed"}};
+    }
     if (unresolved_ != 0 || phase_.load(std::memory_order_acquire) != Phase::LIVE) {
       return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_feature_preparing"}};
     }
@@ -252,11 +265,13 @@ class NativeDlaaWindow {
         || guides.source_epoch != source.source_epoch || guides.source_sequence != source.source_sequence) {
       return {.status = {.result = ResultVk::BUSY, .reason = "current_guides_not_ready"}};
     }
-    const auto provider = (receipt.source == MotionSourceDx12::AMD_ESTIMATED  ? native_dlaa::EstimatedMotionVk::AMD
-                           : receipt.source == MotionSourceDx12::NV_ESTIMATED ? native_dlaa::EstimatedMotionVk::NVOF
-                                                                              : native_dlaa::EstimatedMotionVk::NONE);
-    if (provider == native_dlaa::EstimatedMotionVk::NONE || !guides.motion_ready) {
-      return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_no_current_estimated_motion"}};
+    using native_dlaa::MotionSourceVk;
+    const auto provider = (receipt.motion_source == MotionSourceDx12::NATIVE        ? MotionSourceVk::NATIVE
+                           : receipt.motion_source == MotionSourceDx12::AMD_ESTIMATED ? MotionSourceVk::AMD
+                           : receipt.motion_source == MotionSourceDx12::NV_ESTIMATED  ? MotionSourceVk::NVOF
+                                                                                      : MotionSourceVk::NONE);
+    if (provider == MotionSourceVk::NONE || !guides.motion_ready) {
+      return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_no_current_motion"}};
     }
     // The estimator imports one normalized reverse-Z surface for this source
     // before this queue's Evaluate. The same binding accepts a fallback plane.
@@ -264,6 +279,11 @@ class NativeDlaaWindow {
       return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_no_current_depth"}};
     }
     auto input = Input(source);
+    if (receipt.raster_jitter_uv) {
+      input.jitter = native_dlaa::FrameJitterVk::MEASURED;
+      input.frame.jitter_x = (*receipt.raster_jitter_uv)[0] * source.visible.extent.width;
+      input.frame.jitter_y = (*receipt.raster_jitter_uv)[1] * source.visible.extent.height;
+    }
     const auto color = Color(host, source, &input);
     if (color.result != ResultVk::READY) return {.status = color};
     DlaaWindowCommands::Slot* selected = nullptr;
@@ -295,7 +315,9 @@ class NativeDlaaWindow {
     input.frame.depth = read(guides.depth, guides.depth_view, VK_FORMAT_R16_SFLOAT, guides.depth_layout);
     input.frame.delta_ms = frame_ms;
     input.frame.reset = source.reset;
-    input.frame.estimated_motion = provider;
+    // The common import already normalized game vectors to unjittered UV,
+    // just like optical flow. PresentVk scales either source exactly once.
+    input.frame.motion_source = provider;
     input.guides_generation = guides.source_epoch;
     input.guides_sequence = guides.source_sequence;
     input.motion_ready = guides.motion_ready;
@@ -398,6 +420,7 @@ class NativeDlaaWindow {
   native_dlaa::StatusVk startup_{.result = native_dlaa::ResultVk::BUSY, .reason = "vulkan_dlaa_feature_preparing"};
   const VkImageUsageFlags usage_;
   const VkQueueFlags queue_flags_;
+  const sr::Settings settings_;
   VkRect2D region_{};
   static constexpr uint64_t COLD_RECORDING = 1;
   uint64_t unresolved_ = 0, next_recording_ = COLD_RECORDING;
@@ -410,7 +433,8 @@ class NativeDlaaWindow {
             .color_space = source.color_space,
             .jitter = native_dlaa::FrameJitterVk::EXPERIMENTAL_ZERO,
             .storage_image_write_without_format = true,
-            .queue_flags = queue_flags_};
+            .queue_flags = queue_flags_,
+            .settings = settings_};
   }
 
   native_dlaa::StatusVk Color(reshade::api::device* host, const vulkan_backend::Source& source, native_dlaa::PresentInputVk* input) {

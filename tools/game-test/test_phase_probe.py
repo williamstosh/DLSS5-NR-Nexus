@@ -105,6 +105,18 @@ class PhaseProbeTests(unittest.TestCase):
         self.assertEqual(group['repeats_previous'], [1])
         self.assertEqual(group['repeats_current'], [2])
         self.assertEqual(group['plane_order'], [0, 3, 4, 2])
+        owner = dict(Output='15', OutputDevice='21', OutputView='0', OutputGeneration='2')
+        turn = dict(Sequence=str(group['sequence']), Epoch='2', Motion='reconstructed', Depth='discovered')
+        scene_trace = dict(valid=True, pid=123, qpc_frequency=1000, scene_events=[
+            dict(task='AmdFlowDx11NrUse', qpc=100,
+                 fields=dict(owner, SourceEpoch=str(group['epoch']), SourceSequence=turn['Sequence'])),
+            dict(task='SceneConsumer', qpc=101, fields=dict(owner, **turn, Consumer='nr')),
+            dict(task='SceneConsumer', qpc=102, fields=dict(owner, **turn, Consumer='fg')),
+            dict(task='SceneConsumer', qpc=103, fields=dict(owner, **turn, Consumer='sr', OutputView='1'))])
+        phase_report.attach_guides(dict(pid=123, periods={'test': result}, etl_sha256='proof'), scene_trace,
+                                   dict(pid=123, start_qpc=0, end_qpc=250, qpc_frequency=1000, etl_sha256='proof'))
+        self.assertEqual([r['Consumer'] for r in group['scene_consumers']], ['nr', 'fg'])
+        self.assertEqual(result['comparable_pairs'], 1)
         events.append(dict(events[0], qpc=251))
         timing['groups'].append(dict(timing['groups'][0], screens=[245, 251]))
         self.assertEqual(report()['comparable_pairs'], 1)

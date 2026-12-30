@@ -4,6 +4,7 @@
 #include <d3d11_4.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -19,6 +20,8 @@
 #include <nvsdk_ngx_helpers.h>
 
 #include "../sr/runtime_dx11.hpp"
+#include "../sr/scene_dx11.hpp"
+#include "scene_ue4_fixture.hpp"
 
 namespace sr_runtime_dx11_cases {
 
@@ -26,7 +29,7 @@ namespace addon = renodx::addons::dlss5;
 namespace sr = addon::sr;
 namespace native = addon::internal;
 
-inline int Run(const char* project_id_path) {
+inline int Run(const char* project_id_path, bool single_threaded = false) {
   native::addon_module = GetModuleHandleW(nullptr);
   reshade::internal::get_reshade_module_handle(native::addon_module);
   addon::lastgasp::Install(native::addon_module, native::kAddonVersion);
@@ -45,8 +48,10 @@ inline int Run(const char* project_id_path) {
   constexpr const D3D_FEATURE_LEVEL* levels = nullptr;
   constexpr UINT level_count = 0;
 #endif
-  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, level_count,
-                  D3D11_SDK_VERSION, &device, nullptr, &context)) && SUCCEEDED(device->CreateDeferredContext(0, &deferred)),
+  const UINT flags = single_threaded ? D3D11_CREATE_DEVICE_SINGLETHREADED : 0;
+  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, level_count,
+                  D3D11_SDK_VERSION, &device, nullptr, &context))
+            && (single_threaded || SUCCEEDED(device->CreateDeferredContext(0, &deferred))),
         "create the application's D3D11 hardware contexts");
   const auto* identity = renodx::utils::directx::NativeIdentity(device.Get());
   native::hooks_enabled = true;
@@ -159,8 +164,10 @@ inline int Run(const char* project_id_path) {
   sr::enabled = true;
   sr::preset = 11;
   auto invalid = frame;
-  invalid.immediate = deferred.Get();
-  Check(sr::DispatchDx11(invalid) == sr::DispatchResult::BYPASS, "deferred contexts cannot dispatch NGX");
+  if (!single_threaded) {
+    invalid.immediate = deferred.Get();
+    Check(sr::DispatchDx11(invalid) == sr::DispatchResult::BYPASS, "deferred contexts cannot dispatch NGX");
+  }
   invalid = frame;
   invalid.source = sr::Source::NATIVE;
   Check(sr::DispatchDx11(invalid) == sr::DispatchResult::BYPASS, "native DLSS cannot re-enter translation");
@@ -177,8 +184,8 @@ inline int Run(const char* project_id_path) {
     Check(restored.Get() == game_srv.Get() && topology == D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP,
           "both the game resource and input assembler state survive NGX");
   };
-  const auto read_output = [&] {
-    context->CopyResource(readback.Get(), output.Get());
+  const auto read_output = [&](ID3D11Texture2D* source) {
+    context->CopyResource(readback.Get(), source);
     std::vector<Pixel> image(blank.size());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "read the next application copy");
@@ -215,7 +222,7 @@ inline int Run(const char* project_id_path) {
               && observed.output_width == OUTPUT_WIDTH && observed.output_height == OUTPUT_HEIGHT,
           "a single D3D11 dispatch carries the shared settings and original dimensions");
     check_bindings();
-    return read_output();
+    return read_output(output.Get());
   };
   run(true);
   const auto first = sr::Snapshot();
@@ -229,7 +236,115 @@ inline int Run(const char* project_id_path) {
   Check(first.token != sr::Snapshot().token, "switching preset recreates the feature");
   sr::RetireDx11(frame.source, frame.context);
   sr::CollectDx11();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  {
+    const auto history = sr::internal::ReadChangesDx11();
+    Check(history.count >= 3, "DEV observed a recreation and retirement");
+    const auto& changed = history.events[(history.count - 3) % history.events.size()];
+    const auto& created = history.events[(history.count - 2) % history.events.size()];
+    const auto& retired = history.events[(history.count - 1) % history.events.size()];
+    Check(changed.reason == "key_changed" && changed.previous.settings.preset == 11 && changed.key.settings.preset == 10
+              && changed.old_token == first.token && changed.lifetime == created.lifetime && created.reason == "created"
+              && created.token && created.token != first.token && created.create_ns > 0
+              && retired.reason == "retire" && retired.old_token == created.token,
+          "an observed SDK token change and a later explicit retirement have distinct causes");
+  }
+#endif
   Check(!sr::Snapshot().active && native::create_contracts.empty(), "completed streams retire on the D3D11 fence");
+  if (single_threaded) {
+    Check(sr::internal::registry11.devices->front().application_thread == GetCurrentThreadId(),
+          "the SDK session belongs to the original single-threaded application context");
+    Check(native::Shutdown(false) && !sr::HasDeviceDx11(identity), "single-threaded SR release on the application thread");
+    std::cout << "PASS case=sr-runtime-dx11-single evidence=NATIVE_NGX+NATIVE_GPU\n";
+    return 0;
+  }
+  const auto original_preset = sr::preset.exchange(sr::RECOMMENDED_PRESET);
+  for (const bool upscale : {false, true}) {
+    // Exercise real DLAA and SR on synthetic engine bindings.
+    // The no-op test shader supplies metadata, not game bytecode.
+    namespace scene = sr::scene_dx11;
+    scene::ue4::test::Fixture fixture;
+    const uint32_t scene_width = upscale ? OUTPUT_WIDTH / 2 : OUTPUT_WIDTH;
+    const uint32_t scene_height = upscale ? OUTPUT_HEIGHT / 2 : OUTPUT_HEIGHT;
+    Check(upscale ? fixture.SetupTaau(context.Get(), scene_width, scene_height, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                  : fixture.Setup(context.Get(), OUTPUT_WIDTH, OUTPUT_HEIGHT), "create synthetic temporal resources");
+    std::vector<uint32_t> scene_color(scene_width * scene_height);
+    for (size_t i = 0; i < scene_color.size(); ++i) {
+      scene_color[i] = (i % scene_width < scene_width / 2 ? 0x3c0u : (0x3c0u << 11));
+    }
+    const D3D11_BOX area{0, 0, 0, scene_width, scene_height, 1};
+    context->UpdateSubresource(fixture.resources.inputs[1].Get(), 0, &area, scene_color.data(), scene_width * 4, 0);
+    fixture.pass.frame.epoch = upscale ? 2 : 1;
+    const auto prior = sr::Snapshot();
+    const auto begin = scene::Snapshot();
+    for (uint32_t i = 0; i < 5; ++i) {
+      const bool conditional = i >= 3;
+      const float exposure = (i % 2 ? .5f : .25f);
+      if (conditional) fixture.UseGpuView();
+      if (i) {
+        Check(fixture.Advance(exposure), "exchange native history surfaces");
+      }
+      ++native::present_generation;
+      scene::OnPresent(context.Get(), i, fixture.pass.frame.epoch, true, true, sr::DispatchDx11, sr::RetireDx11);
+      const bool handled = scene::OnPass(context.Get(), fixture.pass, fixture.resources);
+      Check(handled == (i != 0), "warm history before replacing the temporal pass");
+      // Complete the same downstream copy before polling the decoded camera.
+      // Production reads are non-blocking and discard an unconfirmed motion field.
+      const auto resolved = handled ? read_output(fixture.resources.outputs[0].Get()) : std::vector<Pixel>{};
+      bool delivered = false, continuous = false;
+      const auto fields = scene::Read(context.Get(), i + 1, fixture.pass.frame.epoch, &delivered, &continuous);
+      Check(fields && fields->motion && fields->depth && fields->scene_linear == conditional
+                && delivered == (handled && !conditional) && continuous == handled,
+            "decoded same-pass guides, continuity and delivery remain available");
+      check_bindings();
+      if (!handled) continue;
+      const auto observation = sr::Snapshot();
+      Check(observation.active && observation.api == sr::Api::DX11 && observation.source == sr::Source::TEMPORAL
+                && observation.requested.preset == sr::RECOMMENDED_PRESET && observation.create_preset == (upscale ? 13 : 11)
+                && !observation.pending
+                && observation.create_quality == (upscale ? NVSDK_NGX_PerfQuality_Value_MaxPerf : NVSDK_NGX_PerfQuality_Value_DLAA)
+                && observation.render_confirmed && observation.render_width == scene_width && observation.render_height == scene_height
+                && observation.output_width == OUTPUT_WIDTH && observation.output_height == OUTPUT_HEIGHT
+                && observation.successes == prior.successes + i && observation.evaluations == prior.evaluations + i,
+            "one real DLSS evaluation using the game's render and output extents");
+      const auto& streams = sr::internal::registry11.devices->front().streams;
+      Check(streams.size() == 1 && streams.front().parameters, "single live temporal feature");
+      const auto* params = streams.front().parameters;
+      float pre_exposure = 0, scale_x = 0, scale_y = 0;
+      int reset = -1;
+      Check(NVSDK_NGX_SUCCEED(params->Get(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, &pre_exposure))
+                && pre_exposure == (conditional ? 1.f : exposure)
+                && NVSDK_NGX_SUCCEED(params->Get(NVSDK_NGX_Parameter_Reset, &reset)) && reset == (i == 1 || i == 3)
+                && NVSDK_NGX_SUCCEED(params->Get(NVSDK_NGX_Parameter_MV_Scale_X, &scale_x)) && scale_x == scene_width
+                && NVSDK_NGX_SUCCEED(params->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &scale_y)) && scale_y == scene_height
+                && addon::bridge::GetD3D11Resource(params, NVSDK_NGX_Parameter_Color) == fields->color.Get()
+                && addon::bridge::GetD3D11Resource(params, NVSDK_NGX_Parameter_MotionVectors) == fields->motion.Get()
+                && addon::bridge::GetD3D11Resource(params, NVSDK_NGX_Parameter_Depth) == fields->depth.Get()
+                && addon::bridge::GetD3D11Resource(params, NVSDK_NGX_Parameter_Output) != fixture.resources.outputs[0].Get(),
+            "NGX consumes the decoded guides and writes a private target");
+      Check(std::ranges::all_of(resolved, [](const Pixel& pixel) { return pixel[3] == 0; }),
+            "the application receives RGB with the original temporal alpha convention");
+      if (conditional) {
+        const auto receipt = scene::Poll(context.Get(), fixture.pass.frame.epoch);
+        Check(receipt && receipt->sequence == fixture.pass.frame.sequence && receipt->valid && receipt->committed
+                  && receipt->render_width == scene_width && receipt->render_height == scene_height
+                  && receipt->output_width == OUTPUT_WIDTH && receipt->output_height == OUTPUT_HEIGHT,
+              "the GPU selected the private NGX result for the same frame");
+      }
+    }
+    const auto end = scene::Snapshot();
+    Check(end.commits == begin.commits + 4 && end.attempts == begin.attempts + 4
+              && end.upscaled_commits == begin.upscaled_commits + (upscale ? 4 : 0)
+              && end.conditional == begin.conditional + 2, "two direct and two GPU-confirmed temporal outputs");
+    scene::Reset();
+    sr::CollectDx11();
+    Check(!sr::Snapshot().active && native::create_contracts.empty(), "retire the temporal stream after readback");
+    std::cout << "D3D11 temporal synthetic " << (upscale ? "SR" : "DLAA") << " render=" << scene_width << 'x' << scene_height
+              << " output=" << OUTPUT_WIDTH << 'x' << OUTPUT_HEIGHT << " decoded=" << end.decoded - begin.decoded
+              << " committed=" << end.commits - begin.commits << " gpu_confirmed=" << end.conditional - begin.conditional
+              << " preExposure=0.5,0.25,1,1 alpha=0 readback=red+green\n";
+  }
+  sr::preset = original_preset;
 #if defined(NR_NEXUS_TEST_FSR3_DX11_SDK)
   // Use the warmed device, but a fresh SDK-owned context. None of the
   // three calls below submits a synthetic FrameDx11 to the translator.
@@ -299,7 +414,7 @@ inline int Run(const char* project_id_path) {
                 && addon::bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output) == output.Get(),
             "the NGX parameters reference the SDK's original textures");
     }
-    return read_output();
+    return read_output(output.Get());
   };
   const auto sdk_before = submit(false);
   const auto translated = submit(true);
@@ -373,7 +488,7 @@ inline int Run(const char* project_id_path) {
         .InRenderSubrectDimensions = {WIDTH, HEIGHT}, .InReset = 1, .InFrameTimeDeltaInMsec = frame.frame_time_ms};
     Check(NVSDK_NGX_SUCCEED(NGX_D3D11_EVALUATE_DLSS_EXT(context.Get(), created, allocated, &evaluation)),
           "game evaluates the same native feature once");
-    read_output();
+    read_output(output.Get());
     const auto observed = sr::Snapshot();
     native_version = observed.runtime;
     std::cout << "D3D11 SR native allocated_callbacks=0 creates=" << observed.creates - prior.creates

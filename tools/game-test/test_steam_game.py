@@ -16,6 +16,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from project_temp import project_temporary_directory
 
 
+class UnityLauncherTests(unittest.TestCase):
+    def test_foreground_launcher_selects_only_unique_native_play_button(self):
+        fake = SimpleNamespace(cfg={'game':'the-forest'}, window={'title':'TheForest Configuration'},
+                               activate=Mock(), out=Path('.'), event=Mock())
+        with (patch.object(steam_game.desktop, 'capture'),
+              patch.object(steam_game.desktop, 'visible_child_buttons',
+                           return_value=[dict(title='Quit', x=1, y=2), dict(title='&Play!', x=3, y=4)]),
+              patch.object(steam_game.desktop, 'click') as click):
+            self.assertTrue(steam_game.SteamSession.forest_config_launcher(fake))
+            click.assert_called_once_with(fake.window, 3, 4, activate=False)
+            fake.window['title'] = 'The Forest'
+            self.assertFalse(steam_game.SteamSession.forest_config_launcher(fake))
+            click.assert_called_once()
+
+    def test_launcher_no_guess_on_ambiguous_button(self):
+        fake = SimpleNamespace(cfg={'game':'the-forest'}, window={'title':'TheForest Configuration'},
+                               activate=Mock(), out=Path('.'), event=Mock())
+        with (patch.object(steam_game.desktop, 'capture'),
+              patch.object(steam_game.desktop, 'visible_child_buttons', return_value=[dict(title='Quit', x=1, y=2)]),
+              patch.object(steam_game.desktop, 'click') as click):
+            with self.assertRaisesRegex(RuntimeError, 'Play button not identified'):
+                steam_game.SteamSession.forest_config_launcher(fake)
+            click.assert_not_called()
+
+
 class NativeGameControlTests(unittest.TestCase):
     def test_native_proxy_is_restored_even_when_capture_fails(self):
         with project_temporary_directory() as temporary:
@@ -124,6 +149,144 @@ class SteamLaunchTests(unittest.TestCase):
                 settings.unlink()
                 fresh = steam_game.resolve_target(args)
                 self.assertIn(str(settings), fresh["restorable_files"])
+
+    def test_the_forest_original_passive_window_protects_existing_files(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            steam = root / "Steam"
+            binary = steam / "steamapps/common/The Forest"
+            source = root / "AppData/LocalLow/SKS/TheForest"
+            original = source / "123/SinglePlayer/Slot1/__RESUME__"
+            sequel = root / "AppData/LocalLow/Endnight/SonsOfTheForest/Saves/unrelated"
+            ini = binary / "ReShade.ini"
+            addon = binary / steam_game.MODULES[0]
+            exe = binary / "TheForest.exe"
+            for path in (steam / "steam.exe", exe, ini, addon, original, sequel):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+            (steam / "steamapps/appmanifest_242760.acf").write_text(
+                '"appid" "242760" "installdir" "The Forest" "buildid" "123"', encoding="utf-8")
+            args = SimpleNamespace(game="the-forest", scene="window", launch_arg=[], candidate_dir=None,
+                                   capture_seconds=0, capture_script=None)
+            location = (steam, *steam_game.discover_install(steam, steam_game.PROFILES[args.game]))
+            with patch.dict(steam_game.os.environ, USERPROFILE=str(root), LOCALAPPDATA=str(root / "Local")):
+                cfg = steam_game.resolve_target(args, location=location)
+                self.assertEqual(cfg["app_id"], "242760")
+                self.assertEqual(cfg["executable"], str(exe))
+                self.assertCountEqual(cfg["lock_files"], [str(original), str(addon)])
+                self.assertEqual(cfg["restorable_files"], [str(ini)])
+                original.unlink()
+                fresh = steam_game.resolve_target(args, location=location)
+                self.assertEqual(fresh["lock_files"], [str(addon)])
+                # Original Unity game may use the very same private ReShade
+                # add-on fixture as the existing native DX11/12 host routes.
+                addon.unlink()
+                fixture = root / "fixture"
+                for relative in steam_game.MODULES:
+                    item = fixture / relative
+                    item.parent.mkdir(parents=True, exist_ok=True)
+                    item.write_bytes(b"fixture")
+                args.external_addon_path = fixture / steam_game.MODULES[0]
+                cfg = steam_game.resolve_target(args, location=location)
+                self.assertEqual(cfg["external_addon_path"], str(args.external_addon_path))
+                self.assertCountEqual(cfg["lock_files"], [str(fixture / rel) for rel in steam_game.MODULES])
+                self.assertNotIn(str(addon), cfg["lock_files"])
+
+    def test_re4_external_window_protects_saves_and_restores_configuration(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            steam = root / "Steam"
+            binary = steam / "steamapps/common/RESIDENT EVIL 4  BIOHAZARD RE4"
+            saves = steam / "userdata/123/2050650/remote/win64_save"
+            system, slot = saves / "data00-1.bin", saves / "data100Slot.bin"
+            index = saves.parents[1] / "remotecache.vdf"
+            auto = saves / "data000.bin"
+            ini, config = binary / "ReShade.ini", binary / "local_config.ini"
+            addon, *dependencies = [root / "fixture" / name for name in steam_game.MODULES]
+            for path in [steam / "steam.exe", binary / "re4.exe", ini, config, index, slot, system, addon, *dependencies]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+            (steam / "steamapps/appmanifest_2050650.acf").write_text(
+                '"appid" "2050650" "installdir" "RESIDENT EVIL 4  BIOHAZARD RE4" "buildid" "123"', encoding="utf-8")
+            args = SimpleNamespace(game="re4-dx12", scene="window", launch_arg=[], candidate_dir=None,
+                                   external_addon_path=addon, capture_seconds=0, capture_script=None)
+            location = (steam, *steam_game.discover_install(steam, steam_game.PROFILES[args.game]))
+            cfg = steam_game.resolve_target(args, location=location)
+            self.assertEqual(cfg["executable"], str(binary / "re4.exe"))
+            self.assertFalse(cfg.get("direct_steam_environment"))
+            self.assertEqual(cfg["steam_args"], [])
+            self.assertCountEqual(cfg["lock_files"], list(map(str, [addon, *dependencies, slot])))
+            self.assertCountEqual(cfg["restorable_files"], list(map(str, [config, ini, system, auto])))
+            self.assertEqual(cfg["snapshot_files"], [str(index)])
+            runner = steam_game.runner
+            with runner.protected_game_run(cfg, root / "attempt", runner.protected_game_files(cfg)):
+                self.assertEqual(ini.read_bytes(), b"original")
+                with self.assertRaises(PermissionError):
+                    slot.write_bytes(b"changed")
+                with self.assertRaises(PermissionError):
+                    addon.write_bytes(b"changed")
+                with self.assertRaises(PermissionError):
+                    dependencies[0].write_bytes(b"changed")
+                for path in [config, system, auto, index]:
+                    path.write_bytes(b"changed")
+            for path in [config, system, slot]:
+                self.assertEqual(path.read_bytes(), b"original")
+            self.assertFalse(auto.exists())
+            self.assertEqual(index.read_bytes(), b"changed")
+            auto.write_bytes(b"existing")
+            self.assertIn(str(auto), steam_game.resolve_target(args, location=location)["lock_files"])
+
+    def test_re4_loaded_modules_distinguish_local_mods_from_system_libraries(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            binary = root / "game"
+            addon = root / "fixture" / steam_game.MODULES[0]
+            session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            session.cfg = dict(executable=str(binary / "re4.exe"), external_addon_path=str(addon))
+            session.out, session.window = root, {"pid": 72}
+            loaded = [addon, binary / "dxgi.dll", binary / "D3D12/D3D12Core.dll", root / "System32/d3d12.dll"]
+            session.verify_re4_modules(loaded, "loaded")
+            for name in ("dinput8.dll", "D3D12.dll", "XAPOFX1_5.dll", "other.addon64"):
+                with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "isolation"):
+                    session.verify_re4_modules(loaded + [binary / name], "captured")
+            with self.assertRaisesRegex(RuntimeError, "identity_mismatch"):
+                session.verify_re4_modules([binary / addon.name], "captured")
+
+    def test_re4_capture_keeps_client_evidence_only_for_the_owned_single_window(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            addon = root / "fixture" / steam_game.MODULES[0]
+            addon.parent.mkdir()
+            addon.write_bytes(b"external")
+            session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            session.out, session.window, session.status = root, {"pid": 72, "hwnd": 18}, {}
+            session.cfg = dict(game="re4-dx12", steam_scene="window", load_timeout=10,
+                               executable=str(root / "game/re4.exe"), external_addon_path=str(addon),
+                               addon_sha256=steam_game.runner.sha(addon), capture_script="fixture.py")
+            session.activate = Mock()
+            session.refresh_startup_window = Mock(return_value=True)
+            history = []
+            session.capture_hold = Mock(side_effect=lambda: history.append("capture"))
+
+            def capture(window, path, *, activate):
+                self.assertFalse(activate)
+                self.assertEqual(window, session.window)
+                self.assertEqual(path.parent.name, steam_game.runner.output_lifecycle.CAPTURE_REVIEW)
+                path.write_bytes(b"test")
+                history.append(path.stem)
+                return {}
+
+            with (patch.object(steam_game, "bound_windows", return_value=[session.window]) as windows,
+                  patch.object(steam_game.desktop, "same_process", return_value=True),
+                  patch.object(steam_game.desktop, "modules", return_value=[addon]),
+                  patch.object(steam_game.desktop, "capture", side_effect=capture)):
+                session.smoke()
+                self.assertEqual(history, ["re4-window-before", "capture", "re4-window-after"])
+                self.assertTrue((root / "re4-modules-captured.json").is_file())
+                windows.return_value = [session.window, {"hwnd": 19}]
+                with self.assertRaisesRegex(RuntimeError, "unique"):
+                    session.re4_window_evidence("after")
+                self.assertEqual(len(history), 3)
 
     def test_rdr2_and_skyrim_window_profiles_bind_the_game_and_protect_existing_user_files(self):
         cases = [("rdr2", "1174180", "Red Dead Redemption 2", "RDR2.exe", "Rockstar Games/Red Dead Redemption 2",
@@ -236,6 +399,15 @@ class SteamLaunchTests(unittest.TestCase):
                              dict(pid=42, created=101, path=exe, hwnd=0, termination_authorized=True))
 
 
+    def test_re4_title_probe_stops_at_unrelated_prompts(self):
+        self.assertTrue(steam_game.re4_title_text("ESIOENT 4 开 始 游 戏 OCAPCOM CO 2005 ， 2023 ALL RIGHTS RESERVED."))
+        self.assertFalse(steam_game.re4_title_text("开始游戏 继续游戏 选项 退出"))
+        self.assertFalse(steam_game.re4_title_text("CAPCOM 2005 2023 Auto Save Warning"))
+        self.assertTrue(steam_game.re4_story_selected("主 线 故 事  佣 兵 模 式  进入主线故事，亲身体验这场噩梦"))
+        self.assertFalse(steam_game.re4_story_selected("主线故事 佣兵模式 设置选项 进入在线商店"))
+        self.assertTrue(steam_game.re4_continue_selected("继续游戏 新的游戏 游戏成绩 从上次存档处继续游戏"))
+        self.assertFalse(steam_game.re4_continue_selected("继续游戏 新的游戏 游戏成绩 开始新游戏"))
+
     def test_mhr_title_needs_the_real_prompt_and_game_name(self):
         self.assertTrue(steam_game.mhr_title_text("MONSTER HUNTER R I S E SUNBREAK 按 任 意 键 LTD"))
         self.assertTrue(steam_game.mhr_title_text("怪物獵人：按任意鍵"))
@@ -321,6 +493,63 @@ class SteamPreparationTests(unittest.TestCase):
     def append(self, rows):
         with self.log.open("a", encoding="utf-8") as stream:
             stream.write(rows)
+
+    def mock_steam_prompt(self):
+        self.client = dict(ProcessId=72, ExecutablePath=self.cfg["steam"])
+        self.inventory = self.enterContext(patch.object(steam_game.runner, "process_inventory",
+            side_effect=lambda path: [self.client] if path == self.cfg["steam"] else []))
+        self.created = steam_game.FILETIME_EPOCH + int(steam_game.datetime(2020, 1, 1).timestamp()) * 10_000_000
+        self.lifetime = self.enterContext(patch.object(steam_game.desktop, "retain_process_lifetime",
+            return_value=lambda: (self.created, 0)))
+        self.action = '[2020-01-02 12:00:00] GameAction [AppID 1332010, ActionID 61] : LaunchApp '
+        self.append(self.action + 'changed task to ShowGameArgs with ""\n')
+
+    def test_preflight_refuses_current_prompt_before_receipt_or_submission(self):
+        self.mock_steam_prompt()
+        session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+        session.cfg, session.out = self.cfg, self.out
+        for extra in ("", self.action + 'waiting for user response to ShowGameArgs "-UserDir=private"\n'
+                      + self.action.replace("1332010,", "13320100,") + 'changed task to Completed with ""\n'
+                      + '[2020-01-02 12:00:01] ExecCommandLine: "steam.exe -applaunch 1332010"\n'):
+            self.append(extra)
+            with (patch.object(steam_game.subprocess, "Popen") as submit,
+                  self.assertRaisesRegex(RuntimeError, "1332010.*61.*ShowGameArgs") as error):
+                session.launch()
+            self.assertNotIn("private", str(error.exception))
+            submit.assert_not_called()
+            self.assertFalse(self.pending.exists())
+
+    def test_preflight_skips_old_prompt_after_progress_or_newer_completed_action(self):
+        self.mock_steam_prompt()
+        for row in ('changed task to CreatingProcess with ""', 'changed task to Canceled with ""',
+                    'changed task to Failed with ""', 'changed task to Completed with ""'):
+            self.append(self.action + 'waiting for user response to ShowGameArgs ""\n')
+            self.append((self.action.replace("61]", "64]") if "Completed" in row else self.action) + row + '\n')
+            marker = steam_game.preflight_steam_launch(self.cfg["steam"], 1332010)
+            self.assertEqual(marker["offset"], self.log.stat().st_size)
+        self.inventory.assert_not_called()
+
+    def test_preflight_skips_prompt_from_another_client_lifetime(self):
+        self.mock_steam_prompt()
+        for lifetime in (None, lambda: (self.created, self.created + 100),
+                         lambda: (self.created + 2 * 86400 * 10_000_000, 0)):
+            self.lifetime.return_value = lifetime
+            steam_game.preflight_steam_launch(self.cfg["steam"], "1332010")
+        self.lifetime.reset_mock()
+        self.client["ExecutablePath"] = str(self.out / "other/steam.exe")
+        steam_game.preflight_steam_launch(self.cfg["steam"], "1332010")
+        self.lifetime.assert_not_called()
+
+    def test_preflight_rechecks_for_a_response_during_client_lookup(self):
+        self.mock_steam_prompt()
+        def inventory(path):
+            self.append(self.action + 'changed task to Completed with ""\n')
+            return [self.client]
+        self.inventory.side_effect = inventory
+        marker = steam_game.preflight_steam_launch(self.cfg["steam"], "1332010")
+        self.assertEqual(marker["offset"], self.log.stat().st_size)
+        self.append("fresh row\n")
+        self.assertEqual(steam_game.steam_tracking.log_delta(marker).splitlines(), ["fresh row"])
 
     def submit(self, command, *, first_task="CheckShaderDepotManifest", **kwargs):
         launch = json.loads(self.pending.read_text(encoding="utf-8"))
@@ -463,6 +692,26 @@ class SteamPreparationTests(unittest.TestCase):
         def inventory(*_):
             if self.now >= 306:
                 self.append(self.task.format("Canceled"))
+            return None
+
+        with patch.object(steam_game, "find_owned", side_effect=inventory), patch("builtins.print") as notify:
+            self.assertIsNone(steam_game.recover_launch(self.cfg, self.out, None))
+        self.assertGreaterEqual(self.now, 306)
+        notify.assert_called_once()
+
+    def test_cloud_exit_without_console_canceled_releases_recovery(self):
+        launch = self.pending_launch()
+        self.append(self.task.format("SynchronizingCloud"))
+        self.append(self.task.format("SynchronizingCloud").replace(
+            'changed task to SynchronizingCloud with ""', 'waiting for user response to SynchronizingCloud "syncfailed"'))
+        self.now = 300
+        cloud = self.out / "logs/cloud_log.txt"
+
+        def inventory(*_):
+            if self.now >= 306:
+                cloud.write_text(
+                    "[2026-12-15 08:08:48] [AppID 1332010] Starting sync (up,AC Exit,)\n"
+                    "[2026-12-15 08:08:48] [AppID 1332010] Upload complete in build list\n", encoding="utf-8")
             return None
 
         with patch.object(steam_game, "find_owned", side_effect=inventory), patch("builtins.print") as notify:

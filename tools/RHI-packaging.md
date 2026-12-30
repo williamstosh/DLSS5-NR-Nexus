@@ -54,3 +54,5 @@ Draft retries use the same tag and artifacts rather than replacing any uploaded
 asset. Older tags without the Bridge opt-in keep their original asset set,
 including during recovery with a newer publisher. Both ZIP SHA-256 sidecars
 stay internal to the verified build artifact.
+
+The private signed GameInput x86/x64 runtime pairs and original notices are included in Full and Core under NR-Nexus/gameinput/.

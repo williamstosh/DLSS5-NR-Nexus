@@ -494,6 +494,9 @@
         .delivered = 3, .driver_status_valid = true, .driver_dynamic = true, .reflex_limit_us = 10204,
         .tensor_requested = true, .tensor_active = true, .submitted = 2};
     const auto snapshot = control::Snapshot();
+    check(snapshot.at("independent_fg").at("generation_scheduled") == true
+            && snapshot.at("independent_fg").at("first_color_read_submitted") == true,
+        "a scheduled group reports both frontend receipts");
     check(snapshot.at("streamline").at("sdk_group_multiplier") == 3
             && snapshot.at("streamline").at("submitted_multiplier") == 2
             && snapshot.at("streamline").at("dynamic") == true && snapshot.at("streamline").at("driver_dynamic") == true
@@ -512,12 +515,26 @@
             && pending.at("reflex_limit_refused") == true && pending.at("tensor_active") == false,
         "an unconfirmed group retains the separate limit refusal");
     actual.dlss_rate->delivered = 1;
-    check(control::Snapshot()["streamline"]["sdk_group_multiplier"] == 1, "a confirmed base-only group is explicit");
+    const auto base = control::Snapshot();
+    check(base.at("streamline").at("sdk_group_multiplier") == 1 && base.at("independent_fg").at("disabled") == false
+            && base.at("independent_fg").at("generation_scheduled") == false,
+        "a confirmed base-only group is explicit and distinct from a disabled frontend");
+    stream.temporal_fg_status = backend::WindowResult::DISABLED;
+    actual.first_color_read_submitted = false;
+    const auto disabled = control::Snapshot();
+    check(disabled.at("streamline").is_null() && disabled.at("independent_fg").at("disabled") == true
+            && disabled.at("independent_fg").at("first_color_read_submitted") == false,
+        "a disabled frontend is visible even though it has no Streamline group");
+    stream.temporal_fg_status = backend::WindowResult::WARMING;
     ++stream.application_output.generation;
-    check(control::Snapshot()["streamline"].is_null(), "a different output generation is not a fallback");
+    const auto other = control::Snapshot();
+    check(other.at("streamline").is_null() && other.at("independent_fg").is_null(),
+        "a different output generation is not a fallback");
     stream.application_output = output_runtime.output;
     stream.temporal_fg_status_ns = runtime::SteadyNowNs() - rate::PresenterCadence::STALE_NS - 1;
-    check(control::Snapshot()["streamline"].is_null(), "a stale group does not survive in the DEV receipt");
+    const auto stale = control::Snapshot();
+    check(stale.at("streamline").is_null() && stale.at("independent_fg").is_null(),
+        "a stale group does not survive in the DEV receipt");
     runtime::present_streams.erase(key);
     runtime::independent_fg_enabled = previous;
   }
@@ -731,6 +748,266 @@
               && set("NRVideoSRStrength", 50.5)["reason"] == "invalid_value"
               && set("NRVideoSRPassesBefore", 5u)["reason"] == "invalid_value",
           "VSR requests use the same type and range checks as the production configuration");
+    const auto read_scene = [] {
+      return control::SceneCapture({{"id", "scene-guides-query"}, {"action", "read"}}).at("scene_feed");
+    };
+    const auto initial_snapshot = read_scene();
+    check(initial_snapshot.at("database").at("fields").is_array()
+              && initial_snapshot.at("database").at("data_version").is_number_unsigned()
+              && initial_snapshot.at("database").at("ready").is_boolean(),
+          "scene discovery status is separate from delivery evidence");
+    const auto& initial_scene = initial_snapshot.at("requested");
+    {
+      const auto& phase = initial_snapshot.at("dx11").at("ue4_phase");
+      uint64_t outcomes = 0;
+      for (const auto* key : {"prepare_failed", "not_queued", "pending", "failed", "invalid_view", "mismatch", "verified"}) {
+        check(phase.at(key).is_number_unsigned(), "UE4 phase outcome is an unsigned cumulative count");
+        outcomes += phase.at(key).get<uint64_t>();
+      }
+      check(phase.at("checks") == outcomes, "scene read reports one outcome per UE4 phase check");
+      const auto& changes = initial_snapshot.at("dx11").at("sr_changes");
+      check(changes.at("count").is_number_unsigned() && changes.at("events").is_array(),
+          "scene reads include the DX11 SR change history without a capture request");
+      sr::internal::ChangesDx11 history;
+      sr::internal::StreamDx11 original{.source = sr::Source::TEMPORAL, .context = 7,
+          .key = {.width = 1280, .height = 720, .output_width = 1920, .output_height = 1080,
+                  .motion_low_res = true, .settings = {.enabled = true, .preset = 11}}};
+      for (size_t i = 0; i < history.events.size(); ++i) history.BeginLocked(original, {1280, 720}, nullptr);
+      original.trace.token = 41;
+      sr::internal::StreamDx11 next{.source = original.source, .context = original.context, .key = original.key};
+      next.key.width = next.key.height = 0;
+      next.key.motion_jittered = true;
+      next.key.settings.preset = 13;
+      history.BeginLocked(next, {960, 540}, &original);
+      next.trace.token = 42;
+      history.RecordLocked(next, "retire");
+      history.BeginLocked(next, {960, 540}, nullptr);
+      const auto snapshot = control::SrChangesDx11(history);
+      const auto& events = snapshot.at("events");
+      const auto& change = events.at(events.size() - 3);
+      const auto& fields = change.at("changed");
+      check(events.size() == history.events.size() && events.front().at("serial") == 4
+                && events.back().at("serial") == history.count && snapshot.at("count") == history.count,
+          "recent DX11 SR changes wrap in chronological order");
+      check(change.at("old_token") == 41 && change.at("reason") == "key_changed" && change.at("observed_ns") > 0
+                && change.at("previous_input").at("inferred_quality") == 2 && change.at("input").at("inferred_quality") == 0
+                && change.at("input").at("width") == 960 && change.at("key").at("width") == 0
+                && fields.size() == 4 && std::find(fields.begin(), fields.end(), "motion_jittered") != fields.end()
+                && std::find(fields.begin(), fields.end(), "preset") != fields.end() && !change.contains("context"),
+          "key differences include preset and flags, while dynamic input retains the actual sampled size");
+      const auto& retired = events.at(events.size() - 2);
+      check(retired.at("old_token") == 42 && retired.at("lifetime") == change.at("lifetime")
+                && retired.at("lifetime") != events.back().at("lifetime") && events.back().at("old_token") == 0,
+          "a recreated source starts a new lifetime even at the same address");
+    }
+    const auto& depth12 = initial_snapshot.at("dx12").at("scene_depth");
+    {
+      const auto& probe = initial_snapshot.at("dx12").at("sr");
+      check(probe.at("ngx").at("successes").is_number_unsigned() && probe.at("windows").size() <= 4,
+          "native DX12 SR counters are separate from the bounded output samples");
+      control::NativeSrSnapshot12 sample;
+      sr::Binding binding{.token = 31, .source = sr::Source::NATIVE, .api = sr::Api::DX12};
+      sample.native.Observe(NVSDK_NGX_Feature_FrameGeneration, binding, NVSDK_NGX_Result_Success);
+      sample.native.Observe(runtime::kFeatureDlssd, {}, NVSDK_NGX_Result_Fail, 17);
+      sample.native.Observe(runtime::kFeatureDlssd, {}, NVSDK_NGX_Result_Success, 17, {1280, 720, 1920, 1080});
+      sample.native.Observe(runtime::kFeatureDlss, {}, NVSDK_NGX_Result_Success);
+      sample.native.Observe(runtime::kFeatureDlss, binding, NVSDK_NGX_Result_Fail);
+      sample.native.Observe(runtime::kFeatureDlss, {.token = 32, .source = sr::Source::FFX}, NVSDK_NGX_Result_Success);
+      sample.native.Observe(runtime::kFeatureDlss, {.token = 33, .api = sr::Api::DX11}, NVSDK_NGX_Result_Success);
+      check(!sample.native.successes && !sample.native.last_token && sample.native.rr_successes == 1
+                && sample.native.no_token == 1 && sample.native.failures == 1 && sample.native.rr_failures == 1,
+          "FG, RR, unregistered, failed, translated and other API calls cannot prove native DX12 SR");
+      sample.native.Observe(runtime::kFeatureDlss, binding, NVSDK_NGX_Result_Success);
+      const auto result = sample.Report();
+      check(result.at("ngx").at("successes") == 1 && result.at("ngx").at("last_token") == 31
+                && result.at("ngx").at("last_success_ns") > 0 && result.at("windows").empty()
+                && result.at("rr").at("generation") == 17 && result.at("rr").at("size_valid") == true,
+          "a native SR API success alone cannot establish an application window");
+      sample.windows[0].work = {12, 3, 7, 6, 5, 4};
+      sample.count = 1;
+      const auto work = sample.Report().at("windows").at(0).at("present_work");
+      check(work.at("sdk_physical") == 12 && work.at("sdk_base") == 3 && work.at("selected") == 7
+                && work.at("guides") == 6 && work.at("written") == 5 && work.at("accepted") == 4,
+          "the output separates SDK callbacks and base intervals from Present DLAA work");
+      check(work.at("nr_reader").is_null(), "physical callbacks alone cannot establish an ordinary NR decision");
+      auto& window = sample.windows[0];
+      window.sequence = 11;
+      window.work.nr_reader = {.sequence = 10, .candidate = 23, .sr_sequence = 7,
+          .writes = 2, .submitted_writes = 2, .reason = "multiple_buffer_writes",
+          .in_window = true, .reader = true, .forwarded = true, .game_waited = true};
+      const auto read = [&] { return sample.Report().at("windows").at(0).at("present_work").at("nr_reader"); };
+      const auto stale = read();
+      check(!stale.at("same_sequence") && stale.at("reason") == "multiple_buffer_writes"
+                && stale.at("candidate") == 23 && stale.at("submitted_writes") == 2 && !stale.at("picked"),
+          "an older rejected reader retains its own sequence and queue facts");
+      window.work.nr_reader = {.sequence = 11, .candidate = 24, .sr_sequence = 8, .selected = 24,
+          .ordered_capture = 24, .writes = 1, .submitted_writes = 1, .reason = "selected", .in_window = true,
+          .single_sr = true, .reader = true, .forwarded = true, .same_queue = true, .sdk_frame = true,
+          .ordered_scene = true, .picked = true};
+      const auto picked = read();
+      check(picked.at("same_sequence") && picked.at("selected") == 24 && picked.at("picked")
+                && picked.at("forwarded") && picked.at("same_queue") && !picked.at("game_waited")
+                && picked.at("sdk_frame") && picked.at("ordered_capture") == 24 && !picked.contains("guides_accepted"),
+          "an ordinary reader pick does not assert NR consumption");
+    }
+    for (const auto* key : {"armed", "closed", "registered", "reused", "rejected_pending", "rejected_content", "confirmed", "delivered"}) {
+      check(depth12.at(key).is_number_unsigned(), "DX12 depth observation and delivery counters are available separately");
+    }
+    check(initial_scene.contains("NRHookPoint") && initial_scene.contains("NRPasses")
+              && initial_scene.contains("NRPass2Stage") && initial_scene.contains("NRPass3Stage")
+              && initial_scene.contains("NRPass4Stage"), "scene controls include all requested NR execution positions");
+    {
+      auto& observed = runtime::stage_telemetry[1].last_evaluate;
+      const auto previous = observed;
+      using Guide = renodx::addons::dlss5::scene_feed::Source;
+      observed = {.sequence = 123, .observed_ns = runtime::SteadyNowNs(), .pass = 1,
+                  .result = NVSDK_NGX_Result_Success, .api_returned = true, .reset_sent = true,
+                  .scene = {true, Guide::DISCOVERED, Guide::PLANE}};
+      const auto snapshot = read_scene();
+      observed = previous;
+      const auto& last = snapshot.at("nr_stages").at("Upscaled");
+      check(last.at("pass") == 2 && last.at("sequence") == 123 && last.at("reset") && last.at("guides_accepted")
+                && last.at("motion") == "discovered" && last.at("depth") == "plane"
+                && !last.contains("gpu_complete"), "accepted NR bindings are distinct from output and GPU completion");
+    }
+    [&]() __declspec(noinline) {
+      namespace plan = renodx::addons::dlss5::stage_plan;
+      using Guide = renodx::addons::dlss5::scene_feed::Source;
+      const auto saved = runtime::stage_telemetry;
+      const auto saved_epochs = runtime::comparison_stable_epochs;
+      const auto saved_stable = runtime::comparison_stable_after_ns;
+      runtime::stage_telemetry = {};
+      auto& render = runtime::stage_telemetry[0];
+      auto& upscaled = runtime::stage_telemetry[1];
+      runtime::FeatureState feature;
+      feature.source_generation = 42;
+      runtime::NrFeatureSlot slot;
+      const auto evaluate = [&](const plan::Plan& request, uint32_t pass, Guide motion, Guide depth, bool returned = true) {
+        slot.last_scene = {true, motion, depth};
+        runtime::ObserveNrEvaluation(request.effective[pass], nullptr, feature, slot, pass,
+                                     NVSDK_NGX_Result_Success, request, nullptr, returned);
+      };
+      const auto together = plan::Build({.pass_count = 2});
+      ++upscaled.groups;
+      evaluate(together, 0, Guide::GAME, Guide::GAME);
+      evaluate(together, 1, Guide::DISCOVERED, Guide::PLANE);
+      const auto stacked = read_scene().at("nr_stages").at("Upscaled");
+      const auto& rows = stacked.at("passes");
+      check(stacked.at("group") == 1 && stacked.at("source_generation") == 42 && stacked.at("accepted") == 2
+                && stacked.at("pass") == 2 && rows.size() == 4 && rows[0].at("pass") == 1 && rows[1].at("pass") == 2
+                && rows[0].at("accepted") == 1 && rows[1].at("accepted") == 1
+                && rows[0].at("sequence") < rows[1].at("sequence") && rows[1].at("sequence") == stacked.at("sequence")
+                && rows[0].at("observed_ns") > 0 && rows[0].at("succeeded") && rows[0].at("guides_accepted")
+                && rows[0].at("motion") == "game" && rows[0].at("depth") == "game"
+                && rows[1].at("motion") == "discovered" && rows[1].at("depth") == "plane"
+                && !rows[0].contains("gpu_complete") && !rows[2].contains("sequence"),
+            "a two-Pass group retains each SDK binding and the original stage summary without claiming GPU execution");
+
+      const auto mixed = plan::Build({.pass_count = 2, .hook_point = 1, .stages = {2}});
+      ++render.groups;
+      ++upscaled.groups;
+      evaluate(mixed, 0, Guide::GAME, Guide::GAME);
+      evaluate(mixed, 1, Guide::NVOF, Guide::DISCOVERED);
+      const auto split = read_scene().at("nr_stages");
+      const auto& after = split.at("Upscaled").at("passes");
+      check(split.at("Render").at("passes")[0].at("motion") == "game" && after[0].at("accepted") == 1
+                && !after[0].contains("sequence") && !after[0].contains("motion")
+                && after[1].at("accepted") == 2 && after[1].at("motion") == "nvof" && after[1].at("depth") == "discovered",
+            "cross-stage execution uses global Pass numbers and cannot inherit an earlier group's absent Pass");
+
+      ++upscaled.groups;
+      evaluate(together, 0, Guide::GAME, Guide::GAME, false);
+      const auto partial = read_scene().at("nr_stages").at("Upscaled").at("passes");
+      check(partial[0].at("accepted") == 1 && !partial[0].at("succeeded") && !partial[0].at("guides_accepted")
+                && !partial[0].contains("motion") && partial[1].at("accepted") == 2 && !partial[1].contains("sequence"),
+            "a failed call and its unexecuted successor cannot reuse earlier accepted inputs");
+
+      ++upscaled.groups;
+      evaluate(together, 0, Guide::GAME, Guide::GAME);
+      evaluate(together, 1, Guide::GAME, Guide::GAME);
+      upscaled.last_evaluate.source_released = true;
+      ++render.pass_evaluations[0].epochs[1];
+      const auto expired = read_scene().at("nr_stages");
+      check(!expired.at("Render").at("passes")[0].contains("sequence")
+                && !expired.at("Upscaled").at("passes")[0].contains("sequence")
+                && !expired.at("Upscaled").at("passes")[1].contains("sequence")
+                && expired.at("Upscaled").at("passes")[1].at("accepted") == 3,
+            "a changed profile epoch or released source hides pass bindings without erasing cumulative counts");
+
+      for (size_t stage = 0; stage < runtime::stage_telemetry.size(); ++stage) {
+        auto& statistics = runtime::stage_telemetry[stage];
+        ++statistics.groups;
+        const auto full = plan::Build({.pass_count = 4, .hook_point = stage == 0 ? 1u : stage == 1 ? 0u : 2u});
+        for (uint32_t pass = 0; pass < 4; ++pass) evaluate(full, pass, Guide::RECONSTRUCTED, Guide::DISCOVERED);
+      }
+      const auto reply = control::SceneCapture({{"id", "scene-all-passes"}, {"action", "read"}});
+      check(reply.at("scene_feed").at("nr_stages").at("Present").at("passes")[3].at("motion") == "reconstructed"
+                && reply.dump().size() < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES,
+            "a new evaluation restores pass evidence and all twelve observations fit the DEV reply");
+      runtime::stage_telemetry = saved;
+      runtime::comparison_stable_epochs = saved_epochs;
+      runtime::comparison_stable_after_ns = saved_stable;
+    }();
+    check(!initial_scene.contains("NRPresentGuides")
+              && set("NRPresentGuides", 2u)["reason"] == "invalid_setting",
+          "legacy NR fields cannot influence scene controls");
+    for (const auto* key : {"NRNativeDlaa", "NRSceneTAA", "NRSceneMotionPolicy", "NRTemporalGuideEstimation"}) {
+      check(!initial_scene.contains(key) && set(key, 1u)["reason"] == "invalid_setting",
+            "retired toggles do not affect delivery");
+    }
+    {
+      namespace census = runtime::dev_census;
+      const auto status = [] {
+        return control::SceneCapture({{"id", "census-runtime"}, {"action", "census_status"}}).at("scene_feed");
+      };
+      const auto idle = status();
+      check(idle.at("schema") == "nr-nexus.scene-census.v1" && !idle.at("armed").get<bool>()
+                && idle.at("session") == 0 && !census::Arm(1) && !census::Arm(51),
+            "census idles independently of the selected-pass recorder and requests complete triplets");
+      census::Writer cpu;
+      cpu.requested = 3;
+      cpu.armed = true;
+      cpu.Line("{}");
+      cpu.Seal(false);
+      cpu.File(L"b0001-f0-depth-r1-first_read.bin", {1u, 2u});
+      cpu.Line("{}");
+      cpu.Seal(true);
+      const auto sampled = cpu.Status();
+      check(sampled.at("captured") == 1 && sampled.at("saved") == 0 && sampled.at("pending") == 1
+                && !cpu.Reserve(renodx::addons::dlss5::scene_feed::dx11::internal::QUEUE_LIMIT)
+                && !cpu.armed && *cpu.error,
+            "learning timelines do not count as sampled frames and queued bytes never count as saved output");
+    }
+    const auto compare = [](const Json& source) {
+      return control::SceneCapture({{"id", "scene-ab"}, {"action", "compare"}, {"source", source}});
+    };
+    check(initial_snapshot.at("comparison") == "auto" && !compare("other")["ok"] && !compare(1)["ok"],
+          "comparison defaults to automatic and rejects invalid sources");
+    for (const auto* source : {"estimated", "native", "auto"}) {
+      const auto reply = compare(source);
+      const auto scene = read_scene();
+      check(reply["ok"] && reply["scene_feed"]["comparison"] == source && scene.at("comparison") == source
+                && scene.at("requested") == initial_scene
+                && runtime::TemporalGuideEstimationEnabled() == (std::string_view(source) != "native")
+                && runtime::PreferEstimatedMotion() == (std::string_view(source) == "estimated"),
+            "DEV comparisons are process-only and never replace a requested setting");
+    }
+    const Json scene_changes{{"NRSceneFeed", false}, {"NRScenePictureLayers", true}, {"NRSceneInterfaceStands", true},
+                             {"NRDLSSSRMode", 6u}, {"NRMotionEstimator", 0u}};
+    for (const auto& [key, value] : scene_changes.items()) {
+      const auto reply = set(key.c_str(), value);
+      check(reply["ok"] && reply["state"]["settings"][key] == value && read_scene()["requested"][key] == value,
+            "scene controls return per-key player settings independently of delivery");
+    }
+    check(set("NRDLSSSRMode", 8u)["reason"] == "invalid_value"
+              && set("NRSceneFeed", 1u)["reason"] == "invalid_value"
+              && set("NRScenePictureLayers", 1u)["reason"] == "invalid_value"
+              && set("NRSceneInterfaceStands", 1u)["reason"] == "invalid_value",
+          "scene controls reject unknown modes and non-boolean toggles");
+    for (const auto& [key, value] : scene_changes.items()) {
+      check(set(key.c_str(), initial_scene.at(key)).at("ok").get<bool>(), "scene control restoration");
+    }
+    check(read_scene().at("requested") == initial_scene, "scene changes leave the FG route intact");
     const auto requested = set("NRUnifiedDLSSSR", true);
     const auto preset = set("NRDLSSSRPreset", 11u);
     const auto editor = set("NRDLSSSRQuality", 7u);
@@ -753,7 +1030,9 @@
               && settings["NRUnifiedDLSSSR"] == true
               && settings["NRDLSSSRPreset"] == 11u && settings["NRDLSSSRQuality"] == 7u
               && settings["NRDLSSSRGlobalRatio"] == 5000u && settings["NRDLSSSRUnifiedRatio"] == false
-              && settings.size() == runtime::kDlssSrSettings.size(),
+              && settings["NRSceneFeed"] == initial_scene.at("NRSceneFeed")
+              && settings["NRDLSSSRMode"] == initial_scene.at("NRDLSSSRMode")
+              && settings.size() == runtime::kDlssSrSettings.size() + 1,
           "the development channel reads saved compatibility settings in each receipt and the compact SR query");
     check(set("NRUnifiedDLSSSR", 1)["reason"] == "invalid_value"
               && set("NRDLSSSRPreset", 9u)["reason"] == "invalid_value"
@@ -2049,14 +2328,64 @@
     completed.identity.device_session = timers::device_session;
     completed.identity.source_generation = 487;
     completed.passes[0] = {.id = 0, .model = 1, .width = 2573, .height = 1447, .state = timers::SampleState::VALID};
+    using Guide = renodx::addons::dlss5::scene_feed::Source;
     const auto saved_groups = runtime::vk::dev_group_samples;
     const auto saved_consumed = runtime::vk::dev_render_consumed;
     const auto saved_submitted = runtime::vk::dev_present_submitted.load();
     runtime::vk::dev_group_samples[0] = {.groups = 8, .model_evaluates = 16, .configuration = completed.identity.configuration_generation,
         .source_generation = 487, .source_sequence = 99, .recorded_ns = completed.recorded_ns, .begin = 0, .count = 2,
-        .width = 2560, .height = 1440, .grids = {{{1920, 1080}, {1280, 720}}}};
+        .width = 2560, .height = 1440, .grids = {{{1920, 1080}, {1280, 720}}},
+        .inputs = {.usable = true, .motion = Guide::GAME, .depth = Guide::PLANE}};
     runtime::vk::dev_render_consumed = 7;
     runtime::vk::dev_present_submitted = 11;
+    namespace vk = runtime::vk;
+    const auto device = reinterpret_cast<VkDevice>(uintptr_t{0xCA9110});
+    const auto chain = reinterpret_cast<VkSwapchainKHR>(uintptr_t{0xCA9111});
+    auto window = std::make_shared<vk::PresentWindow>();
+    window->identity = {device, chain, 811};
+    window->device.device_proc = +[](VkDevice, const char*) -> PFN_vkVoidFunction { return nullptr; };
+    window->extent = {1920, 1080};
+    auto& image = window->images.emplace_back();
+    image.acquire_id = image.presented_acquire = 14;
+    auto& copy = image.attachment_depth.emplace_back(std::make_shared<vk::PresentNativeRecording>());
+    copy->acquire = image.acquire_id;
+    copy->discovery_generation = addon::scene_feed::Generation();
+    copy->guides.depth.buffer = reinterpret_cast<VkBuffer>(uintptr_t{0xCA9112});
+    copy->proof = std::make_shared<vk::GuideSubmitProof>();
+    auto wsi = std::make_shared<vk::NativeWsiDevice>();
+    const auto config = completed.identity.configuration_generation;
+    wsi->dev_classic_pass = wsi->dev_copyable_depth = config;
+    wsi->dispatch.game_queue = reinterpret_cast<VkQueue>(uintptr_t{0xCA9114});
+    const VkBaseInStructure pass_next{VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO};
+    const VkAttachmentDescription2 declared{.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+        .flags = VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT, .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference2 reference{.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+        .attachment = 0, .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    const VkSubpassDescription2 subpass{.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+        .pDepthStencilAttachment = &reference};
+    const VkRenderPassCreateInfo2 declared_pass{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+        .pNext = &pass_next, .attachmentCount = 1, .pAttachments = &declared, .subpassCount = 1, .pSubpasses = &subpass};
+    using Site = vk::DevAttachmentSite;
+    auto& sites = wsi->dev_attachment_sites;
+    sites.Observe(config, {.step = Site::DEPTH, .area = {.extent = window->extent}, .exact = true,
+                           .depth = vk::DevDepthDeclaration::Describe(declared_pass)});
+    sites.Observe(config, {.step = Site::AREA, .area = {.extent = window->extent}, .exact = true});
+    sites.Observe(config, {.step = Site::VIEW, .area = {.extent = {1280, 720}}, .usage = 128});
+    sites.Observe(config, {.step = Site::VIEW, .area = {.extent = {640, 360}}, .usage = 256});
+    check(vk::native_wsi_devices.emplace(device, wsi).second && vk::present_windows.windows.emplace(chain, window).second,
+          "isolated Vulkan DEV output");
+    auto& attachment = vk::attachment_depth_windows[{device, window->identity.generation}];
+    attachment.configuration = config;
+    attachment.discovery_generation = copy->discovery_generation;
+    attachment.dev_accepted_acquire = attachment.dev_copy_requested_acquire = image.acquire_id;
+    attachment.dev_recorded_uses = 2;
+    attachment.dev_foreign_uses = 1;
+    attachment.dev_submitted_uses = 1;
+    attachment.dev_direction_known = true;
+    const vk::AttachmentDepthUse observed{.key = 42, .extent = window->extent, .draws = 130, .clear = 0.f};
+    attachment.census.Advance(window->extent, false, std::span{&observed, 1u});
     const auto compact = control::Snapshot();
     check(!compact.contains("vulkan_nr_gpu") && !compact.contains("vulkan_stage_execution"), "the ordinary DEV status remains compact");
     const auto status = control::Snapshot(true);
@@ -2064,8 +2393,41 @@
     check(stages["groups"][0]["stage"] == "Render" && stages["groups"][0]["recorded_groups"] == 8
             && stages["groups"][0]["model_evaluates"] == 16 && stages["groups"][0]["reference_size"] == Json::array({2560, 1440})
             && stages["groups"][0]["grids"][1]["size"] == Json::array({1280, 720})
+            && stages["groups"][0]["motion"] == "game" && stages["groups"][0]["depth"] == "plane"
             && stages["native_sr_consumed"] == 7 && stages["present_write_submitted"] == 11,
         "Vulkan DEV evidence separates recorded stages, true game SR consumption and accepted Present submissions");
+    const auto& depth = stages["attachment_depth"].at(0);
+    const auto& hits = depth.at("device_sites");
+    const auto& main_pass = hits.at("exact");
+    check(depth["device_game_queue"] && depth["recorded_uses"] == 2 && depth["foreign_uses"] == 1
+              && main_pass["reached"] == "depth" && main_pass["pass_next"] == static_cast<int>(pass_next.sType)
+              && main_pass["depth"]["format"] == static_cast<uint32_t>(declared.format)
+              && main_pass["depth"]["store"] == static_cast<uint32_t>(declared.storeOp)
+              && main_pass["depth"]["flags"] == declared.flags && hits["scaled"]["resource"]["usage"] == 128,
+          "DEV preserves a filtered declaration and the furthest, largest observation per size class");
+    check(depth["output_generation"] == 811 && depth["device_classic_pass_seen"] && depth["device_copyable_depth_seen"]
+              && depth["tracking"] && depth["accepted_acquire"] == 14 && depth["submitted_uses"] == 1
+              && depth["selected"] && depth["tracked_targets"] == 1 && depth["copy_requested_acquire"] == 14
+              && depth["copy_direction_known"] && depth["snapshot_recorded"] && !depth["snapshot_submitted"],
+          "an accepted attachment observation and a recorded snapshot have separate queue evidence");
+    copy->proof->latest.store(21);
+    check(control::VulkanAttachmentDepth(config).at(0)["snapshot_submitted"].get<bool>(),
+          "the monitored output sees its submitted attachment snapshot");
+    attachment.census.Advance(window->extent, true);
+    attachment.dev_accepted_acquire = ++image.acquire_id;
+    image.presented_acquire = image.acquire_id;
+    attachment.dev_submitted_uses = 0;
+    const auto paused = control::VulkanAttachmentDepth(config).at(0);
+    check(paused["sdk_depth_fed"] == true && paused["sdk_silence_remaining"] == 0 && !paused["selected"]
+              && !paused["snapshot_recorded"] && !paused["snapshot_submitted"],
+          "SDK silence does not inherit an earlier attachment snapshot");
+    const auto stale_depth = control::VulkanAttachmentDepth(config + 1).at(0);
+    check(!stale_depth["tracking"] && !stale_depth["device_classic_pass_seen"]
+              && !stale_depth.contains("accepted_acquire") && !stale_depth.contains("device_sites"),
+          "a different configuration does not inherit the previous attachment diagnostics");
+    vk::present_windows.windows.erase(chain);
+    vk::native_wsi_devices.erase(device);
+    window.reset();
     runtime::vk::dev_group_samples = saved_groups;
     runtime::vk::dev_render_consumed = saved_consumed;
     runtime::vk::dev_present_submitted = saved_submitted;
@@ -2189,6 +2551,110 @@
     runtime::hud_overlay_open = saved_interactive;
     runtime::ui_runtime_monitor_state = saved_monitor;
     std::puts("PASS DEV monitor render probe actual callback normal/no_draw/reset/stop and collector heartbeat");
+  }
+  {
+    namespace profile = runtime::profile_ui;
+    namespace profiles = renodx::addons::dlss5::profiles;
+    check(!profile::Busy(), "the isolated profile fixture starts without an owner");
+    profile::defaults_snapshot = profile::Snapshot(true);
+    profile::observed_snapshot = profile::Snapshot();
+    profile::observed_epoch = runtime::profile_commit_epoch.load();
+    profile::observed_reload_epoch = runtime::profile_reload_epoch.load();
+    profile::game_id = std::string(32, 'b');
+    namespace scope = renodx::addons::dlss5::dev_artifact_scope;
+    const auto previous_directory = scope::directory;
+    const bool previous_request = scope::requested;
+    const bool previous_redirect = scope::redirected_profiles;
+    const auto base = std::filesystem::current_path() / ("profile-slot-" + std::to_string(GetCurrentProcessId()));
+    check(std::filesystem::create_directory(base)
+              && std::filesystem::create_directory(base / L"nr-nexus-dev-isolated-output"),
+          "profile writes stay in a fresh test output");
+    scope::directory = base / L"nr-nexus-dev-isolated-output";
+    scope::requested = true;
+    scope::redirected_profiles = false;
+    check(profiles::StoragePath(profile::game_id, &profile::storage_path), "slot storage uses the test output");
+    profile::state = profiles::EmptyState(std::string(64, 'a'));
+    profile::state.slots[0].overrides = {{"NRIntensity", .625f}};
+    profile::state.slots[5] = {.name = "private slot name", .populated = true, .snapshot = {{"NRIntensity", .375f}}};
+    profile::loaded = true;
+    profile::Tick();
+    const auto command = [&](const char* action, unsigned slot, Json confirm = nullptr) {
+      Json request{{"id", "slot-" + std::to_string(++serial)}, {"op", "profile_slot"}, {"action", action}};
+      if (slot) request["slot"] = slot;
+      if (!confirm.is_null()) request["confirm"] = std::move(confirm);
+      return control::Execute(request, &output_runtime);
+    };
+    const auto settle = [&] {
+      const auto deadline = GetTickCount64() + 10000;
+      do {
+        runtime::PumpFgConfiguration();
+        profile::Tick();
+        if (!profile::Busy() && !runtime::FgConfigurationPending()) return command("status", 0).at("profile");
+        Sleep(1);
+      } while (GetTickCount64() < deadline);
+      throw std::runtime_error("Profile command did not settle.");
+    };
+    const auto writes = configuration_writes;
+    check(command("status", 0)["profile"]["isolated"] == false
+              && command("switch", 6)["reason"] == "profile_not_isolated"
+              && command("restore", 1)["reason"] == "profile_not_isolated" && configuration_writes == writes,
+          "an ordinary DEV session cannot mutate player profiles");
+    scope::redirected_profiles = true;
+    const auto storage = std::exchange(profile::storage_path, base / L"slots.json");
+    check(command("status", 0)["profile"]["isolated"] == false
+              && command("switch", 6)["reason"] == "profile_not_isolated" && configuration_writes == writes,
+          "a redirected session cannot mutate storage outside its isolated profile root");
+    profile::storage_path = storage;
+    const auto status = command("status", 0);
+    check(status["profile"]["isolated"] == true && status["profile"]["active"].is_null() && status["profile"]["populated"].size() == 6
+              && status.dump().find("private slot name") == std::string::npos
+              && status.dump().find(profile::game_id) == std::string::npos
+              && status.dump().find("profile-slot-") == std::string::npos,
+          "the six-slot status omits names, private identity and storage path");
+    check(command("switch", 4)["reason"] == "empty_slot" && command("restore", 4)["reason"] == "invalid_profile_request"
+              && command("switch", 7)["reason"] == "invalid_profile_request",
+          "empty and out-of-range profiles cannot be applied or restored");
+    const auto previous_interaction = std::exchange(profile::interaction_busy, [] { return true; });
+    check(command("switch", 6)["reason"] == "configuration_busy" && configuration_writes == writes,
+          "a profile interaction blocks the command before any write");
+    profile::interaction_busy = previous_interaction;
+    const bool writable = runtime::present_sdr_restore_config_writable.exchange(false);
+    check(command("switch", 6)["reason"] == "profile_unavailable" && configuration_writes == writes,
+          "a read-only game configuration cannot start a profile write");
+    runtime::present_sdr_restore_config_writable = writable;
+    const Json select{{"id", "switch-six"}, {"op", "profile_slot"}, {"action", "switch"}, {"slot", 6u}};
+    const auto applied = control::Execute(select, &output_runtime);
+    check(applied["status"] == "accepted" && applied["profile"]["pending"] == true && applied["profile"]["saved"] == false,
+          "selecting a custom slot starts the player's asynchronous save");
+    const auto saved = settle();
+    check(saved["active"] == 6 && saved["saved"] == true && saved["serial"] > applied["serial_before"]
+              && saved["revision"] > applied["revision_before"] && saved["lite_effective"] == false
+              && runtime::kSetIntensity.Get() == .375f && control::Execute(select, &output_runtime) == applied,
+          "the worker confirms the applied sixth slot and a read-only query preserves its idempotent receipt");
+    profile::applying = true;
+    const auto waiting = command("status", 0).at("profile");
+    check(waiting["applying"] == true && waiting["pending"] == true && waiting["saved"] == false
+              && command("switch", 6)["reason"] == "configuration_busy" && saved["serial"] == profile::serial,
+          "an outstanding configuration batch blocks another command and suppresses the previous saved receipt");
+    profile::applying = false;
+    const auto proposal = command("restore", 1);
+    Json approval{{"changes", proposal.at("changes")}, {"identity", proposal.at("identity")}};
+    auto stale = approval;
+    stale["changes"]["revision"] = 0u;
+    check(proposal["status"] == "confirmation_required" && command("restore", 1, stale)["reason"] == "proposal_changed"
+              && saved["serial"] == profile::serial && profile::HasOverrides(profile::state.slots[0]),
+          "a missing or stale restore confirmation leaves the official slot untouched");
+    check(command("restore", 1, approval)["status"] == "accepted", "restore uses the player's official Slot action");
+    const auto restored = settle();
+    profiles::State disk;
+    check(restored["active"] == 6 && restored["saved"] == true && restored["modified"][0] == false
+              && restored["revision"] > saved["revision"] && profiles::Read(profile::storage_path, profile::Validate, &disk)
+              && !profile::HasOverrides(disk.slots[0]) && disk.selected == profiles::SLOT_IDS[5]
+              && runtime::kSetIntensity.Get() == .375f,
+          "restoring inactive Lite persists the reset and keeps the running custom profile");
+    scope::directory = previous_directory;
+    scope::requested = previous_request;
+    scope::redirected_profiles = previous_redirect;
   }
   Json receipt{{"scope", "CPU production configuration and status adapters with synthetic ReShade cache; no GPU, NGX or game"},
       {"checks", checks}, {"configuration_writes", configuration_writes}, {"final", control::Snapshot()}};

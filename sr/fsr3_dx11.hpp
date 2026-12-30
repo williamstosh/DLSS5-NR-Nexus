@@ -20,7 +20,10 @@
 #include "frame_dx11.hpp"
 #include "fsr3_abi.hpp"
 #include "module_hooks.hpp"
+#include "original_dx11.hpp"
+#include "provider_activity.hpp"
 #include "provider_resolution.hpp"
+#include "scene_dx11.hpp"
 
 namespace renodx::addons::dlss5::sr::fsr3::dx11 {
 namespace internal {
@@ -74,6 +77,7 @@ int32_t GetInterface(void* output, void* device, void* scratch, size_t bytes, ui
 struct Context {
   provider_resolution::Factory factory{};
   uintptr_t lifetime = 0;
+  std::shared_ptr<provider_activity::OriginalContext> original11;
   ID3D11DeviceContext* immediate = nullptr;
   ID3D11DeviceContext* native = nullptr;
   uint32_t flags = 0;
@@ -106,8 +110,11 @@ inline bool MatchBackend(const auto& request, Context* entry) noexcept {
   return true;
 }
 
+enum class ReadFrame { TRANSLATE, ORIGINAL, OUTPUT };
+
 template <typename Request>
-bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame) noexcept {
+bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame, ReadFrame read = ReadFrame::TRANSLATE) noexcept {
+  const bool output_only = read == ReadFrame::OUTPUT;
   if (request.commands != entry.immediate && request.commands != entry.native) return false;
   const auto& values = request.values;
   const auto render = values.render;
@@ -115,7 +122,8 @@ bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame) no
   auto output = entry.max_upscale;
   if constexpr (std::is_same_v<Request, abi::UpscalerDispatch>) {
     // These are caller-owned outputs, not optional inputs to DLSS.
-    if (request.dilated_depth.resource || request.dilated_motion.resource || request.reconstructed_depth.resource) return false;
+    if (!output_only && (request.dilated_depth.resource || request.dilated_motion.resource
+                         || request.reconstructed_depth.resource)) return false;
     if (values.upscale.width || values.upscale.height) output = values.upscale;
   } else if (entry.sdk == abi::SDK_1_0_1 && (values.upscale.width || values.upscale.height)
              && (values.upscale.width != output.width || values.upscale.height != output.height)) {
@@ -123,15 +131,8 @@ bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame) no
     // which rectangle is live when its two declarations disagree.
     return false;
   }
-  if (values.flags != 0 || values.reset > 1 || render.width == 0 || render.height == 0
-      || render.width > entry.max_render.width || render.height > entry.max_render.height
-      || output.width < render.width || output.height < render.height
-      || output.width > entry.max_upscale.width || output.height > entry.max_upscale.height
-      || !std::isfinite(values.scale_x) || !std::isfinite(values.scale_y)
-      || values.scale_x == 0.f || values.scale_y == 0.f
-      || !std::isfinite(values.jitter_x) || !std::isfinite(values.jitter_y)
-      || !std::isfinite(values.pre_exposure) || values.pre_exposure < 0.f
-      || !std::isfinite(values.milliseconds) || values.milliseconds < 0.f) return false;
+  if (!output.width || !output.height || output.width > entry.max_upscale.width
+      || output.height > entry.max_upscale.height) return false;
 
   *frame = {.source = Source::FFX, .context = entry.lifetime,
             .immediate = static_cast<ID3D11DeviceContext*>(request.commands),
@@ -153,12 +154,27 @@ bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame) no
     *target = {.resource = static_cast<ID3D11Resource*>(image.resource)};
     return true;
   };
+  if (!bind(request.output, output, &frame->output)) return false;
+  if (output_only) return true;
+  if (values.flags != 0 || values.reset > 1 || render.width == 0 || render.height == 0
+      || render.width > entry.max_render.width || render.height > entry.max_render.height
+      || output.width < render.width || output.height < render.height) return false;
+  if (read == ReadFrame::ORIGINAL) {
+    if (!bind(request.color, render, &frame->color)) return false;
+    const bool depth = bind(request.depth, render, &frame->depth);
+    const bool motion = bind(request.motion, frame->motion_low_res ? render : output, &frame->motion);
+    return motion || depth;
+  }
+  if (!std::isfinite(values.scale_x) || !std::isfinite(values.scale_y)
+      || values.scale_x == 0.f || values.scale_y == 0.f
+      || !std::isfinite(values.jitter_x) || !std::isfinite(values.jitter_y)
+      || !std::isfinite(values.pre_exposure) || values.pre_exposure < 0.f
+      || !std::isfinite(values.milliseconds) || values.milliseconds < 0.f) return false;
   // The runtime validates the actual textures, device, aliases and UAV.
   // Ignore a dummy reactive mask that does not cover the active region.
   bind(request.reactive, render, &frame->bias);
   return bind(request.color, render, &frame->color) && bind(request.depth, render, &frame->depth)
       && bind(request.motion, frame->motion_low_res ? render : output, &frame->motion)
-      && bind(request.output, output, &frame->output)
       && (frame->auto_exposure || !request.exposure.resource || bind(request.exposure, {1, 1}, &frame->exposure));
 }
 
@@ -238,8 +254,12 @@ struct Provider {
                                                          : ReadCreation<abi::LegacyInterface>(description, &entry));
     // Context-free size queries cannot distinguish a second opaque RHI
     // from the supported context beside it. Retain a zero-lifetime blocker.
-    if (supported) entry.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed);
-    else entry = {};
+    if (supported) {
+      entry.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed);
+      entry.original11 = provider_activity::OriginalContext::Create();
+    } else {
+      entry = {};
+    }
     try {
       contexts.insert_or_assign(key, entry);
       if (supported) hooks.Count(&ProviderCounters::created);
@@ -259,16 +279,36 @@ struct Provider {
     if (!call.ready || scope.nested || !context || !description) return original(context, description);
     hooks.Count(&ProviderCounters::seen_dispatch);
     hooks.Count(&ProviderCounters::calls);
-    const auto forward = [&](const Request* input) {
-      hooks.Count(&ProviderCounters::forwarded);
-      return original(context, input);
-    };
     const Key key{slot.generation, context};
     Context entry;
+    provider_activity::OriginalCall ticket;
+    const auto forward = [&](const Request* input) {
+      hooks.Count(&ProviderCounters::forwarded);
+      const bool immediate = entry.lifetime && entry.native
+          && (input->commands == entry.immediate || input->commands == entry.native);
+      const provider_activity::OriginalScope11 section(ticket, immediate ? entry.native : nullptr);
+      const auto result = original(context, input);
+      if (result == 0 && immediate) {
+        FrameDx11 frame;
+        if (section.Ready() && MapFrame(entry, *input, &frame, ReadFrame::ORIGINAL)) {
+          frame.reset = input->values.reset != 0;
+          if (section.Observe(frame)) {
+            scene_dx11::ObserveUpstream(entry.native, Source::FFX, frame.output.resource);
+            return result;
+          }
+        }
+        if (MapFrame(entry, *input, &frame, ReadFrame::OUTPUT)) {
+          scene_dx11::ObserveUpstream(entry.native, Source::FFX, frame.output.resource);
+          provider_activity::Observe(frame);
+        }
+      }
+      return result;
+    };
     if (!contexts.if_contains(key, [&](const auto& pair) { entry = pair.second; }) || !entry.lifetime) {
       hooks.Count(&ProviderCounters::unknown_context);
       return forward(description);
     }
+    ticket = provider_activity::BeginOriginal11(entry.original11);
     DispatchResult result = DispatchResult::BYPASS;
     if (slot.enabled()) {
       FrameDx11 frame;

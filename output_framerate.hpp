@@ -340,6 +340,18 @@ struct NativeApplicationFrame {
   bool operator==(const NativeApplicationFrame&) const = default;
 };
 
+// Observation only. The presenter retains ownership of its viewport and
+// application tags. A successful Evaluate cannot bind a new FG viewport.
+enum class ViewProof { NONE, TAG, MARKER, FG };
+struct NativeView {
+  OutputIdentity owner;
+  uintptr_t buffer = 0;
+  uint64_t binding = 0;
+  uint32_t viewport = 0, frame = 0;
+  int64_t observed_ns = 0;
+  ViewProof proof = ViewProof::NONE;
+};
+
 struct NativeApplicationTag {
   uintptr_t back_buffer = 0;
   std::optional<uint32_t> index;
@@ -526,14 +538,14 @@ struct Stream {
     // Preserve complete SDK intervals and use their actual covered duration.
     // Ring storage order is independent of chronological half-window order.
     for (size_t half = 0; half < snapshot.split_fps.size(); ++half) {
-      double frames = 0.;
+      double half_frames = 0.;
       int64_t covered_ns = 0;
       for (size_t index = 0; index < bins.size() / 2; ++index) {
         const auto& bin = bins[(next + half * (bins.size() / 2) + index) % bins.size()];
-        frames += bin.frames;
+        half_frames += bin.frames;
         covered_ns += bin.end_ns - bin.begin_ns;
       }
-      snapshot.split_fps[half] = frames * 1e9 / static_cast<double>(covered_ns);
+      snapshot.split_fps[half] = half_frames * 1e9 / static_cast<double>(covered_ns);
     }
     snapshot.split_available = true;
     snapshot.observed_multiplier = ((source == Source::XEFG_STATUS || source == Source::NATIVE_STATE)
@@ -692,6 +704,7 @@ struct NativeBinding {
   std::optional<uint32_t> tagged_source_frame;
   std::unordered_map<uintptr_t, NativeApplicationTag> application_tags;
   std::optional<SourceIdentity> legacy_source_binding;
+  NativeView last_view;
 
   void InvalidateStateGroup() noexcept {
     // The next GetState can still count a base accepted before the change.
@@ -866,6 +879,7 @@ inline void AdvanceNativeBindingGeneration(NativeBinding* native) {
   // Older SDK scopes finish against a retired binding; they must not
   // supply a pending request or remain charged to its replacement.
   native->present_request = {};
+  native->last_view = {};
   native->sdk_in_flight = 0;
   native->colour_requests = {};
   native->original_group = {};
@@ -879,6 +893,16 @@ inline void BindNativeFeature(Output* output, uintptr_t feature) {
   output->stream.Reset();
   native = {.viewport = native.viewport, .generation = ++state.generation, .feature = feature,
       .tagged_source = native.tagged_source, .tagged_source_frame = native.tagged_source_frame};
+}
+
+inline bool CurrentFsrReceipt(const NativeFsrBinding& fsr, int64_t now_ns) {
+  return Fresh(fsr.receipt_ns, now_ns, PresenterCadence::STALE_NS)
+      && (!fsr.pending_submission || !fsr.pending_submission->Rejected());
+}
+
+inline bool SubmittedFsrReceipt(const NativeFsrBinding& fsr, int64_t now_ns) {
+  return (fsr.pending_submission && fsr.pending_submission->Submitted())
+      || Fresh(fsr.submitted_ns, now_ns, PresenterCadence::STALE_NS);
 }
 
 inline Snapshot ReadOutput(const Output& output, int64_t now_ns) {
@@ -951,12 +975,10 @@ inline Snapshot ReadOutput(const Output& output, int64_t now_ns) {
     snapshot.declared_multiplier = native.worker_declaration.multiplier;
   }
   const auto& fsr = output.fsr;
-  if (Fresh(fsr.receipt_ns, now_ns, PresenterCadence::STALE_NS)
-      && (!fsr.pending_submission || !fsr.pending_submission->Rejected())) {
+  if (CurrentFsrReceipt(fsr, now_ns)) {
     snapshot.native_fsr_multiplier = fsr.multiplier;
     snapshot.native_fsr30 = fsr.legacy;
-    snapshot.native_fsr_submitted = (fsr.pending_submission && fsr.pending_submission->Submitted())
-        || Fresh(fsr.submitted_ns, now_ns, PresenterCadence::STALE_NS);
+    snapshot.native_fsr_submitted = SubmittedFsrReceipt(fsr, now_ns);
   }
   return snapshot;
 }
@@ -1036,6 +1058,19 @@ inline OutputIdentity FindPresentOwner(uintptr_t device, uintptr_t back_buffer, 
   return (owner != nullptr ? owner->identity : OutputIdentity{});
 }
 
+// A game may compose an intermediate SR target without ever tagging its
+// backbuffer. A device alone cannot distinguish two application windows.
+inline OutputIdentity UniquePresentOwner(uintptr_t device) {
+  std::shared_lock lock(internal::state.mutex);
+  OutputIdentity owner;
+  for (const auto& [_, output] : internal::state.present) {
+    if (output.identity.device != device) continue;
+    if (owner) return {};
+    owner = output.identity;
+  }
+  return owner;
+}
+
 // A view may change on each SDK enable. The underlying registered Present
 // owner survives only while the same application buffer is still mapped.
 inline OutputIdentity MatchPresentColorOwner(const OutputIdentity& route, uintptr_t back_buffer) {
@@ -1044,6 +1079,17 @@ inline OutputIdentity MatchPresentColorOwner(const OutputIdentity& route, uintpt
   const auto* owner = internal::FindPresentOwner(route.device, back_buffer);
   if (owner == nullptr || internal::ResolvePresentOutput(*owner) != route) return {};
   return owner->identity;
+}
+
+// Snapshot identifiers only. A later command-list Close can reject an
+// offscreen pass without taking the output lock or retaining swapchain buffers.
+inline size_t CopyPresentBufferIdentities(const OutputIdentity& route, uintptr_t current, std::span<uintptr_t> buffers) {
+  if (!route || !current) return 0;
+  std::shared_lock lock(internal::state.mutex);
+  const auto* owner = internal::FindPresentOwner(route.device, current);
+  if (!owner || internal::ResolvePresentOutput(*owner) != route || owner->back_buffers.size() > buffers.size()) return 0;
+  std::ranges::copy(owner->back_buffers, buffers.begin());
+  return owner->back_buffers.size();
 }
 
 // A registered source can resolve to a proxy view without being a swapchain
@@ -1161,6 +1207,40 @@ inline uint64_t ObserveNativeFsrConfiguration(uint64_t provider, uintptr_t conte
     }
   }
   return fsr.epoch;
+}
+
+// Query one application registration without resolving SDK proxies or
+// measuring cadence. A game can bind before its first queue submission.
+struct GameInputBinding {
+  OutputIdentity output;
+  uintptr_t native_output = 0;
+  uint64_t viewport_generation = 0;
+  std::optional<uint32_t> mode;
+  bool native_evaluated = false;
+  uint64_t fsr_epoch = 0;
+  bool fsr_submitted = false;
+  bool operator==(const GameInputBinding&) const = default;
+
+  bool HasCandidate() const { return fsr_epoch || mode.value_or(0) != 0 || native_evaluated; }
+};
+
+inline GameInputBinding ReadGameInputBinding(uintptr_t swapchain, int64_t now) {
+  std::shared_lock lock(internal::state.mutex);
+  const auto it = internal::state.present.find(swapchain);
+  if (it == internal::state.present.end()) return {};
+  const auto& output = it->second;
+  const auto* options = internal::Options(output.native);
+  const auto& fsr = output.fsr;
+  // Shared Streamline tags can bind a viewport for SR alone. Keep those
+  // changes out of the FG probe, including its recheck before submission.
+  const bool evaluated = !options && internal::Fresh(output.native.evaluation_ns, now);
+  return {.output = output.identity, .native_output = output.native_swapchain,
+          .viewport_generation = options || evaluated ? output.native.generation : 0,
+          .mode = options ? std::optional(options->mode) : std::nullopt,
+          .native_evaluated = evaluated,
+          .fsr_epoch = fsr.epoch,
+          .fsr_submitted = fsr.epoch && (output.native.routed || !output.independent_variable)
+              && internal::CurrentFsrReceipt(fsr, now) && internal::SubmittedFsrReceipt(fsr, now)};
 }
 
 inline uint64_t BeginNativeFsrGenerate(uint64_t provider, uintptr_t context, bool legacy, uintptr_t source, uint64_t frame) {
@@ -1339,14 +1419,31 @@ inline bool AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluatio
   return true;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct NativePhysicalCalls {
+  uint64_t entered = 0, settled = 0;
+  bool registered = false;
+};
+#endif
+
 // An SDK decision applies to the physical output, not to an individual NR
 // submission. A separate worker receipt can describe a source without
 // deciding whether the SDK's output may run another colour stack.
 inline bool NativeSdkOwnsPhysicalPresent(const OutputIdentity& identity, uintptr_t native_swapchain,
+#if defined(NR_NEXUS_DEV_CONTROL)
+    uintptr_t backbuffer, NativePhysicalCalls* calls = nullptr) {
+  if (calls) *calls = {};
+#else
     uintptr_t backbuffer) {
+#endif
   if (!identity || identity.view != 0 || native_swapchain == 0) return false;
   std::shared_lock lock(internal::state.mutex);
   const auto* output = internal::FindOutput(identity);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (calls && output && output->native_swapchain == native_swapchain && internal::OwnsBackBuffer(*output, backbuffer)) {
+    *calls = {.entered = output->sdk_present_call, .settled = output->sdk_color_call, .registered = true};
+  }
+#endif
   return output != nullptr && output->sdk_handles_color && output->native_swapchain == native_swapchain
       && internal::OwnsBackBuffer(*output, backbuffer);
 }
@@ -1525,6 +1622,26 @@ inline void BindNativeOutput(const OutputIdentity& identity, uint32_t viewport,
   }
 }
 
+// A successful framed tag identifies an output candidate, never a completed
+// evaluation. Callers compare the same frame's receipt across Evaluate.
+struct NativeFramedSourceTag {
+  OutputIdentity output;
+  uintptr_t resource = 0;
+  uint64_t resource_generation = 0;
+  bool operator==(const NativeFramedSourceTag&) const = default;
+};
+
+inline std::optional<NativeFramedSourceTag> CaptureNativeFramedSourceTag(uint32_t viewport, uint32_t frame) {
+  std::shared_lock lock(internal::state.mutex);
+  const auto it = internal::state.native_options.find(viewport);
+  if (it == internal::state.native_options.end()) return std::nullopt;
+  const auto* output = internal::FindOutput(it->second.output);
+  if (!output || output->native.viewport != viewport || output->native.tagged_source_frame != frame) {
+    return std::nullopt;
+  }
+  return NativeFramedSourceTag{output->identity, output->native.tagged_source, output->native.tagged_source_generation};
+}
+
 inline bool BindNativeTaggedSourceOutput(uint32_t viewport, uint32_t frame, const SourceIdentity& source) {
   if (!internal::ValidSource(source)) return false;
   std::unique_lock lock(internal::state.mutex);
@@ -1644,6 +1761,8 @@ struct NativePresentHandoff {
   bool registered_scope = false;
   uint64_t physical_call = 0;
   uint32_t driver_maximum = 0, driver_target_fps = 0;
+  std::optional<uint32_t> present_start;
+  bool conflicting_frame = false;
 };
 
 inline NativePresentCall BeginNativeOutputPresent(const OutputIdentity& identity,
@@ -1674,6 +1793,9 @@ inline void WithdrawNativeApplicationTag(uint32_t viewport, uint32_t frame) {
 
 inline void ReleaseNativeViewport(uint32_t viewport, bool forget_options = true) {
   std::unique_lock lock(internal::state.mutex);
+  for (auto& [_, output] : internal::state.present) {
+    if (output.native.last_view.viewport == viewport) output.native.last_view = {};
+  }
   auto& options = internal::state.native_options;
   const auto it = options.find(viewport);
   if (it == options.end()) return;
@@ -1724,6 +1846,46 @@ inline OutputIdentity NativeViewportOutput(uint32_t viewport, uintptr_t* native_
   return binding;
 }
 
+// An SL FG wrapper can supply a viewport only if the actual inner NGX
+// evaluate also identifies the registered physical backbuffer. Keep this
+// receipt separate from the viewport and feature used for FG scheduling.
+inline bool ObserveNativeFgView(NativeView view) {
+  if (!view.owner || view.owner.view || !view.binding || !view.buffer || view.observed_ns <= 0) return false;
+  std::unique_lock lock(internal::state.mutex);
+  auto* output = internal::FindOutput(view.owner);
+  if (!output || !output->native.feature || output->native.generation != view.binding
+      || !internal::OwnsBackBuffer(*output, view.buffer)
+      || (output->native.viewport && output->native.viewport != view.viewport)) return false;
+  const auto it = internal::state.native_options.find(view.viewport);
+  if (it != internal::state.native_options.end() && it->second.output && it->second.output != view.owner) return false;
+  for (auto& [_, other] : internal::state.present) {
+    const auto& candidate = other.native.last_view;
+    if (candidate.viewport != view.viewport || candidate.frame != view.frame
+        || !internal::Fresh(candidate.observed_ns, view.observed_ns)) continue;
+    if (candidate.proof == ViewProof::NONE || candidate.owner != view.owner || candidate.buffer != view.buffer) {
+      auto rejected = view;
+      rejected.proof = ViewProof::NONE;
+      other.native.last_view = rejected;
+      output->native.last_view = rejected;
+      return false;
+    }
+  }
+  view.proof = ViewProof::FG;
+  output->native.last_view = view;
+  return true;
+}
+
+inline NativeView ReadNativeView(const OutputIdentity& owner) {
+  std::shared_lock lock(internal::state.mutex);
+  const auto* output = internal::FindOutput(owner);
+  if (!output || !output->native.generation) return {};
+  const auto& view = output->native.last_view;
+  if (view.proof == ViewProof::NONE || view.owner != owner || view.binding != output->native.generation) return {};
+  const auto it = internal::state.native_options.find(view.viewport);
+  if (it != internal::state.native_options.end() && it->second.output && it->second.output != owner) return {};
+  return view;
+}
+
 inline uint64_t NativeBindingGeneration(const OutputIdentity& identity) {
   std::shared_lock lock(internal::state.mutex);
   const auto* output = internal::FindOutput(identity);
@@ -1744,6 +1906,29 @@ inline bool HasNativeApplicationTags(const OutputIdentity& identity) {
   std::shared_lock lock(internal::state.mutex);
   const auto* output = internal::FindOutput(identity);
   return output != nullptr && !output->native.application_tags.empty();
+}
+
+// Read without claiming the FG consumer's application tag. A concrete
+// backbuffer must own this viewport and frame, with no second candidate.
+enum class NativeFrameMatch { NONE, EXACT, CONFLICT };
+inline NativeFrameMatch MatchNativeApplicationTag(const OutputIdentity& owner, uint32_t viewport, uint32_t frame,
+                                                  uintptr_t back_buffer, int64_t begin_ns, int64_t end_ns) {
+  std::shared_lock lock(internal::state.mutex);
+  const auto* output = internal::FindOutput(owner);
+  if (!output || output->native.viewport != viewport || !internal::OwnsBackBuffer(*output, back_buffer)) {
+    return NativeFrameMatch::CONFLICT;
+  }
+  bool matched = false;
+  for (const auto& [buffer, tag] : output->native.application_tags) {
+    if (tag.observed_ns <= begin_ns || tag.observed_ns > end_ns) continue;
+    if (buffer != back_buffer) {
+      if (tag.index == frame) return NativeFrameMatch::CONFLICT;
+      continue;
+    }
+    if (tag.conflicting || (tag.index && tag.index != frame)) return NativeFrameMatch::CONFLICT;
+    matched = tag.index == frame;
+  }
+  return matched ? NativeFrameMatch::EXACT : NativeFrameMatch::NONE;
 }
 
 inline std::optional<NativeApplicationFrame> TakeNativeApplicationFrame(const OutputIdentity& identity,
@@ -2046,6 +2231,21 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
     --native.sdk_in_flight;
   }
   if (entered_binding && handoff.call != 0 && handoff.call == native.present_call) {
+    // The SDK may return before ReShade opens its application window.
+    // Never infer a viewport from a process-wide PresentStart marker.
+    const bool conflict = handoff.conflicting_frame || (application_frame
+        && (application_frame->generation != *entered_binding
+            || (handoff.present_start && application_frame->index != *handoff.present_start)));
+    if (success && handoff.registered_scope && !ambiguous && !conflict && handoff.sdk_thread
+        && *entered_binding && native.viewport && (application_frame || handoff.present_start)
+        && native.present_request.thread == handoff.sdk_thread && native.present_request.call == handoff.call
+        && handoff.physical_call == output->sdk_present_call && internal::OwnsBackBuffer(*output, handoff.first_backbuffer)) {
+      native.last_view = {.owner = identity, .buffer = handoff.first_backbuffer, .binding = *entered_binding,
+          .viewport = *native.viewport, .frame = application_frame ? application_frame->index : *handoff.present_start,
+          .observed_ns = now_ns, .proof = application_frame ? ViewProof::TAG : ViewProof::MARKER};
+    } else if (!success || conflict || ambiguous) {
+      native.last_view = {};
+    }
     native.present_request = {};
     native.present_route = {};
     if (success && handled && (options == nullptr || options->mode != 0)) {

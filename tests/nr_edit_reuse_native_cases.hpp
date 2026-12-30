@@ -86,7 +86,6 @@ int Run(bool spatial_case = false) {
     native::shutdown_quiesce_enabled = false;
     native::hook_point = native::kHookPresent;
     native::present_pre_fg = 1;
-    native::present_guides = native::kPresentGuidesRequired;
     native::present_ui_correction = false;
     native::OnNativeFgOptions(true);
     native::stack_passes = 1;
@@ -2106,6 +2105,11 @@ int Run(bool spatial_case = false) {
                 && events[0].at("ui_alpha").at("identity") == identity
                 && events[0].at("ui_alpha").at("format") == static_cast<uint32_t>(DXGI_FORMAT_R8_UNORM)
                 && events[0].at("sdk_scope_token").is_null()
+                && events[0].contains("output_real") && events[0].contains("output_interpolated")
+                && events[0].at("bb").contains("base_identity") && events[0].at("bb").contains("owner_generation")
+                && events[0].at("bb").contains("base_owner_generation")
+                && events[0].at("bb").at("owner_conflict") == false
+                && events[1].at("forwarded_ngx") == true
                 && events[1].at("kind") == "consumer_return" && events[1].at("entry") == events[0].at("sequence"),
             "NGX records the original typed R8 input without assigning a token outside SDK scope");
       };

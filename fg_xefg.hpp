@@ -42,6 +42,7 @@
 #include "output_framerate.hpp"
 #include "submission_tracker.hpp"
 #include "temporal_dxgi_native.hpp"
+#include "temporal/present_diagnostic_overlay.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "nr_edit_fg_observation.hpp"
 #endif
@@ -460,14 +461,24 @@ struct TaggedResource {
   ComPtr<ID3D12Device> recording_device;
   ComPtr<ID3D12Device> native_recording_device;
 };
+constexpr uint8_t kDepthRole = 1u;
+constexpr uint8_t kMotionRole = 2u;
+constexpr uint8_t kNativeGuideRoles = kDepthRole | kMotionRole;
+
+constexpr uint8_t NativeGuideRole(int32_t type) noexcept {
+  return type == 1 ? kDepthRole : type == 2 ? kMotionRole : 0;
+}
+
 struct Frame {
   std::array<TaggedResource, 4> resources;
+  uint8_t native_guide_roles = 0;
   std::vector<std::shared_ptr<Surface>> captures;
   abi::Constants constants{};
   abi::Resource region{};
   bool has_constants = false;
   bool has_region = false;
-  bool rejected = false;
+  // The SDK accepted a second color that we cannot edit alongside the backbuffer.
+  bool hudless_unavailable = false;
   bool presenting = false;
 };
 // Resource identities rotate with the swapchain/capture pool. Log their values
@@ -637,8 +648,6 @@ struct Context {
   uint32_t last_id = 0;
   bool fresh_id = false;
   bool last_id_known = false;
-  uint32_t source_native_guide_id = 0;
-  uint8_t source_native_guides = 0;
   bool enabled = false;
   ComPtr<IUnknown> bridge_application_device11;
   ComPtr<IUnknown> bridge_proxy_device11;
@@ -1038,6 +1047,8 @@ inline void RecordServiceStats(uintptr_t context_value, uint32_t process_calls,
   context->interval_nr_composed_frames.fetch_add(composed, std::memory_order_relaxed);
 }
 
+inline std::atomic_uint64_t ownership_revision{0};
+
 inline void RefreshOwnership() {
   bool active = false;
   {
@@ -1047,6 +1058,7 @@ inline void RefreshOwnership() {
     }
   }
   owns_stream.store(active, std::memory_order_release);
+  ownership_revision.fetch_add(1, std::memory_order_release);
 }
 
 inline uintptr_t Identity(IUnknown* object) {
@@ -1162,6 +1174,7 @@ inline uint64_t InvalidateBridgeOff(void* handle, const char* reason, ReceiverOp
         context.observed_receiver_lifetime.reset();
       }
     }
+    ownership_revision.fetch_add(1, std::memory_order_release);
     return context.bridge_declaration;
   }
   return 0;
@@ -1173,19 +1186,26 @@ inline void FinishReceiverChange(void* handle, uint64_t declaration) {
   if (const auto it = state.contexts.find(handle); it != state.contexts.end()
       && it->second->receiver_lifecycle == declaration) {
     it->second->receiver_changing = false;
+    ownership_revision.fetch_add(1, std::memory_order_release);
   }
 }
 
-inline std::shared_ptr<Frame> GetFrame(Context* context, uint32_t id) {
+inline std::shared_ptr<Frame> GetFrame(Context* context, uint32_t id, bool create) {
   if (const auto it = context->frames.find(id); it != context->frames.end()) {
     return it->second->presenting ? nullptr : it->second;
   }
   // A caller may tag ahead. Keep the admission bounded without discarding a
   // frame whose SDK still holds one of our substituted resources.
-  if (context->frames.size() >= 16) return nullptr;
+  if (!create || context->frames.size() >= 16) return nullptr;
   auto frame = std::make_shared<Frame>();
   context->frames.emplace(id, frame);
   return frame;
+}
+
+inline uint8_t CurrentNativeGuideRoles(const Context& context) {
+  if (!context.fresh_id) return 0;
+  const auto frame = context.frames.find(context.present_id);
+  return frame == context.frames.end() ? 0 : frame->second->native_guide_roles;
 }
 
 inline void ReleaseFrames(Context* context, std::map<uint32_t, std::shared_ptr<Frame>>* released_frames = nullptr) {
@@ -1305,30 +1325,39 @@ inline void CoalesceWaits(std::vector<std::pair<FenceRef, uint64_t>>* waits) {
   waits->swap(unique);
 }
 
-inline bool OrderCopies(const std::shared_ptr<Frame>& frame, ID3D12CommandQueue* queue) {
-  if (frame == nullptr) return true;
+inline void OrderCopies(const std::shared_ptr<Frame>& frame, ID3D12CommandQueue* queue) {
+  if (frame == nullptr) return;
+  // Only the Present snapshot loses an unordered input. captures still owns
+  // every GPU operand until the actual SDK consumption boundary.
+  const auto drop = [&](size_t role) {
+    frame->resources[role] = {};
+    if (role == 0) frame->hudless_unavailable = true;
+  };
   std::vector<std::pair<FenceRef, uint64_t>> waits;
-  std::vector<std::pair<FenceRef, uint64_t>> resource_waits;
-  bool ordered = true;
-  for (const auto& resource : frame->resources) {
+  std::array<decltype(waits), std::tuple_size_v<decltype(frame->resources)>> dependencies;
+  for (size_t role = 0; role < frame->resources.size(); ++role) {
+    const auto& resource = frame->resources[role];
     if (resource.copy == nullptr) continue;
-    const auto resource_state = submission::UseSubmissionTokens(resource.resource.Get(), &resource_waits);
-    if (resource_state == submission::UseSubmission::kUnsubmitted) {
-      ordered = false;
+    auto& tokens = dependencies[role];
+    if (submission::UseSubmissionTokens(resource.resource.Get(), &tokens) == submission::UseSubmission::kUnsubmitted) {
+      drop(role);
+      continue;
     }
-    waits.insert(waits.end(),
-        std::make_move_iterator(resource_waits.begin()),
-        std::make_move_iterator(resource_waits.end()));
+    waits.insert(waits.end(), tokens.begin(), tokens.end());
   }
   CoalesceWaits(&waits);
   for (const auto& [fence, value] : waits) {
     const uint64_t completed = fence->GetCompletedValue();
-    if (completed != UINT64_MAX && completed >= value) continue;
-    if (FAILED(queue->Wait(fence.fence, value))) {
-      ordered = false;
+    if (completed != UINT64_MAX && (completed >= value || SUCCEEDED(queue->Wait(fence.fence, value)))) continue;
+    for (size_t role = 0; role < dependencies.size(); ++role) {
+      const auto& tokens = dependencies[role];
+      if (std::any_of(tokens.begin(), tokens.end(), [&](const auto& token) {
+            return token.first.fence == fence.fence && (completed == UINT64_MAX || token.second > completed);
+          })) {
+        drop(role);
+      }
     }
   }
-  return ordered;
 }
 
 inline bool InitCallerIsOpti(const void* address) noexcept {
@@ -1702,10 +1731,11 @@ inline SourceTemporalSnapshot FindSourceTemporal(uintptr_t owner,
       if (snapshot.context != nullptr) return {};
       snapshot.context = candidate;
       snapshot.queue = candidate->queue;
+      const auto native_roles = CurrentNativeGuideRoles(*candidate);
       snapshot.access = {.queue = snapshot.queue.Get(), .output = candidate->output_identity,
           .source_owner = candidate_owner, .source_generation = source->generation,
           .context = reinterpret_cast<uintptr_t>(handle), .epoch = candidate->epoch,
-          .native_guides = candidate->source_native_guides == 3};
+          .native_guides = native_roles == kNativeGuideRoles};
     }
   }
   return snapshot;
@@ -1899,11 +1929,6 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
                 && context->device_identity.Get() == registration->device12.Get() && context->output_identity) {
               registration->temporal_context = context;
               registration->temporal_context_epoch = epoch;
-            }
-            for (const auto& [handle, candidate] : state.contexts) {
-              if (candidate->proxy_identity == registration->identity || candidate == temporal_context) {
-                candidate->source_native_guides = 0;
-              }
             }
           }
         }
@@ -2116,6 +2141,23 @@ struct SourcePresentSlot {
 inline std::array<SourcePresentSlot, 4> source_present_slots;
 inline std::atomic<uint64_t> next_stock_host_turn{1};
 
+// Only a real SDK physical output registered by its owner draws here. A
+// nested Present/Present1 on that same output must not draw twice.
+struct PhysicalDiagnosticPresent {
+  inline static thread_local bool drawing = false;
+  bool active = false;
+  PhysicalDiagnosticPresent(IDXGISwapChain* chain, UINT flags) noexcept {
+    if (drawing || (flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE))) return;
+    if (const auto draw = temporal_backend::native_physical_diagnostic_draw.load(std::memory_order_acquire)) {
+      const auto error = GetLastError();
+      active = draw(chain);
+      drawing = active;
+      SetLastError(error);
+    }
+  }
+  ~PhysicalDiagnosticPresent() { if (active) drawing = false; }
+};
+
 template <size_t Index>
 struct SourcePresentHooks {
   static HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* swapchain, UINT interval, UINT flags) {
@@ -2137,6 +2179,7 @@ struct SourcePresentHooks {
       present.stock_host_turn = next_stock_host_turn.fetch_add(1, std::memory_order_relaxed);
     }
     present.FeedTemporal(flags);
+    const PhysicalDiagnosticPresent diagnostic(swapchain, flags);
     const auto status = reinterpret_cast<PresentFn>(source_present_slots[Index].real[0])(swapchain, interval, flags);
     present.Finish(status);
     if (attempt) {
@@ -2171,6 +2214,7 @@ struct SourcePresentHooks {
       present.stock_host_turn = next_stock_host_turn.fetch_add(1, std::memory_order_relaxed);
     }
     present.FeedTemporal(flags, parameters);
+    const PhysicalDiagnosticPresent diagnostic(swapchain, flags);
     const auto status = reinterpret_cast<Present1Fn>(source_present_slots[Index].real[1])(swapchain, interval, flags, parameters);
     present.Finish(status);
     if (attempt) {
@@ -2532,11 +2576,11 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
   if (present.context == nullptr) return present;
   // A previously substituted HUDLess remains an SDK input even if NR was
   // switched off or another input declined after its tag.
-  const bool copies_ordered = OrderCopies(present.frame, present.context->queue.Get());
+  OrderCopies(present.frame, present.context->queue.Get());
   // Only explicitly active NONE/BACKBUFFER_UITEXTURE modes exclude HUDLess.
   // Keep optional HUDLess consistent when composition itself is disabled.
-  if (present.frame != nullptr && !present.frame->rejected
-      && !(present.input.ui_composition && (present.input.ui_mode == 1 || present.input.ui_mode == 2))) {
+  const bool uses_hudless = !(present.input.ui_composition && (present.input.ui_mode == 1 || present.input.ui_mode == 2));
+  if (present.frame != nullptr && uses_hudless) {
     const auto& hudless = present.frame->resources[0];
     present.input.hudless = hudless.resource.Get();
     present.input.hudless_state = hudless.data.state;
@@ -2585,9 +2629,9 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     const auto desc = present.backbuffer->GetDesc();
     turn.width = present.input.color_width = static_cast<uint32_t>(desc.Width);
     turn.height = present.input.color_height = desc.Height;
-    const bool full_tag = present.frame == nullptr || (!present.frame->rejected && (!present.frame->has_region
+    const bool full_tag = present.frame == nullptr || !present.frame->has_region
         || (present.frame->region.base.x == 0 && present.frame->region.base.y == 0
-            && present.frame->region.size.x == turn.width && present.frame->region.size.y == turn.height)));
+            && present.frame->region.size.x == turn.width && present.frame->region.size.y == turn.height);
     turn.input_rejection = nullptr;
     if (!service_requested) {
       turn.input_rejection = "off_nr_not_requested";
@@ -2599,7 +2643,7 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
         || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1) {
       turn.input_rejection = "off_full_color_region_unconfirmed";
     } else if (present.input.ui_composition || (hudless_identity != 0 && hudless_identity != backbuffer_identity)
-        || !copies_ordered) {
+        || (present.frame != nullptr && present.frame->hudless_unavailable)) {
       turn.input_rejection = "off_single_backbuffer_unconfirmed";
     }
     std::shared_lock lock(state.mutex);
@@ -2656,8 +2700,8 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
   present.input.color_height = description.Height;
   if (present.frame != nullptr) {
     const auto& frame = *present.frame;
-    if (frame.rejected) {
-      present.handoff_reason = "sdk_tag_rejected";
+    if (uses_hudless && frame.hudless_unavailable) {
+      present.handoff_reason = "sdk_hudless_unavailable";
       return finish_service();
     }
     if (frame.has_region) {
@@ -2677,18 +2721,32 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     if (present.input.ui != nullptr) {
       present.context->interval_input_ui.fetch_add(1, std::memory_order_relaxed);
     }
-    if (present.input.has_present_id && depth.resource && motion.resource && depth.data.size.x == motion.data.size.x
-        && depth.data.size.y == motion.data.size.y && frame.has_constants) {
-      present.input.depth = depth.resource.Get();
-      present.input.depth_state = depth.data.state;
+    // The tags belong to this Present ID. Motion needs the SDK scale,
+    // while depth can stand alone even when no constants were supplied.
+    const bool jitter_known = frame.has_constants && std::isfinite(frame.constants.jitter_x)
+        && std::isfinite(frame.constants.jitter_y);
+    const bool motion_ready = motion.resource && frame.has_constants
+        && std::isfinite(frame.constants.motion_scale_x) && std::isfinite(frame.constants.motion_scale_y)
+        && (jitter_known || (present.input.init_flags & (1u << 4)) == 0);
+    if (motion_ready) {
       present.input.motion = motion.resource.Get();
       present.input.motion_state = motion.data.state;
-      present.input.depth_x = depth.data.base.x;
-      present.input.depth_y = depth.data.base.y;
       present.input.motion_x = motion.data.base.x;
       present.input.motion_y = motion.data.base.y;
       present.input.guide_width = motion.data.size.x;
       present.input.guide_height = motion.data.size.y;
+    }
+    if (depth.resource) {
+      present.input.depth = depth.resource.Get();
+      present.input.depth_state = depth.data.state;
+      present.input.depth_x = depth.data.base.x;
+      present.input.depth_y = depth.data.base.y;
+      present.input.depth_width = depth.data.size.x;
+      present.input.depth_height = depth.data.size.y;
+      if (!motion_ready) {
+        present.input.guide_width = depth.data.size.x;
+        present.input.guide_height = depth.data.size.y;
+      }
     }
     if (present.input.recording_device == nullptr) {
       for (const auto& tagged : frame.resources) {
@@ -2704,10 +2762,9 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     present.input.has_constants = frame.has_constants;
     present.input.motion_scale_x = frame.constants.motion_scale_x;
     present.input.motion_scale_y = frame.constants.motion_scale_y;
-    present.input.jitter_x = frame.constants.jitter_x;
-    present.input.jitter_y = frame.constants.jitter_y;
-    present.input.position_jitter_known = frame.has_constants && std::isfinite(frame.constants.jitter_x)
-        && std::isfinite(frame.constants.jitter_y);
+    present.input.jitter_x = jitter_known ? frame.constants.jitter_x : 0.f;
+    present.input.jitter_y = jitter_known ? frame.constants.jitter_y : 0.f;
+    present.input.position_jitter_known = jitter_known;
     present.input.frame_time_ms = frame.constants.frame_time_ms;
     present.input.reset = frame.constants.reset != 0;
   }
@@ -2729,8 +2786,8 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     }
   }
   const auto callback = service.load(std::memory_order_acquire);
-  present.handoff_reason = (copies_ordered ? "service_unavailable" : "tag_copy_unordered");
-  if (callback != nullptr && copies_ordered) {
+  present.handoff_reason = "service_unavailable";
+  if (callback != nullptr) {
     present.handoff_reason = "service_return";
     present.service_result = callback(present.input);
   }
@@ -2808,7 +2865,10 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
       if (status_current && status.enabled != 0 && present->game_input_lease) {
         input::route.Complete(present->game_input_lease, true, false);
       }
-      if (!context.bridge_present_fg_on) ++context.bridge_write_epoch;
+      if (!context.bridge_present_fg_on) {
+        ++context.bridge_write_epoch;
+        if (!context.enabled) ownership_revision.fetch_add(1, std::memory_order_release);
+      }
       context.bridge_present_fg_on = true;
       context.bridge_off_observed = false;
       context.bridge_off_reason = (fg_consumed ? "sdk_present_consumed" : "sdk_present_enabled");
@@ -2824,7 +2884,10 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
       // A cold-start proxy need not receive SetEnabled(false). Its own successful
       // base-only Present can certify Off for subsequent calls in this epoch.
       // Same-call source/consumer geometry and pre-effects write authority still apply.
-      context.ordinary_off_epoch = context.epoch;
+      if (context.ordinary_off_epoch != context.epoch) {
+        context.ordinary_off_epoch = context.epoch;
+        ownership_revision.fetch_add(1, std::memory_order_release);
+      }
     }
     // Intel updates LastPresentStatus on each proxy Present. A separate
     // successful call can therefore report output for a repeated Present ID.
@@ -3592,6 +3655,10 @@ struct SdkHooks {
     const abi::Resource* forwarded = data;
     bool omitted = false;
     bool need_tag_device = false;
+    const auto* source = BridgeSourcePresent::current;
+    const bool temporal_tag = source != nullptr && (source->root->temporal_feeding || source->root->temporal_fed)
+        && source->root->temporal_access.context == reinterpret_cast<uintptr_t>(handle);
+    const uint8_t native_role = data != nullptr && !temporal_tag ? NativeGuideRole(data->type) : 0;
     try {
       // Only AUTO without UI composition may omit the optional color. NR Off
       // always forwards it; a frame tagged before NR resumes must remain
@@ -3606,7 +3673,7 @@ struct SdkHooks {
           const auto description = data->resource->GetDesc();
           const auto tagged_frame = it->second->frames.find(id);
           const bool already_forwarded = tagged_frame != it->second->frames.end()
-              && (tagged_frame->second->resources[0].resource != nullptr || tagged_frame->second->rejected);
+              && (tagged_frame->second->resources[0].resource != nullptr || tagged_frame->second->hudless_unavailable);
           if (!already_forwarded && description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
               && description.DepthOrArraySize == 1 && description.SampleDesc.Count == 1
               && data->size.x != 0 && data->size.y != 0
@@ -3621,17 +3688,19 @@ struct SdkHooks {
         TraceResourceContract(handle, list, id, data, nullptr, false, 0);
         return 0;
       }
-      if (data != nullptr && (Requested() || data->type == 0)) {
+      if (data != nullptr) {
+        const bool requested = Requested();
         {
           std::unique_lock lock(state.mutex);
           if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
             context = it->second;
             need_tag_device = context->proxy_recording_device == nullptr;
-            frame = GetFrame(context.get(), id);
-            if (frame != nullptr && !Requested()) frame->rejected = true;
+            // Off may supersede a saved tag for this ID. Never start a new
+            // capture while Off, but remember an SDK-owned second color.
+            frame = GetFrame(context.get(), id, requested || data->type == 0);
           }
         }
-        if (Requested() && frame != nullptr && data->type >= 0 && data->type < 4 && data->resource != nullptr
+        if (requested && frame != nullptr && data->type >= 0 && data->type < 4 && data->resource != nullptr
             && (data->validity == 0 || data->validity == 1)) {
           tagged.data = *data;
           tagged.resource = data->resource;
@@ -3775,33 +3844,31 @@ struct SdkHooks {
       }
     }
     try {
-      const auto* source = BridgeSourcePresent::current;
-      const bool temporal_tag = source != nullptr && (source->root->temporal_feeding || source->root->temporal_fed)
-          && source->root->temporal_access.context == reinterpret_cast<uintptr_t>(handle);
-      if (!temporal_tag && status == 0 && data != nullptr && data->resource != nullptr
-          && (data->type == 1 || data->type == 2) && data->size.x != 0 && data->size.y != 0) {
-        std::unique_lock lock(state.mutex);
-        if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
-          if (it->second->source_native_guide_id != id) {
-            it->second->source_native_guide_id = id;
-            it->second->source_native_guides = 0;
-          }
-          it->second->source_native_guides |= static_cast<uint8_t>(1u << (data->type - 1));
-        }
-      }
       if (frame != nullptr && data != nullptr) {
         std::unique_lock lock(state.mutex);
-        if (data->type == 4 && status == 0) {
-          frame->region = *data;
-          frame->has_region = true;
-        } else if (data->type >= 0 && data->type < 4) {
-          if (status == 0 && tagged.resource != nullptr) {
-            frame->resources[data->type] = std::move(tagged);
-          } else {
-            frame->rejected = true;
+        if (status == 0 && native_role != 0) {
+          // SDK acceptance and NR's ability to retain a private copy are
+          // separate facts. Replacing a tag updates only this ID and role.
+          frame->native_guide_roles &= static_cast<uint8_t>(~native_role);
+          if (data->resource != nullptr && data->size.x != 0 && data->size.y != 0) {
+            frame->native_guide_roles |= native_role;
           }
         }
-        if (tagged.copy != nullptr) tagged.copy->reserved = false;
+        // A rejected call did not replace the SDK's last tag for this ID.
+        // An accepted but unreadable replacement invalidates only that role.
+        if (status == 0 && data->type == 4) {
+          frame->region = *data;
+          frame->has_region = true;
+        } else if (status == 0 && data->type >= 0 && data->type < 4) {
+          if (data->type == 0) frame->hudless_unavailable = data->resource != nullptr && tagged.resource == nullptr;
+          frame->resources[data->type] = tagged.resource != nullptr ? std::move(tagged) : TaggedResource{};
+        }
+        if (tagged.copy != nullptr && (status != 0 || forwarded != &replacement)) {
+          // TrackUse still protects the recording. An older Present must not
+          // retire the reservation again after this surface has been reissued.
+          std::erase(frame->captures, tagged.copy);
+          tagged.copy->reserved = false;
+        }
       }
     } catch (...) { PublishResult(Result::FAILED); }
     return status;
@@ -3853,13 +3920,14 @@ struct SdkHooks {
       }
     }
 #endif
-    if (Requested() && data != nullptr) {
+    if (status == 0 && data != nullptr) {
       try {
+        const bool requested = Requested();
         std::unique_lock lock(state.mutex);
         if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
-          if (const auto frame = GetFrame(it->second.get(), id)) {
-            frame->has_constants = status == 0;
-            if (status == 0) frame->constants = *data;
+          if (const auto frame = GetFrame(it->second.get(), id, requested)) {
+            frame->has_constants = true;
+            frame->constants = *data;
           }
         }
       } catch (...) { PublishResult(Result::FAILED); }
@@ -3892,6 +3960,7 @@ struct SdkHooks {
     if (!stopped.load()) PinRuntimeCallback();
     std::shared_ptr<Context> attempt;
     input::Lease ticket;
+    const uint32_t requested_enabled = enabled;
     const bool intended = enabled != 0;
     uint64_t declaration = 0;
     uint64_t epoch = 0;
@@ -3925,11 +3994,16 @@ struct SdkHooks {
         initial_link_generation = attempt->bridge_link_generation;
 #endif
         overlapping_enable = ++attempt->bridge_enable_inflight > 1;
+        ownership_revision.fetch_add(1, std::memory_order_release);
         const auto window = attempt->game_input_window ? attempt->game_input_window : attempt->observed_receiver_window;
-        if (window && game_input.load() && !attempt->opti_init_origin && !attempt->bridge_application_device11
+        const bool automatic = input::route.Automatic();
+        if ((!automatic || !overlapping_enable) && window && game_input.load()
+            && !attempt->opti_init_origin && !attempt->bridge_application_device11
             && !attempt->bridge_proxy_device11 && !attempt->receiver_changing) {
+          const auto native_output = (attempt->application_swapchain_identity != 0
+              ? attempt->application_swapchain_identity : proxy);
           ticket = input::route.Begin(input::Source::XESS_FG, reinterpret_cast<uintptr_t>(handle),
-                                      reinterpret_cast<uintptr_t>(window));
+                                      reinterpret_cast<uintptr_t>(window), automatic ? native_output : 0);
           if (ticket) enabled = 0;
         }
         if (overlapping_enable) {
@@ -3979,7 +4053,14 @@ struct SdkHooks {
           .enabled_request = enabled});
     }
 #endif
-    const auto status = reinterpret_cast<int32_t (*)(void*, uint32_t)>(modules[Index].real[6])(handle, enabled);
+    const auto original = reinterpret_cast<int32_t (*)(void*, uint32_t)>(modules[Index].real[6]);
+    auto status = original(handle, enabled);
+    if (status != 0 && ticket && input::route.Automatic()) {
+      input::route.Complete(ticket, intended, false);
+      ticket = {};
+      enabled = requested_enabled;
+      status = original(handle, enabled);
+    }
     const auto sdk_return_ns = output_framerate::NowNs();
     const bool service_requested = Requested();
     PresentHandoff transition;
@@ -3992,6 +4073,8 @@ struct SdkHooks {
       std::unique_lock lock(state.mutex);
       if (attempt != nullptr && attempt->bridge_enable_inflight != 0) {
         --attempt->bridge_enable_inflight;
+        // A failed SetEnabled also ends the temporary ownership ambiguity.
+        if (status != 0) ownership_revision.fetch_add(1, std::memory_order_release);
       }
       const auto it = state.contexts.find(handle);
       const bool same_context = it != state.contexts.end() && it->second == attempt;
@@ -4370,6 +4453,11 @@ inline bool AcceptOrdinaryPresentReceipt(const FrameInput& input, const Ordinary
   return true;
 }
 
+inline OrdinaryPresentAttempt ServiceGuideAttempt(const FrameInput& input) noexcept {
+  const auto* present = internal::recording_service;
+  return present != nullptr && &present->input == &input ? present->ordinary_attempt : OrdinaryPresentAttempt{};
+}
+
 inline bool ServiceWriteCurrent(const FrameInput& input) {
   const auto* const present = internal::recording_service;
   if (present == nullptr || &present->input != &input) return false;
@@ -4535,6 +4623,7 @@ inline bool SetSdkDetoursEnabled(bool enabled, bool wait) {
     return false;
   }
   internal::sdk_detours_enabled.store(enabled, std::memory_order_release);
+  internal::ownership_revision.fetch_add(1, std::memory_order_release);
   return true;
 }
 
@@ -4741,9 +4830,10 @@ inline bool RegisterSourceSwapchain(uintptr_t owner, IDXGISwapChain* swapchain, 
             break;
           }
           queue = context->queue;
+          const auto native_roles = CurrentNativeGuideRoles(*context);
           access = {.swapchain = swapchain, .queue = queue.Get(), .output = context->output_identity,
               .source_owner = owner, .context = reinterpret_cast<uintptr_t>(handle), .epoch = context->epoch,
-              .native_guides = context->source_native_guides == 3};
+              .native_guides = native_roles == kNativeGuideRoles};
         }
       }
       temporal_owner = access.context != 0 && callbacks.ready(access);
@@ -5254,6 +5344,10 @@ inline bool WithHostWritePermission(const output_framerate::OutputIdentity& outp
 }
 
 // Public SDK enable state, independent of whether NR requested ownership.
+inline uint64_t OwnershipRevision() noexcept {
+  return internal::ownership_revision.load(std::memory_order_acquire);
+}
+
 inline bool Enabled() noexcept {
   return internal::owns_stream.load(std::memory_order_acquire);
 }
@@ -5287,6 +5381,8 @@ struct StatusSnapshot {
   bool recording = false;
   bool continuing_submission = false;
   std::optional<bool> single_color_preference;
+  std::optional<uintptr_t> game_context;
+  bool game_off = false;
   bool operator==(const StatusSnapshot&) const = default;
 
   Result DisplayOutcome() const {
@@ -5296,8 +5392,12 @@ struct StatusSnapshot {
 
 // No value means this observation has no XeFG owner. A snapshot without an
 // outcome is not a refused frame, and never borrows another owner's result.
-inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputIdentity& output, bool ambiguous = false) {
-  if (!internal::Requested()) return std::nullopt;
+inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputIdentity& output, bool ambiguous = false,
+                                               bool observe_game = false) {
+  // An automatic input query only observes the game's SDK receiver. It can
+  // precede any NR request and must never opt in to the NR service.
+  const bool automatic = observe_game && input::route.Automatic() && !internal::stopped.load(std::memory_order_acquire);
+  if (!internal::Requested() && !automatic) return std::nullopt;
   // Vulkan and private DXGI presenters may have no ReShade output mapping.
   // That is only an unresolved external XeFG frame when a public SDK proxy
   // actually owns a stream; otherwise keep the source's own NR verdict.
@@ -5308,12 +5408,27 @@ inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputId
   if (!output || output.view == 0) return std::nullopt;
   std::shared_lock lock(internal::state.mutex);
   for (const auto& [handle, context] : internal::state.contexts) {
-    if (context->output_identity != output || !context->enabled
+    if (context->output_identity != output || (!context->enabled && !automatic)
         || context->queue == nullptr || context->proxy_identity == 0) continue;
     if (!internal::UniqueProxyLocked(context->proxy_identity) || !output_framerate::IsCurrentOutput(output)) {
       return StatusSnapshot{};
     }
     const auto& status = context->status;
+    std::optional<uintptr_t> game_context;
+    if (!context->opti_init_origin && !context->bridge_application_device11 && !context->bridge_proxy_device11
+        && context->bridge_context_ready && context->bridge_proxy_ready
+        && context->bridge_enable_inflight == 0 && !context->bridge_enable_ambiguous && !context->receiver_changing) {
+      game_context = reinterpret_cast<uintptr_t>(handle);
+    }
+    if (!context->enabled) {
+      // A retained proxy can prove game FG inactive without authorizing a
+      // write. The ordinary path still needs its own exact Present turn.
+      if (!game_context || !*game_context || context->proxy_identity != output.swapchain
+          || output.view != reinterpret_cast<uintptr_t>(context.get()) || context->bridge_present_fg_on
+          || !context->epoch || context->ordinary_off_epoch != context->epoch
+          || !internal::sdk_detours_enabled.load(std::memory_order_acquire)) return std::nullopt;
+      return StatusSnapshot{.output = output, .epoch = context->epoch, .game_context = game_context, .game_off = true};
+    }
     const bool recording = status.pending_call != 0;
     return StatusSnapshot{
         .output = output,
@@ -5325,6 +5440,7 @@ inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputId
                                            : status.outcome.has_value() && Submitted(*status.outcome)),
         .single_color_preference = (context->init.ui_mode == internal::kUiModeAuto
             ? std::optional(context->omit_optional_hudless) : std::nullopt),
+        .game_context = game_context,
     };
   }
   return std::nullopt;

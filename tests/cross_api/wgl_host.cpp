@@ -330,8 +330,9 @@ int wmain(int argc, wchar_t** argv) {
     const auto foreign = Entry<bool (*)(WglControl, HMODULE, HMODULE, DWORD)>(host, "TestForeignControl");
     Check(!foreign(control, addon, host, companion::ENABLED), "accepted a foreign registration");
     for (unsigned i = 0; i < 2; ++i) {
-      const auto delegate = bridge::WglPresentation::Bind(addon, host, true, true);
-      Check(delegate && scoped(), "companion binding");
+      const auto delegate = bridge::WglPresentation::Bind(addon, host, true, i + 1);
+      const auto reader = bridge::WglPresentation::Reader();
+      Check(delegate && scoped() && reader && !reader(nullptr), "Force and Auto bind the companion receipt");
       Check(!delegate(&i, nullptr), "delegated without a live source");
       Check(!foreign(control, addon, host, companion::UNBIND), "foreign caller detached the frontend");
       bridge::WglPresentation::Policy(false);

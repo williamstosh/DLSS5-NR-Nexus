@@ -30,10 +30,10 @@ void Draw(const PanelText& text, const bridge::SourceTuningSnapshot& settings, R
       case Field::DEPTH_DX10:
       case Field::DEPTH_DX11:
       case Field::DEPTH_GL:
-        label = "Game depth";
-        tip = "Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.";
-        values = {0, 1, 2};
-        count = 3;
+        label = "Depth precision";
+        tip = "Scene Feed controls game depth. Auto prefers FP16 for transfer.";
+        values = {1, 2};
+        count = 2;
         break;
       case Field::PRESERVE_SIZE:
         label = "Preserve source resolution";
@@ -65,7 +65,7 @@ void Draw(const PanelText& text, const bridge::SourceTuningSnapshot& settings, R
     const bool depth = (field == Field::DEPTH_DX9 || field == Field::DEPTH_DX10
         || field == Field::DEPTH_DX11 || field == Field::DEPTH_GL);
     const auto value_text = [&](uint32_t value) -> std::string {
-      if (depth) return text.Tr(value == 0 ? "Off" : value == 1 ? "Auto" : "FP32");
+      if (depth) return text.Tr(value == 2 ? "FP32" : "Auto");
       if (field == Field::MAX_FRAME_LATENCY) return value == 0 ? text.Tr("Follow the game") : std::to_string(value);
       if (field == Field::SYNC_INTERVAL && value == bridge::SOURCE_TUNING_INHERIT) return text.Tr("Follow the game");
       return text.Tr(value == 0 ? "Off" : "On");

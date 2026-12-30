@@ -14,21 +14,6 @@ namespace renodx::addons::dlss5::sr {
 // address streams by (Source::FFX, context), including after address reuse.
 inline std::atomic_uintptr_t next_ffx_lifetime{1};
 
-// Map the submitted render area to NGX PerfQuality at feature creation.
-// This does not identify which mode the player selected in the game.
-inline constexpr int QualityFromDimensions(uint32_t render_width, uint32_t render_height,
-                                           uint32_t output_width, uint32_t output_height) noexcept {
-  if (render_width == 0 || render_height == 0 || render_width > output_width || render_height > output_height) {
-    return -1;
-  }
-  if (render_width == output_width && render_height == output_height) return 5;  // DLAA
-  const auto ratio = static_cast<float>(render_width) / static_cast<float>(output_width);
-  if (ratio >= 0.625f) return 2;  // Quality
-  if (ratio >= 0.54f) return 1;   // Balanced
-  if (ratio >= 0.42f) return 0;   // Performance
-  return 3;                      // Ultra Performance
-}
-
 // Resources are borrowed for this call. The caller expects each incoming
 // state back and reads the specified rectangle of output after the call.
 struct ResourceDx12 {
@@ -69,10 +54,15 @@ struct FrameDx12 {
   bool depth_inverted = false;
   bool dynamic_resolution = false;
   bool reset = false;
+  uint64_t size_owner = 0;
+  // An embedded pass has a typed view even if its backing image is typeless.
+  DXGI_FORMAT motion_view = DXGI_FORMAT_UNKNOWN;
+  DXGI_FORMAT output_view = DXGI_FORMAT_UNKNOWN;
+  bool scene_taa = false;
 };
 
-// Only BYPASS permits a dispatch of the game's original upscaler. A failed
-// NGX evaluation can already have recorded writes to the output.
+// In-place SDK providers may run the original only on BYPASS. The embedded
+// pass uses a private result, leaving its destination unchanged on FAILED.
 enum class DispatchResult : uint8_t { BYPASS, SUCCESS, FAILED };
 using DispatchFn = DispatchResult (*)(const FrameDx12&) noexcept;
 using RetireFn = void (*)(Source, uintptr_t) noexcept;

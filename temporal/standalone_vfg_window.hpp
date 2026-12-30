@@ -44,6 +44,8 @@
 #include "vfg_inference_dx12.hpp"
 #include "vfg_scrgb_codec_dx12.hpp"
 #include "xefg_streamline_output.hpp"
+#include "../ui/layer_view_final_dx12.hpp"
+#include "../ui/layer_view_owned_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 using Microsoft::WRL::ComPtr;
@@ -741,6 +743,9 @@ struct Recording {
   ComPtr<ID3D12Resource> source, destination, gui_source, gui_destination;
   fg_ui_composition::Binding gui_binding;
   vfg::ScRgbCodec::Binding color_binding;
+  PresentDiagnosticOverlay diagnostic_owner;
+  std::shared_ptr<void> diagnostic_slot;
+  bool diagnostic_recorded = false;
   uint64_t value = 0;
   ID3D12Fence* completion = nullptr;
   ComPtr<IUnknown> bridge_clean_read;
@@ -767,11 +772,16 @@ struct Recording {
     if (color_binding.recorded) {
       color_binding.CommitSubmitted(fence, value);
     }
+    if (diagnostic_recorded && diagnostic_owner.submitted)
+      diagnostic_owner.submitted(diagnostic_owner.context.get(), diagnostic_slot, fence, value);
   }
 
   void RetireViews() noexcept {
     gui_binding.RetireCompleted();
     color_binding.RetireCompleted();
+    if (diagnostic_slot && diagnostic_owner.retired) diagnostic_owner.retired(diagnostic_slot);
+    if (!diagnostic_slot) diagnostic_owner = {};
+    diagnostic_recorded = false;
     images.reset();
     batch.reset();
     textures.reset();
@@ -1241,6 +1251,7 @@ class Window {
   std::shared_ptr<Worker> worker_;
   uint64_t armed_snapshot_ = 0, armed_base_ = 0, armed_display_copy_ = 0;
   Surface surface_;
+  PresentDiagnosticOverlay diagnostic_;
   RecordingPool display_recordings_;
   std::mutex model_mutex_;
   RecordingPool model_recordings_;
@@ -1907,6 +1918,7 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
   worker_ = worker;
   chain_->GetHwnd(&hwnd_);
   if (ConfigureSurface(space, true) != WindowResult::READY) return E_FAIL;
+  if (!streamline_) diagnostic_ = ui::layer_view::FinalOutputDx12::Create(chain_.Get());
   source_knots_.reserve(pacing::MAX_SLOTS + 1);
   // The caller pins this module before publication. A stalled CUDA stream
   // can retain its private operands after the game has released the HWND.
@@ -1992,6 +2004,11 @@ inline void RecordingPool::AbandonInFlight() noexcept {
     if (recording.color_binding.recorded) {
       recording.color_binding.AbandonInFlight();
     }
+    if (recording.submitted && recording.diagnostic_recorded && recording.diagnostic_slot) {
+      // Like the existing COM detach above, retain an unprovable GPU read.
+      (void)new (std::nothrow) std::shared_ptr<void>(std::move(recording.diagnostic_slot));
+    }
+    recording.diagnostic_owner = {};
   };
   for (auto& recording : recordings_) abandon(recording);
   for (auto& recording : recovery_recordings_) abandon(recording);
@@ -2069,6 +2086,9 @@ inline HRESULT RecordingPool::Submit(Recording* recording, Clock::time_point dea
   if (FAILED(close) || expired) {
     recording->gui_binding.DiscardRecording();
     recording->color_binding.DiscardRecording();
+    if (recording->diagnostic_recorded && recording->diagnostic_owner.discarded)
+      recording->diagnostic_owner.discarded(recording->diagnostic_slot);
+    recording->diagnostic_recorded = false;
     return (FAILED(close) ? close : S_FALSE);
   }
   // Reserve the lease before Execute. A later signal on either fence must
@@ -2142,8 +2162,14 @@ inline HRESULT RecordingPool::Drain(bool external_reads) noexcept {
   if (FAILED(result)) return result;
   for (auto& recording : recordings_) {
     recording.RetireViews();
+    recording.diagnostic_slot.reset();
+    recording.diagnostic_owner = {};
   }
-  for (auto& recording : recovery_recordings_) recording.RetireViews();
+  for (auto& recording : recovery_recordings_) {
+    recording.RetireViews();
+    recording.diagnostic_slot.reset();
+    recording.diagnostic_owner = {};
+  }
   return S_OK;
 }
 
@@ -2265,6 +2291,14 @@ inline HRESULT Window::CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_
       recording->color_binding.DiscardRecording();
       return E_FAIL;
     }
+  }
+  // Only this path writes a physical swapchain which Nexus owns. Streamline
+  // staging is an upstream model/presenter input and is not a final target.
+  if (staged == nullptr && !streamline_ && diagnostic_.record && diagnostic_.active
+      && diagnostic_.active(diagnostic_.context.get())) {
+    recording->diagnostic_owner = diagnostic_;
+    recording->diagnostic_recorded = diagnostic_.record(diagnostic_.context.get(), recording->commands.Get(),
+        recording->destination.Get(), queue_.Get(), surface_.space, recording->diagnostic_slot);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto gui_qpc = stamp();
@@ -3886,6 +3920,8 @@ inline HRESULT Window::PresentStreamline(Pending& pending, UINT sync, UINT flags
   counters_.last_present_result = result;
   receipt->generation_scheduled = confirmed;
   if (confirmed) {
+    ui::layer_view::PublishColorOnlyDx12(reinterpret_cast<uintptr_t>(worker_->device.Get()), reinterpret_cast<uintptr_t>(this),
+        pending.base.Get(), pending.source.epoch, pending.source.sequence, provider_reset);
     generated_presents_ += submission.host.presented - 1;
     counters_.generated_callbacks += submission.host.presented - 1;
     pending.next_phase = batch->EndPhase();
@@ -4836,6 +4872,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         pending.next_phase = phase + 1;
         pending.generated_copy.reset();
         pending.retry_phase.reset();
+        ui::layer_view::PublishColorOnlyDx12(reinterpret_cast<uintptr_t>(worker_->device.Get()), reinterpret_cast<uintptr_t>(this),
+            pending.base.Get(), pending.source.epoch, pending.source.sequence, false);
         ++generated_presents_;
         ++counters_.generated_callbacks;
 #if defined(NR_NEXUS_DEV_CONTROL)

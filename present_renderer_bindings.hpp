@@ -44,7 +44,7 @@ inline const GUID kLayoutGuid = ModuleScopedGuid(
     {0x0995de2a, 0x693d, 0x4294, {0xb5, 0x6b, 0xdb, 0x62, 0x51, 0x28, 0xb6, 0x7f}});
 
 // The original device's CreateRootSignature actually accepted these bytes.
-inline void OnCreate(ID3D12RootSignature* root, const void* bytes, size_t length) {
+inline void OnCreate(ID3D12Device* device, ID3D12RootSignature* root, const void* bytes, size_t length) {
   if (root == nullptr || bytes == nullptr || length == 0) return;
   Microsoft::WRL::ComPtr<ID3D12VersionedRootSignatureDeserializer> parser;
   if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(bytes, length, IID_PPV_ARGS(&parser)))) return;
@@ -61,6 +61,8 @@ inline void OnCreate(ID3D12RootSignature* root, const void* bytes, size_t length
         || converted == nullptr) return;
     root1 = converted->Desc_1_1;
   }
+  embedded_fsr2::OnLayout(device, root, root1);
+  if (scene_feed::Enabled()) scene_feed::render::sampler12::Ranges::Save(root, root1);
   if ((root1.Flags & D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS) != 0
       || root1.NumParameters > D3D12_MAX_ROOT_COST) return;
   Layout metadata;
@@ -171,6 +173,7 @@ inline void OnHostPipeline(reshade::api::device* device, reshade::api::pipeline_
       || pipeline.handle == 0 || objects == nullptr) return;
   using Kind = reshade::api::pipeline_subobject_type;
   D3D12_SHADER_BYTECODE ps{};
+  const reshade::api::blend_desc* layers = nullptr;
   D3D12_RENDER_TARGET_BLEND_DESC blend{};
   D3D12_DEPTH_STENCIL_DESC depth{};
   DXGI_FORMAT target = DXGI_FORMAT_UNKNOWN;
@@ -185,6 +188,7 @@ inline void OnHostPipeline(reshade::api::device* device, reshade::api::pipeline_
       ps = {shader->code, shader->code_size};
     } else if (item.type == Kind::blend_state && item.count == 1) {
       const auto* source = static_cast<const reshade::api::blend_desc*>(item.data);
+      layers = source;
       blend.BlendEnable = source->blend_enable[0];
       blend.LogicOpEnable = source->logic_op_enable[0];
       blend.RenderTargetWriteMask = source->render_target_write_mask[0];
@@ -213,6 +217,10 @@ inline void OnHostPipeline(reshade::api::device* device, reshade::api::pipeline_
       if (shader->code_size != 0) return;
     }
   }
+  if (layers && samples == 1 && (mask & 1) && topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
+    scene_layers::Remember(reinterpret_cast<ID3D12PipelineState*>(pipeline.handle), *layers,
+                           depth.DepthEnable || depth.StencilEnable);
+  }
   if (has_blend && has_depth) {
     // ReShade emits this on the currently accepted PSO, not at create-request
     // time; this also includes application PSO streams on the public host.
@@ -231,13 +239,37 @@ struct Plane {
   [[nodiscard]] explicit operator bool() const { return image != 0; }
 };
 
+// A CBV stores GPU VA and byte size. Texture entries carry a non-owning
+// resource key and the allocation generation for this particular view.
+struct SceneDescriptor {
+  uint64_t address = 0, generation = 0;
+  uint32_t detail = 0;
+  uint16_t mip = 0;
+  ::scene_feed::d3d12_bindings::Register kind = ::scene_feed::d3d12_bindings::Register::eNone;
+  bool whole = false;
+};
+
+struct SceneResource {
+  uint64_t generation = 0, upload = 0;
+  scene_feed::fsr2_dx12::Binding texture;
+  std::optional<bool> reversed;
+};
+
+struct Upload {
+  ID3D12Resource* buffer;
+  uint64_t size;
+};
+
 struct View {
   Plane plane;
   uint64_t version = 0;
+  SceneDescriptor scene;
 };
 
 struct Device {
   reshade::api::device* host = nullptr;
+  bool composition_descriptors = false;
+  scene_feed::render::sampler12::Registry samplers;
   std::atomic_uint32_t requested = 0;
   std::atomic_uint64_t extent = 0;
 
@@ -260,6 +292,32 @@ struct Device {
   std::shared_mutex mutex;
   std::unordered_map<SIZE_T, View> descriptors;
   uint64_t next_descriptor = 0;
+  struct SceneLayout : ::scene_feed::d3d12_bindings::RootLayout {
+    uint64_t fingerprint = 0;
+  };
+  std::unordered_map<ID3D12RootSignature*, SceneLayout> scene_layouts;
+  std::unordered_map<ID3D12Resource*, SceneResource> scene_resources;
+  std::map<uint64_t, Upload> scene_uploads;
+  std::shared_ptr<sr::provider_activity::OriginalContext12> scene_provider;
+  scene_feed::fsr2_dx12::History scene_history;
+  scene_feed::fsr2_dx12::ConstantSites scene_constants;
+  struct TemporalStream {
+    scene_feed::taa_dx12::Sampling sampling;
+    std::shared_ptr<sr::provider_activity::OriginalContext12> provider;
+    uint64_t generation = 0, last_frame = 0, delivered = 0, shape = 0;
+    uintptr_t pipeline = 0;
+    int64_t last_ns = 0;
+  };
+  struct TemporalAa : TemporalStream {
+    std::mutex mutex;
+    scene_feed::taa_dx12::DisplayPath path;
+    // An earlier scene or velocity pass must not advance TAA's clock.
+    TemporalStream guides;
+    TemporalStream& Stream(bool guides_only) { return guides_only ? guides : *this; }
+  } taa;
+  int64_t scene_time_ns = 0;
+  bool scene_replaced = false;
+  uint32_t scene_stride = 0;
 };
 
 inline const GUID kAllocation = ModuleScopedGuid(
@@ -274,6 +332,10 @@ inline std::shared_ptr<Device> FindDevice(ID3D12Device* device) {
   if (at != devices.end()) return at->second;
   return {};
 }
+
+using scene_feed::placement_dx12::kPlacement;
+using scene_feed::placement_dx12::NotePlaced;
+using scene_feed::placement_dx12::PlacementOf;
 
 inline Image Identity(ID3D12Resource* resource) {
   Image image = 0;
@@ -303,10 +365,29 @@ inline Plane Texture(ID3D12Resource* resource, DXGI_FORMAT format = DXGI_FORMAT_
   return {image, desc.Format, static_cast<uint32_t>(desc.Width), desc.Height};
 }
 
-inline void OnView(Device* owner, SIZE_T cpu, const Plane& plane) {
+inline void OnView(Device* owner, SIZE_T cpu, const Plane& plane, SceneDescriptor scene = {}) {
+  using Kind = ::scene_feed::d3d12_bindings::Register;
   std::unique_lock lock(owner->mutex);
-  if (plane)
-    owner->descriptors.insert_or_assign(cpu, View{plane, ++owner->next_descriptor});
+  if (scene.address && (scene.kind == Kind::eRead || scene.kind == Kind::eWrite)) {
+    auto* resource = reinterpret_cast<ID3D12Resource*>(scene.address);
+    auto& allocation = owner->scene_resources[resource];
+    if (!allocation.generation) {
+      allocation.generation = ++owner->next_descriptor;
+      const auto desc = resource->GetDesc();
+      if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+        allocation.texture = {resource, static_cast<uint32_t>(desc.Width), desc.Height, desc.Format,
+                              desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1,
+                              (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0};
+        allocation.texture.depth_target = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+        allocation.texture.allocation = allocation.generation;
+      }
+    }
+    scene.generation = allocation.generation;
+  }
+  // The shader-visible ring may be initialized with many null SRVs.
+  // A null read has no dependency; a known null UAV explains a missing write.
+  if (plane || scene.address || scene.kind == Kind::eWrite)
+    owner->descriptors.insert_or_assign(cpu, View{plane, ++owner->next_descriptor, scene});
   else
     owner->descriptors.erase(cpu);
 }
@@ -314,10 +395,20 @@ inline void OnView(Device* owner, SIZE_T cpu, const Plane& plane) {
 inline void OnCopies(Device* owner, ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type,
                      std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> destinations, const UINT* dst_counts,
                      std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> sources, const UINT* src_counts) {
-  if ((type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+  const bool samplers = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+  if ((type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV
+       && type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !samplers)
       || sources.empty() || destinations.empty()) return;
-  const UINT stride = device->GetDescriptorHandleIncrementSize(type);
-  std::unique_lock lock(owner->mutex);
+  const UINT stride = type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && owner->scene_stride
+      ? owner->scene_stride : device->GetDescriptorHandleIncrementSize(type);
+  if (samplers && !scene_feed::Enabled()) {
+    for (size_t i = 0; i < destinations.size(); ++i) {
+      owner->samplers.Forget(destinations[i].ptr, SIZE_T(dst_counts ? dst_counts[i] : 1) * stride);
+    }
+    return;
+  }
+  std::unique_lock lock(owner->mutex, std::defer_lock);
+  if (!samplers) lock.lock();
   size_t source_index = 0;
   UINT source_offset = 0;
   for (size_t dest_index = 0; dest_index < destinations.size(); ++dest_index) {
@@ -330,6 +421,11 @@ inline void OnCopies(Device* owner, ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_
       const SIZE_T dest = destinations[dest_index].ptr + static_cast<SIZE_T>(dest_offset) * stride;
       if (source_index < sources.size()) {
         const SIZE_T source = sources[source_index].ptr + static_cast<SIZE_T>(source_offset++) * stride;
+        if (samplers) {
+          const InjectedCommandScope inside;
+          owner->samplers.Record(device, dest, std::nullopt, source);
+          continue;
+        }
         const auto found = owner->descriptors.find(source);
         if (found != owner->descriptors.end()) {
           auto copied = found->second;
@@ -338,7 +434,7 @@ inline void OnCopies(Device* owner, ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_
           continue;
         }
       }
-      owner->descriptors.erase(dest);
+      if (!samplers) owner->descriptors.erase(dest);
     }
   }
 }

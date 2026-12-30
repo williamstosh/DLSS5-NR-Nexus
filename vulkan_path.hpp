@@ -42,15 +42,25 @@
 #include <vulkan/vk_layer.h>
 #include "../../utils/directx.hpp"
 #include "temporal/vk_device.hpp"
+#include "ui/layer_view_capture_vk.hpp"
+#include "ui/layer_view_vk_bridge.hpp"
+#include "ui/layer_view_final_vk.hpp"
 #include "temporal/vk_present_wait.hpp"
 #include "temporal/vk_window_teardown.hpp"
 #include "temporal/vk_borrowed_primary.hpp"
 #include "temporal/vk_completion.hpp"
 #include "temporal_vulkan_api.hpp"
+#include "temporal/scene_engine.hpp"
+#include "bridge/scene_audit_dx12.hpp"
+#include "bridge/vulkan_wsi/camera.hpp"
+#include "bridge/vulkan_wsi/camera_log.hpp"
+#include "third_party/mfg-unlocker/source/native/scene_feed/vulkan_camera.cpp"
 #include "temporal/vk_generator.hpp"
 #include "temporal/vk_present_extensions.hpp"
 #include "temporal/vk_native_depth_layout.hpp"
 #include "temporal/vk_native_render_pass_depth.hpp"
+#include "temporal/vk_attachment_depth.hpp"
+#include "temporal/vk_raster.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -230,6 +240,8 @@ enum Surface : uint32_t {
   kControlMaskDepthRange,
   kSpatialDepth,
   kSpatialMotion,
+  kFallbackDepth,
+  kFallbackMotion,
   kChainRaw,  // Encoded, exact-format local result before the chain history.
   kSurfaceCount,
 };
@@ -328,12 +340,15 @@ struct Feature {
   std::unique_ptr<Feature> render;
   std::vector<RenderColor> render_colors;
   std::vector<Workset> worksets;
+  ui::layer_view::CaptureVk layer_view;
   std::vector<Workset> retired_worksets;
   // Feature 18 slots are local to this group; each uses its own model grid.
   // Retired handles stay alive until their recorded commands cannot replay.
   NrFeatureSlot slots[kMaxNrPasses];
   std::array<capability::Size, kMaxNrPasses> nr_grids{};
   uint8_t nr_hdr_mode = 0;
+  uint32_t nr_flags = 0;
+  scene_feed::Source nr_motion = scene_feed::Source::NONE, nr_depth = scene_feed::Source::NONE;
   uint64_t configuration = 0;
   VkQueue spatial_queue = VK_NULL_HANDLE;
   std::shared_ptr<GuideSubmitProof> spatial_create;
@@ -515,12 +530,16 @@ inline PFN_vkVoidFunction VKAPI_CALL HookedLayerGipa(VkInstance instance, const 
   return real_layer_gipa(instance, name);
 }
 
+inline bool VulkanFsrRequested() noexcept {
+  return fg::input::route.Selected() == fg::input::Source::NEXUS && EffectiveIndependentFgEnabled();
+}
+
 inline bool VulkanFgRequested() noexcept {
   const auto engine = independent_fg_startup_engine.load(std::memory_order_acquire);
   if (engine == kNvidiaVfgEngine || (engine == 1 && pending_fg_startup_algorithm.load(std::memory_order_acquire) == 0)) return false;
   return engine == kDlssMfgEngine
       ? fg::input::route.Selected() == fg::input::Source::NEXUS && IndependentFgEnabledForEngine(engine)
-      : EstimatedIndependentFgEnabled();
+      : VulkanFsrRequested();
 }
 
 inline bool VulkanFgGuidesRequested() noexcept {
@@ -653,7 +672,7 @@ inline void VKAPI_CALL HookedDlaaLoaderDestroyInstance(VkInstance instance, cons
 }
 
 inline bool NeedsSuperSamplingDevice() {
-  return EffectiveNativeDlaaEnabled() || sr::enabled.load(std::memory_order_relaxed);
+  return sr::enabled.load(std::memory_order_relaxed);
 }
 
 inline VkResult VKAPI_CALL HookedDlaaLoaderCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
@@ -756,6 +775,38 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry, bool* observed
   native_wsi_hooks.push_back(std::move(current));
   if (observed != nullptr) *observed = true;
   return entry;
+}
+
+// Classic pass metadata belongs to the game queue. Passes can be created
+// before the first swapchain or while attachment discovery is disabled.
+template <typename Install>
+inline void InstallNativeRenderPassEntries(NativeWsiDevice& owner, Install install) {
+  const auto& dispatch = owner.dispatch;
+  if (dispatch.queue_family == UINT32_MAX) return;
+  const auto attach = [&](const char* name, bool required = false) {
+    const auto entry = reinterpret_cast<void*>(dispatch.device_proc(dispatch.device, name));
+    bool observed = false;
+    owner.other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(install(name, entry, &observed)));
+    return entry ? observed : !required;
+  };
+  for (const char* name : {"vkCreateRenderPass", "vkCreateRenderPass2", "vkCreateRenderPass2KHR", "vkDestroyRenderPass",
+                           "vkCreateFramebuffer", "vkDestroyFramebuffer", "vkCreateImageView", "vkDestroyImageView",
+                           "vkCmdBeginRenderPass", "vkCmdBeginRenderPass2", "vkCmdBeginRenderPass2KHR",
+                           "vkCmdEndRenderPass", "vkCmdEndRenderPass2", "vkCmdEndRenderPass2KHR"}) {
+    attach(name);
+  }
+  InstallSceneEntries(dispatch.device, attach);
+  // The reserved presentation route also translates layouts. Only its
+  // complete lower barrier and event coverage can publish SDK layout facts.
+  if (dispatch.acquire_index == UINT32_MAX) return;
+  bool complete = true;
+  for (const char* name : {"vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR",
+                           "vkCmdSetEvent2", "vkCmdSetEvent2KHR",
+                           "vkCmdWaitEvents", "vkCmdWaitEvents2", "vkCmdWaitEvents2KHR"}) {
+    const bool required = std::string_view(name) == "vkCmdPipelineBarrier" || std::string_view(name) == "vkCmdWaitEvents";
+    complete &= attach(name, required);
+  }
+  owner.native_depth_layout_observed = complete;
 }
 
 inline int32_t VKAPI_CALL HookedLayerCreateDevice(
@@ -878,6 +929,8 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   }
   const auto& creation = (pending.native != nullptr ? *pending.native : unadjusted);
   auto owner = std::make_shared<NativeWsiDevice>();
+  owner->set_loader_data = set_loader_data;
+  owner->separate_depth_layouts = temporal_backend::vulkan::SeparateDepthLayouts(original);
   owner->dispatch.instance = instance;
   owner->dispatch.physical = physical;
   owner->dispatch.device = *out;
@@ -977,38 +1030,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
       }
     });
   }
-  if (creation.acquire_index != UINT32_MAX) {
-    for (const char* name : {
-      "vkCreateRenderPass",
-      "vkCreateRenderPass2",
-      "vkCreateRenderPass2KHR",
-      "vkDestroyRenderPass",
-      "vkCreateFramebuffer",
-      "vkDestroyFramebuffer",
-      "vkCreateImageView",
-      "vkDestroyImageView",
-      "vkCmdBeginRenderPass",
-      "vkCmdBeginRenderPass2",
-      "vkCmdBeginRenderPass2KHR",
-      "vkCmdEndRenderPass",
-      "vkCmdEndRenderPass2",
-      "vkCmdEndRenderPass2KHR"}) {
-      owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(hook(name)));
-    }
-    // RenderPass inference needs the lower layer that actually forwards
-    // later layouts, even when the separate public observer was not installed.
-    bool complete = true;
-    for (const char* name : {"vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR",
-                             "vkCmdSetEvent2", "vkCmdSetEvent2KHR",
-                             "vkCmdWaitEvents", "vkCmdWaitEvents2", "vkCmdWaitEvents2KHR"}) {
-      const auto entry = reinterpret_cast<void*>(device_proc(*out, name));
-      bool observed = false;
-      owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(InstallNativeWsiEntry(name, entry, &observed)));
-      const bool required = std::string_view(name) == "vkCmdPipelineBarrier" || std::string_view(name) == "vkCmdWaitEvents";
-      if ((!entry && required) || (entry && !observed)) complete = false;
-    }
-    owner->native_depth_layout_observed = complete;
-  }
+  InstallNativeRenderPassEntries(*owner, InstallNativeWsiEntry);
   {
     std::unique_lock lock(native_wsi_mutex);
     native_wsi_devices[*out] = owner;
@@ -1669,6 +1691,24 @@ struct __declspec(uuid("6a3f1e52-8c1d-4b7e-9f2a-5d0c3b4e7a91")) ComputeShadow {
   };
   std::unordered_map<uint64_t, ImageState> image_states;
   temporal_backend::vulkan::NativeDepthPassState native_depth_pass;
+  std::shared_ptr<raster::Recording> raster_commands;
+  struct AttachmentDepthPass {
+    VkImage image = VK_NULL_HANDLE;
+    reshade::api::resource_view view{};
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageSubresourceRange range{};
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkRect2D area{};
+    uint32_t first_draw = 0;
+    std::optional<float> clear;
+    bool camera = false;
+    uint32_t offset = 0;
+    ::scene_feed::vulkan_observer::JitterUse jitter;
+    bool suspended = false;
+    temporal_backend::vulkan::AttachmentSite site;
+  } attachment_depth_pass, attachment_motion_pass, alternate_motion_pass;
+  uint32_t attachment_depth_draws = 0;
+  std::shared_ptr<GuideSubmitProof> attachment_depth_recording;
 #if defined(NR_NEXUS_DEV_CONTROL)
   struct DepthPassDiagnostics {
     uint32_t native_begins = 0;
@@ -1688,19 +1728,523 @@ inline ComputeShadow* Shadow(reshade::api::command_list* cmd_list) {
 }
 
 
-inline void BeginNativeDepthPass(VkCommandBuffer commands, const VkRenderPassBeginInfo& info,
-                                        VkRenderPass original) try {
+inline raster::Recording* RasterRecording(VkCommandBuffer commands, VkPipeline pipeline) noexcept try {
+  if (!raster_observing.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return nullptr;
+  std::shared_lock lock(command_lists_mutex);
+  const auto entry = command_lists.find(commands);
+  if (entry == command_lists.end()) return nullptr;
+  auto* shadow = Shadow(entry->second.list);
+  if (!shadow) return nullptr;
+  if (!shadow->raster_commands) shadow->raster_commands = std::make_shared<raster::Recording>();
+  if (pipeline) {
+    const auto owner = NativeWsiDeviceFor(reinterpret_cast<VkDevice>(entry->second.device->get_native()));
+    if (owner) shadow->raster_commands->pipeline = owner->raster_pipelines.Bits(pipeline);
+  }
+  return shadow->raster_commands.get();
+} catch (...) { return nullptr; }
+
+inline bool CameraRecording(VkCommandBuffer commands) {
+  std::shared_lock lock(command_lists_mutex);
+  const auto entry = command_lists.find(commands);
+  return entry != command_lists.end() && camera_vk::Owns(reinterpret_cast<VkDevice>(entry->second.device->get_native()));
+}
+
+using temporal_backend::vulkan::AttachmentDepthCensus;
+using temporal_backend::vulkan::AttachmentDepthUse;
+
+// The definition belongs to the Present guide owner, which is included later
+// in this translation unit and needs the recording metadata above.
+inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFormat format,
+    VkImageSubresourceRange range, VkImageLayout layout, VkRect2D area, std::optional<bool> reversed,
+    uint32_t draws, const AttachmentDepthUse* observation = nullptr) noexcept;
+
+struct PendingAttachmentDepth {
+  AttachmentDepthUse use;
+  std::shared_ptr<GuideSubmitProof> recording;
+  uint64_t acquire = 0;
+};
+
+struct AttachmentDepthWindow {
+  AttachmentDepthCensus census;
+  struct Velocity {
+    ::scene_feed::vulkan_observer::CopyPlan copy{1};
+    uint64_t key = 0;
+    bool rejected = false;
+  };
+  std::unordered_map<uint64_t, Velocity> velocities;
+  uint64_t selected_velocity = 0;
+
+  // MotionJudged applies to the image the queue actually audited. An
+  // unproven alternative gets a turn before a rejected one. Keep the latter
+  // eligible for the existing audit's periodic retry if it is the only one.
+  void MotionJudged(uint64_t key, ::scene_feed::live_policy::AuditState verdict) noexcept {
+    const bool rejected = verdict == ::scene_feed::live_policy::AuditState::eRejected;
+    if (!key || (!rejected && selected_velocity == key)) return;
+    for (auto& [image, velocity] : velocities) {
+      if (velocity.key != key) continue;
+      velocity.rejected = rejected;
+      if (!rejected) selected_velocity = key;
+      else if (selected_velocity == key) selected_velocity = 0;
+      return;
+    }
+  }
+
+  uint32_t Priority(uint64_t image, uint32_t rank) const noexcept {
+    const auto it = velocities.find(image);
+    if (it == velocities.end()) return rank;
+    if (it->second.rejected) return 1;
+    return selected_velocity && it->second.key == selected_velocity ? UINT32_MAX : rank;
+  }
+
+  VkExtent2D motion_output{};
+  bool want_motion = false;
+  std::vector<PendingAttachmentDepth> pending;
+  uint64_t configuration = 0;
+  uint64_t discovery_generation = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t dev_accepted_acquire = 0, dev_copy_requested_acquire = 0;
+  size_t dev_submitted_uses = 0, dev_recorded_uses = 0, dev_foreign_uses = 0;
+  bool dev_direction_known = false;
+#endif
+};
+
+inline std::mutex attachment_depth_mutex;
+// The window generation is allocated by the registered WSI owner. A
+// recycled VkSwapchainKHR must not inherit a previous window's learning.
+inline std::map<std::pair<VkDevice, uint64_t>, AttachmentDepthWindow> attachment_depth_windows;
+inline std::atomic_bool attachment_depth_observing{false};
+inline std::atomic_uint64_t attachment_depth_observing_configuration{0};
+
+inline stage_plan::Plan PresentNrPlan(bool fg_owns_input) noexcept {
+  stage_plan::Configuration config{.pass_count = stack_passes.load(), .hook_point = hook_point.load()};
+  for (uint32_t pass = 0; pass < kMaxNrPasses - 1; ++pass) {
+    config.stages[pass] = pass_stage[pass].load();
+  }
+  const auto plan = stage_plan::Build(config, {.mixed_dx12 = false, .present_available = true,
+                                              .fg_owns_input = fg_owns_input, .mixed_vulkan = true});
+  return LiteAutomatic() ? stage_plan::LitePresent(plan) : plan;
+}
+
+inline bool PresentNrRequested() noexcept {
+  if (!enabled.load(std::memory_order_relaxed)) return false;
+  // A later pass may consume these inputs. The actual output resolves FG
+  // ownership and whether its NR predecessor reached this acquisition.
+  const auto plan = PresentNrPlan(false);
+  return plan.valid && plan.At(stage_plan::Stage::PRESENT).count != 0;
+}
+
+inline bool SdkMotionFormat(VkFormat format) noexcept {
+  return format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R32G32_SFLOAT
+      || format == VK_FORMAT_R16G16_SNORM || format == VK_FORMAT_R16G16_UNORM
+      || format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R32G32B32A32_SFLOAT;
+}
+
+inline bool WantsPresentNrGuides() noexcept {
+  return temporal_vulkan_present_ready.load(std::memory_order_relaxed) && PresentNrRequested();
+}
+
+inline bool WantsAttachmentDepth() {
+  return !shutting_down.load(std::memory_order_relaxed) && scene_feed::Enabled()
+      && (WantsPresentNrGuides() || EffectiveNativeDlaaEnabled() || VulkanFgGuidesRequested());
+}
+
+inline void UpdateAttachmentDepthObservation() {
+  raster_observing.store(std::ranges::any_of(attachment_depth_windows, [](const auto& entry) {
+    return entry.second.census.Moving();
+  }), std::memory_order_relaxed);
+  attachment_depth_observing_configuration.store(configuration_generation.load(std::memory_order_relaxed),
+                                                   std::memory_order_relaxed);
+  attachment_depth_observing.store(std::ranges::any_of(attachment_depth_windows, [](const auto& entry) {
+    return entry.second.census.Ready() || entry.second.want_motion;
+  }), std::memory_order_relaxed);
+}
+
+// Caller holds attachment_depth_mutex. Preserve another window's active
+// camera reader on the same device when this one loses its last consumer.
+inline AttachmentDepthWindow* ConfigureAttachments(const temporal_backend::vulkan::Window& owner, VkExtent2D extent,
+                                                  bool wanted, bool want_motion) {
+  const auto key = std::pair{owner.device, owner.generation};
+  AttachmentDepthWindow* active = nullptr;
+  const auto discovery = scene_feed::Generation();
+  if (wanted && WantsAttachmentDepth()) {
+    auto& state = attachment_depth_windows[key];
+    const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+    if (state.configuration != configuration || state.discovery_generation != discovery) {
+      state = {.configuration = configuration, .discovery_generation = discovery};
+    }
+    state.want_motion = want_motion;
+    if (!want_motion || state.motion_output.width != extent.width || state.motion_output.height != extent.height) {
+      state.velocities.clear();
+      state.selected_velocity = 0;
+      state.motion_output = extent;
+    }
+    active = &state;
+  } else {
+    attachment_depth_windows.erase(key);
+  }
+  if (camera_vk::Owns(owner.device)) {
+    if (active && active->want_motion) {
+      scene_events.Configure(owner.device, true, extent);
+    } else if (!scene_feed::Enabled() || std::ranges::none_of(attachment_depth_windows, [&](const auto& item) {
+                 return item.first.first == owner.device && item.second.discovery_generation == discovery && item.second.want_motion;
+               })) {
+      scene_events.Stop();
+    }
+  }
+  return active;
+}
+
+inline void ArmAttachmentDepthFrame(const temporal_backend::vulkan::Window& owner, VkExtent2D extent,
+                                    bool wanted, bool want_motion) noexcept try {
+  std::scoped_lock lock(attachment_depth_mutex);
+  if (auto* state = ConfigureAttachments(owner, extent, wanted, want_motion)) state->census.Prepare(extent);
+  UpdateAttachmentDepthObservation();
+} catch (...) {
+}
+
+inline std::vector<AttachmentDepthUse> SubmittedAttachmentUses(AttachmentDepthWindow& state,
+                                                            uint64_t acquire, bool sdk_depth_fed) {
+  std::vector<AttachmentDepthUse> submitted;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  state.dev_recorded_uses = state.dev_foreign_uses = 0;
+#endif
+  if (!sdk_depth_fed && !state.pending.empty()) {
+    // Native Submit provides order between command buffers. The stable sort
+    // keeps the pass order inside a single recording.
+    std::vector<std::pair<uint64_t, AttachmentDepthUse>> ordered;
+    ordered.reserve(state.pending.size());
+    for (const auto& entry : state.pending) {
+      if (entry.acquire != acquire) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++state.dev_recorded_uses;
+#endif
+      if (const auto serial = entry.recording->latest.load(std::memory_order_acquire)) {
+        ordered.emplace_back(serial, entry.use);
+      }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      else if (entry.recording->dev_foreign_attachment.load(std::memory_order_relaxed)) ++state.dev_foreign_uses;
+#endif
+    }
+    std::ranges::stable_sort(ordered, {}, &std::pair<uint64_t, AttachmentDepthUse>::first);
+    submitted.reserve(ordered.size());
+    for (const auto& [serial, use] : ordered) {
+      submitted.push_back(use);
+    }
+  }
+  return submitted;
+}
+
+// Called only if neither the SDK nor a copied attachment supplied its
+// phase. Do not change the census or consume the pending use records.
+inline temporal_backend::vulkan::SubmittedRaster PendingRaster(
+    const temporal_backend::vulkan::Window& owner, uint64_t acquire) noexcept try {
+  temporal_backend::vulkan::SubmittedRaster raster;
+  std::scoped_lock lock(attachment_depth_mutex);
+  const auto found = attachment_depth_windows.find({owner.device, owner.generation});
+  if (found != attachment_depth_windows.end() && found->second.discovery_generation == scene_feed::Generation()) {
+    for (const auto& use : SubmittedAttachmentUses(found->second, acquire, false)) raster.Observe(use);
+  }
+  return raster;
+} catch (...) {
+  return {};
+}
+
+inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& owner, VkExtent2D extent,
+                                         uint64_t acquire, bool wanted, bool sdk_depth_fed, bool want_motion = false,
+                                         bool delivered_sr = false, bool game_jitter = false, bool mixed = false) noexcept try {
+  if (!owner.device || !owner.generation || !acquire) return;
+  std::scoped_lock lock(attachment_depth_mutex);
+  auto* active = ConfigureAttachments(owner, extent, wanted, want_motion);
+  if (!active) {
+    UpdateAttachmentDepthObservation();
+    return;
+  }
+  auto& state = *active;
+  auto submitted = SubmittedAttachmentUses(state, acquire, sdk_depth_fed);
+  std::erase_if(state.pending, [acquire](const auto& entry) { return entry.acquire <= acquire; });
+  for (auto& [image, velocity] : state.velocities) velocity.copy.Present();
+  state.census.Advance(extent, sdk_depth_fed, submitted);
+  state.census.PlanRaster(delivered_sr && !sdk_depth_fed && raster::OnDxvk(), game_jitter, mixed);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  state.dev_accepted_acquire = acquire;
+  state.dev_submitted_uses = submitted.size();
+#endif
+  UpdateAttachmentDepthObservation();
+} catch (...) {
+}
+
+inline void ForgetAttachmentDepthWindow(const temporal_backend::vulkan::Window& owner) {
+  std::scoped_lock lock(attachment_depth_mutex);
+  ConfigureAttachments(owner, {}, false, false);
+  UpdateAttachmentDepthObservation();
+}
+
+inline void ForgetAttachmentDepthDevice(VkDevice device) {
+  std::scoped_lock lock(attachment_depth_mutex);
+  if (camera_vk::Owns(device)) {
+    scene_events.Stop();
+    camera_vk::Close(device);
+  }
+  std::erase_if(attachment_depth_windows, [device](const auto& entry) { return entry.first.first == device; });
+  UpdateAttachmentDepthObservation();
+}
+
+inline void OnAttachmentDepthDestroyed(reshade::api::device* device, reshade::api::resource resource) {
+  if (device->get_api() != reshade::api::device_api::vulkan) return;
+  std::scoped_lock lock(attachment_depth_mutex);
+  const auto native = reinterpret_cast<VkDevice>(device->get_native());
+  for (auto& [owner, state] : attachment_depth_windows) {
+    if (owner.first != native) continue;
+    state.velocities.erase(resource.handle);
+    state.census.Forget(resource.handle);
+    std::erase_if(state.pending, [&](const PendingAttachmentDepth& pending) { return pending.use.key == resource.handle; });
+  }
+}
+
+inline bool OnAttachmentDepthCleared(reshade::api::command_list* list, reshade::api::resource_view view,
+    const float* depth, const uint8_t*, uint32_t count, const reshade::api::rect* rects) {
+  if (!depth || !attachment_depth_observing.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return false;
+  auto* shadow = list->get_private_data<ComputeShadow>();
+  if (!shadow || !shadow->attachment_depth_pass.image || shadow->attachment_depth_pass.view != view) return false;
+  auto& pass = shadow->attachment_depth_pass;
+  const auto& area = pass.area;
+  const bool full_area = count == 1 && rects && rects[0].left == area.offset.x && rects[0].top == area.offset.y
+      && int64_t(rects[0].right) - rects[0].left == area.extent.width
+      && int64_t(rects[0].bottom) - rects[0].top == area.extent.height;
+  if (count == 0 || full_area) {
+    pass.clear = *depth;
+    pass.first_draw = shadow->attachment_depth_draws;
+    pass.jitter = {};
+  }
+  return false;
+}
+
+inline void AttachmentDepthDraw(reshade::api::command_list* list, uint32_t count, bool secondary = false) {
+  if (!count || !attachment_depth_observing.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return;
+  if (attachment_depth_observing_configuration.load(std::memory_order_relaxed)
+      != configuration_generation.load(std::memory_order_relaxed)) return;
+  if (auto* shadow = list->get_private_data<ComputeShadow>()) {
+    auto& pass = shadow->attachment_depth_pass;
+    if (pass.offset) {
+      if (secondary || !shadow->raster_commands) pass.jitter.Add(0, count, pass.offset);
+      else shadow->raster_commands->Drawing(reinterpret_cast<VkCommandBuffer>(list->get_native()),
+                                             pass.area.extent, pass.offset, count, pass.jitter);
+    }
+    if (shadow->attachment_depth_pass.camera && WatchCamera())
+      camera_vk::Drawn(reinterpret_cast<VkCommandBuffer>(list->get_native()), count);
+    shadow->attachment_depth_draws += std::min(count, UINT32_MAX - shadow->attachment_depth_draws);
+  }
+}
+
+inline bool ObserveAttachmentDraw(reshade::api::command_list* list, uint32_t vertices, uint32_t instances,
+                                  uint32_t, uint32_t) {
+  AttachmentDepthDraw(list, (vertices && instances ? 1u : 0u));
+  return false;
+}
+
+inline bool ObserveAttachmentDrawIndexed(reshade::api::command_list* list, uint32_t indices, uint32_t instances,
+                                         uint32_t, int32_t, uint32_t) {
+  AttachmentDepthDraw(list, (indices && instances ? 1u : 0u));
+  return false;
+}
+
+inline bool ObserveAttachmentDrawIndirect(reshade::api::command_list* list, reshade::api::indirect_command command,
+    reshade::api::resource, uint64_t, uint32_t count, uint32_t) {
+  if (command == reshade::api::indirect_command::draw || command == reshade::api::indirect_command::draw_indexed) {
+    AttachmentDepthDraw(list, count);
+  }
+  return false;
+}
+
+inline void SelectVelocityAttachment(VkDevice device, ComputeShadow& shadow, const NativeDepthPassMetadata::View& view,
+                                     VkImageLayout layout, VkRect2D area, bool cleared,
+                                     uint32_t index, uint32_t count, bool dynamic) {
+  auto& current = shadow.attachment_motion_pass;
+  auto& other = shadow.alternate_motion_pass;
+  auto rank = VelocityRankVk(view.format);
+  if (!rank || view.range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || view.range.baseMipLevel || view.range.baseArrayLayer) return;
+  auto* dest = &current;
+  if (current.image) {
+    if (current.image == view.image || other.image == view.image) return;
+    auto prior = VelocityRankVk(current.format);
+    auto second = other.image ? VelocityRankVk(other.format) : 0u;
+    std::scoped_lock lock(attachment_depth_mutex);
+    for (const auto& [owner, state] : attachment_depth_windows) {
+      if (owner.first != device || !state.want_motion || state.discovery_generation != scene_feed::Generation()) continue;
+      rank = state.Priority(reinterpret_cast<uint64_t>(view.image), rank);
+      prior = state.Priority(reinterpret_cast<uint64_t>(current.image), prior);
+      if (other.image) second = state.Priority(reinterpret_cast<uint64_t>(other.image), second);
+    }
+    if (rank > prior) {
+      other = current;
+    } else {
+      if (rank <= second) return;
+      dest = &other;
+    }
+  }
+  *dest = {.image = view.image, .format = view.format, .range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+             .layout = layout, .area = area, .first_draw = shadow.attachment_depth_draws,
+             .site = {.index = index, .count = count, .layout = layout, .dynamic = dynamic}};
+  if (cleared) dest->clear = 0.f;
+}
+
+inline void StartDepthObservation(VkDevice device, VkCommandBuffer commands, ComputeShadow::AttachmentDepthPass& pass) {
+  if (pass.image && raster_observing.load(std::memory_order_relaxed) && EffectiveNativeDlaaEnabled()) {
+    std::scoped_lock lock(attachment_depth_mutex);
+    for (auto& [owner, state] : attachment_depth_windows) {
+      if (owner.first != device || state.discovery_generation != scene_feed::Generation()
+          || state.configuration != configuration_generation.load()) continue;
+      pass.offset = state.census.BeginRaster(reinterpret_cast<uint64_t>(pass.image));
+      if (pass.offset) break;
+    }
+  }
+  if (!pass.image || !WatchCamera() || !camera_vk::Owns(device)) return;
+  pass.camera = camera_vk::PassBegins(commands, pass.image, pass.area.extent.width, pass.area.extent.height) != 0;
+}
+
+// MFG Unlocker RenderingBegins, adapted to the device-local view registry.
+// A suspended region can only be copied at the final end after resuming.
+inline bool BeginDynamicAttachments(VkCommandBuffer commands, const VkRenderingInfo* info) try {
+  if (!info || !attachment_depth_observing.load(std::memory_order_relaxed) || !WantsAttachmentDepth()) return false;
   std::shared_lock lists(command_lists_mutex);
-  const auto found=command_lists.find(commands);
-  if(found==command_lists.end()) return;
-  if(auto* sh=Shadow(found->second.list)) {
+  const auto found = command_lists.find(commands);
+  if (found == command_lists.end()) return false;
+  auto* shadow = Shadow(found->second.list);
+  if (!shadow) return false;
+  shadow->attachment_depth_pass = {};
+  shadow->alternate_motion_pass = shadow->attachment_motion_pass = {};
+  if (info->viewMask || info->layerCount != 1) return false;
+  const auto device = reinterpret_cast<VkDevice>(found->second.device->get_native());
+  const auto& area = info->renderArea;
+  const bool resumed = (info->flags & VK_RENDERING_RESUMING_BIT) != 0;
+  const bool suspend = (info->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+  bool retain = false;
+  const auto owner = NativeWsiDeviceFor(device);
+  std::shared_lock meta(native_depth_pass.mutex);
+  if (const auto* z = info->pDepthAttachment; z && z->imageView
+      && (z->storeOp == VK_ATTACHMENT_STORE_OP_STORE || z->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE)) {
+    const auto view = native_depth_pass.views.find({device, z->imageView});
+    if (view != native_depth_pass.views.end()) {
+      const auto& v = view->second;
+      const auto aspects = temporal_backend::vulkan::DynamicDepthAspects(v.format, z->imageLayout,
+                                                                         owner && owner->separate_depth_layouts);
+      if (aspects && !v.range.baseMipLevel && !v.range.baseArrayLayer && z->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+        {
+          std::scoped_lock lock(attachment_depth_mutex);
+          retain = std::ranges::any_of(attachment_depth_windows, [&](const auto& entry) {
+            const auto& state = entry.second;
+            return entry.first.first == device && state.discovery_generation == scene_feed::Generation()
+                && state.configuration == configuration_generation.load() && state.census.Covers(area.extent);
+          });
+        }
+        if (retain) {
+          const auto desc = found->second.device->get_resource_desc({reinterpret_cast<uint64_t>(v.image)});
+          retain = desc.texture.samples == 1 && (desc.usage & reshade::api::resource_usage::copy_source) != 0;
+        }
+      }
+      if (aspects && !v.range.baseMipLevel && !v.range.baseArrayLayer && (retain || z->storeOp == VK_ATTACHMENT_STORE_OP_STORE)) {
+        auto& pass = shadow->attachment_depth_pass;
+        // Single-layer dynamic rendering addresses only the first layer
+        // of the view, even if the backing image contains other subresources.
+        pass = {.image = v.image, .view = {reinterpret_cast<uint64_t>(z->imageView)}, .format = v.format,
+                .range = {aspects, 0, 1, 0, 1}, .layout = z->imageLayout, .area = area,
+                .first_draw = shadow->attachment_depth_draws,
+                .site = {.count = info->colorAttachmentCount, .layout = z->imageLayout, .dynamic = true}};
+        if (!resumed && z->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) pass.clear = z->clearValue.depthStencil.depth;
+        StartDepthObservation(device, commands, pass);
+      }
+    }
+  }
+  if (info->pColorAttachments) {
+    for (uint32_t index = 0; index < info->colorAttachmentCount; ++index) {
+      const auto& a = info->pColorAttachments[index];
+      if (!a.imageView || (!suspend && a.storeOp != VK_ATTACHMENT_STORE_OP_STORE)) continue;
+      const auto view = native_depth_pass.views.find({device, a.imageView});
+      if (view != native_depth_pass.views.end()) {
+        SelectVelocityAttachment(device, *shadow, view->second, a.imageLayout, area,
+            !resumed && a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR, index, info->colorAttachmentCount, true);
+      }
+    }
+  }
+  if (suspend) {
+    shadow->attachment_depth_pass.suspended = true;
+    shadow->alternate_motion_pass.suspended = shadow->attachment_motion_pass.suspended = true;
+  }
+  return retain;
+} catch (...) { return false; }
+
+inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo& info) try {
+  std::shared_lock lists(command_lists_mutex);
+  const auto found = command_lists.find(commands);
+  if (found == command_lists.end()) {
+    info.renderPass = CompatibleRenderPass(info);
+    return;
+  }
+  const auto dev = reinterpret_cast<VkDevice>(found->second.device->get_native());
+  const auto owner = NativeWsiDeviceFor(dev);
+  if (!owner) return;
+  const auto original = info.renderPass;
+  if (owner->dispatch.acquire_queue) info.renderPass = CompatibleRenderPass(info);
+  if (auto* sh = Shadow(found->second.list)) {
     sh->native_depth_pass.Reset();
-    const auto dev=reinterpret_cast<VkDevice>(found->second.device->get_native());
-    const auto owner = NativeWsiDeviceFor(dev);
-    if (!owner || !owner->native_depth_layout_observed) return;
+    sh->attachment_depth_pass = {};
+    sh->alternate_motion_pass = sh->attachment_motion_pass = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto stamp = [current = configuration_generation.load(std::memory_order_relaxed)](auto& observed) {
+      if (observed.load(std::memory_order_relaxed) != current) observed.store(current, std::memory_order_relaxed);
+    };
+    stamp(owner->dev_classic_pass);
+    struct Visit {
+      DevAttachmentSites& sites;
+      uint64_t configuration;
+      DevAttachmentSite sample;
+      ~Visit() { sites.Observe(configuration, sample); }
+    } visit{owner->dev_attachment_sites, configuration_generation.load(std::memory_order_relaxed), {.area = info.renderArea}};
+    auto& site = visit.sample;
+#endif
+    bool attach_depth = false, attach_motion = false;
+    if (attachment_depth_observing.load(std::memory_order_relaxed) && owner->dispatch.game_queue && WantsAttachmentDepth()) {
+      std::scoped_lock census_lock(attachment_depth_mutex);
+      const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+      const auto discovery = scene_feed::Generation();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      site.step = DevAttachmentSite::SCAN;
+#endif
+      // Begin checks whether work is wanted without entering a window lock
+      // under command_lists_mutex. End resolves and pins the actual owner.
+      for (const auto& entry : attachment_depth_windows) {
+        const auto& [window, state] = entry;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto output = state.census.Output();
+        if (window.first == dev && state.census.Ready() && state.configuration == configuration
+            && state.discovery_generation == discovery && output.width == info.renderArea.extent.width
+            && output.height == info.renderArea.extent.height) site.exact = true;
+#endif
+        if (window.first != dev || state.configuration != configuration || state.discovery_generation != discovery) continue;
+        attach_depth |= state.census.Covers(info.renderArea.extent)
+            || (state.want_motion && WatchCamera() && ::scene_feed::live_policy::SceneSized(info.renderArea.extent.width,
+                info.renderArea.extent.height, state.motion_output.width, state.motion_output.height));
+        attach_motion |= state.want_motion && ::scene_feed::live_policy::SceneSized(info.renderArea.extent.width,
+            info.renderArea.extent.height, state.motion_output.width, state.motion_output.height);
+      }
+    }
+    if (!owner->native_depth_layout_observed && !attach_depth && !attach_motion) return;
     std::shared_lock meta(native_depth_pass.mutex);
     const auto pass=native_depth_pass.passes.find({dev,original});
-    if(pass==native_depth_pass.passes.end()) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (attach_depth) {
+      site.step = DevAttachmentSite::AREA;
+      const auto declaration = native_depth_pass.dev_declarations.find({dev, original});
+      if (declaration != native_depth_pass.dev_declarations.end()) {
+        site.depth = declaration->second;
+        site.step = site.depth.index == VK_ATTACHMENT_UNUSED ? DevAttachmentSite::PASS : DevAttachmentSite::DEPTH;
+      }
+      if (pass != native_depth_pass.passes.end()) site.step = DevAttachmentSite::REGISTERED_PASS;
+    }
+#endif
+    const auto velocities = attach_motion ? native_depth_pass.velocities.find({dev, original})
+                                          : native_depth_pass.velocities.end();
+    if (pass == native_depth_pass.passes.end() && velocities == native_depth_pass.velocities.end()) return;
     std::span<const VkImageView> attachments;
     if(auto fb=native_depth_pass.buffers.find({dev,info.framebuffer});fb!=native_depth_pass.buffers.end()) {
       attachments=fb->second;
@@ -1712,35 +2256,127 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, const VkRenderPassBeg
         break;
       }
     }
+    if (velocities != native_depth_pass.velocities.end()) {
+      for (const auto& a : velocities->second) {
+        if (a.index >= attachments.size()) continue;
+        const auto view = native_depth_pass.views.find({dev, attachments[a.index]});
+        if (view == native_depth_pass.views.end() || view->second.format != a.format) continue;
+        SelectVelocityAttachment(dev, *sh, view->second, a.layout, info.renderArea, a.cleared,
+            a.index, static_cast<uint32_t>(attachments.size()), false);
+      }
+    }
+    if (pass == native_depth_pass.passes.end()) return;
     for (const auto& a:pass->second) {
       if(a.index>=attachments.size()) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (attach_depth) site.step = DevAttachmentSite::FRAMEBUFFER;
+#endif
       const auto view=native_depth_pass.views.find({dev,attachments[a.index]});
       if(view==native_depth_pass.views.end()) continue;
       const auto& v=view->second;
-      const auto address=reinterpret_cast<uint64_t>(v.image);
-      sh->image_states.erase(address);
-      const auto desc=found->second.device->get_resource_desc({address});
-      const auto final=temporal_backend::vulkan::NativeDepthAttachmentFinal(a.format,v.format,a.final_layout,v.range,
-          a.separate_stencil,desc.type==reshade::api::resource_type::texture_2d &&
-                             desc.texture.levels==1 && desc.texture.depth_or_layers==1);
-      sh->native_depth_pass.Begin(v.image, final);
+      const bool packed = a.format == VK_FORMAT_D24_UNORM_S8_UINT;
+      if (!packed && !attach_depth) continue;
+      const auto address = reinterpret_cast<uint64_t>(v.image);
+      if (packed && owner->dispatch.acquire_index != UINT32_MAX) sh->image_states.erase(address);
+      const auto desc = found->second.device->get_resource_desc({address});
+      const auto final = temporal_backend::vulkan::NativeDepthAttachmentFinal(a.format, v.format, a.final_layout, v.range,
+          a.separate_stencil, desc.type == reshade::api::resource_type::texture_2d
+              && desc.texture.levels == 1 && desc.texture.depth_or_layers == 1);
+      if (packed && owner->native_depth_layout_observed) {
+        sh->native_depth_pass.Begin(v.image, final);
 #if defined(NR_NEXUS_DEV_CONTROL)
-      sh->depth_pass_diagnostics.native_begins += bool(final);
+        sh->depth_pass_diagnostics.native_begins += bool(final);
 #endif
+      }
+      using namespace reshade::api;
+      const auto& area = info.renderArea;
+      // The copy reads depth only. Its transition and restore must cover
+      // the entire range governed by the render pass's final layout.
+      const auto aspects = packed ? final.aspects : v.range.aspectMask;
+      const bool layout_ok = attach_depth && temporal_backend::vulkan::AttachmentDepthLayout(a.format, a.final_layout, aspects);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (attach_depth) {
+        site.step = DevAttachmentSite::VIEW;
+        site.writable = a.writable;
+        site.view_format = v.format;
+        site.aspects = v.range.aspectMask;
+        site.mip = v.range.baseMipLevel;
+        site.layer = v.range.baseArrayLayer;
+        site.layout_ok = layout_ok;
+        site.type = static_cast<uint32_t>(desc.type);
+        site.usage = static_cast<uint32_t>(desc.usage);
+        site.copy_src = (desc.usage & resource_usage::copy_source) != 0;
+        if (desc.type == resource_type::texture_2d) {
+          site.width = desc.texture.width;
+          site.height = desc.texture.height;
+          site.levels = desc.texture.levels;
+          site.layers = desc.texture.depth_or_layers;
+          site.samples = desc.texture.samples;
+        }
+      }
+#endif
+      if (!layout_ok || !a.writable || a.samples != VK_SAMPLE_COUNT_1_BIT || v.format != a.format
+          || a.separate_stencil || desc.type != resource_type::texture_2d || desc.texture.samples != 1
+          || desc.texture.levels != 1 || desc.texture.depth_or_layers != 1 || (desc.usage & resource_usage::copy_source) == 0
+          || v.range.baseMipLevel || v.range.baseArrayLayer || area.offset.x < 0 || area.offset.y < 0
+          || !area.extent.width || !area.extent.height
+          || !SubrectFits(static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
+                          area.extent.width, area.extent.height, desc.texture.width, desc.texture.height)) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      stamp(owner->dev_copyable_depth);
+      site.step = DevAttachmentSite::COPYABLE;
+#endif
+      auto& candidate = sh->attachment_depth_pass;
+      candidate = {.image = v.image, .view = {reinterpret_cast<uint64_t>(attachments[a.index])},
+          .format = v.format, .range = {aspects, 0, 1, 0, 1},
+          .layout = a.final_layout, .area = area, .first_draw = sh->attachment_depth_draws,
+          .site = {.index = a.index, .count = static_cast<uint32_t>(attachments.size()), .layout = a.final_layout}};
+      if (a.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info.pClearValues && a.index < info.clearValueCount) {
+        candidate.clear = info.pClearValues[a.index].depthStencil.depth;
+      }
+      StartDepthObservation(dev, commands, candidate);
     }
   }
 } catch (...) {
 }
-inline void EndNativeDepthPass(VkCommandBuffer commands) {
-  std::shared_lock lock(command_lists_mutex);
-  const auto found=command_lists.find(commands);
-  if(found==command_lists.end()) return;
-  if(auto* sh=found->second.list->get_private_data<ComputeShadow>()) {
+inline void EndNativeDepthPass(VkCommandBuffer commands) try {
+  ComputeShadow::AttachmentDepthPass pass, velocity, alternate;
+  std::shared_ptr<raster::Recording> restore;
+  uint32_t total = 0;
+  {
+    std::shared_lock lists(command_lists_mutex);
+    const auto found = command_lists.find(commands);
+    if (found == command_lists.end()) return;
+    auto* shadow = found->second.list->get_private_data<ComputeShadow>();
+    if (!shadow) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    sh->depth_pass_diagnostics.native_ends += sh->native_depth_pass.open.image != VK_NULL_HANDLE;
+    shadow->depth_pass_diagnostics.native_ends += shadow->native_depth_pass.open.image != VK_NULL_HANDLE;
 #endif
-    sh->native_depth_pass.End();
+    shadow->native_depth_pass.End();
+    pass = std::exchange(shadow->attachment_depth_pass, {});
+    if (pass.offset) restore = shadow->raster_commands;
+    velocity = std::exchange(shadow->attachment_motion_pass, {});
+    alternate = std::exchange(shadow->alternate_motion_pass, {});
+    total = shadow->attachment_depth_draws;
   }
+  if (restore) restore->Put(commands, {}, 0);
+  if (pass.camera) camera_vk::PassEnds(commands);
+  if ((!pass.image && !velocity.image) || !WantsAttachmentDepth()) return;
+  bool primary_saved = false;
+  for (const auto* field : {&pass, &velocity, &alternate}) {
+    if (!field->image || field->layout == VK_IMAGE_LAYOUT_UNDEFINED) continue;
+    const auto draws = total - field->first_draw;
+    if (!draws && !field->clear) continue;
+    const AttachmentDepthUse use{.key = reinterpret_cast<uint64_t>(field->image), .extent = field->area.extent,
+                                 .draws = draws, .clear = field->clear, .format = field->format, .jitter = field->jitter,
+                                 .suspended = field->suspended, .primary_saved = primary_saved,
+                                 .site = field->site, .peer_format = (field == &pass ? velocity.format : pass.format),
+                                 .peer_index = (field == &pass ? velocity.site.index : pass.site.index)};
+    const bool saved = RecordAttachmentDepth(commands, field->image, field->format, field->range, field->layout,
+                                              field->area, std::nullopt, 0, &use);
+    if (field == &velocity) primary_saved = saved;
+  }
+} catch (...) {
 }
 template <typename Barrier>
 inline void ObserveNativeDepthImageBarriers(VkCommandBuffer commands, uint32_t count,
@@ -1799,7 +2435,11 @@ inline void ObserveImageBarriers(VkCommandBuffer command_buffer, uint32_t count,
     const uint64_t image = reinterpret_cast<uint64_t>(barrier.image);
     const bool same_layout = barrier.oldLayout == barrier.newLayout &&
         barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex;
-    if (same_layout && shadow->native_depth_pass.ended.image == barrier.image) continue;
+    // With synchronization2, even the legacy command can carry a pure
+    // memory dependency with equal UNDEFINED layouts. It neither discards
+    // the image nor cancels an earlier queue-family transfer.
+    if (same_layout && (barrier.oldLayout == kLayoutUndefined
+                        || shadow->native_depth_pass.ended.image == barrier.image)) continue;
     shadow->native_depth_pass.ObserveImageBarrier(barrier);
     const auto desc = found->second.device->get_resource_desc({image});
     if (desc.type == reshade::api::resource_type::texture_2d
@@ -1965,6 +2605,10 @@ inline void OnExecuteSecondaryImageStates(reshade::api::command_list* cmd_list,
   const ComputeShadow* const recorded = secondary->get_private_data<ComputeShadow>();
   if (recorded == nullptr) return;
   for (const auto& [image, state] : recorded->image_states) primary->image_states[image] = state;
+  if ((primary->attachment_depth_pass.image || primary->attachment_motion_pass.image)
+      && attachment_depth_observing.load(std::memory_order_relaxed)) {
+    AttachmentDepthDraw(cmd_list, recorded->attachment_depth_draws, true);
+  }
 }
 
 inline void OnEndTrackedRenderPass(reshade::api::command_list* cmd_list) {
@@ -2455,6 +3099,7 @@ inline void ConfirmRecordingReset(VkCommandBuffer buffer, bool one_time = false)
       recording = found->second.list;
       if (auto* shadow = Shadow(recording)) {
         shadow->one_time_submit = one_time;
+        shadow->raster_commands.reset();
       }
     }
   }
@@ -2478,6 +3123,7 @@ inline VkResult VKAPI_CALL HookedBeginCommandBuffer(
   CallbackScope callback_scope;
   const auto result = real_begin_command_buffer(buffer, info);
   if (callback_scope && result == VK_SUCCESS) {
+    if (WatchCamera() && CameraRecording(buffer)) camera_vk::Begun(buffer, info);
     ConfirmRecordingReset(buffer, info != nullptr && (info->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0);
   }
   return result;
@@ -2608,6 +3254,12 @@ inline void OnResetCommandList(reshade::api::command_list* cmd_list) {
     shadow->overflow = false;
     shadow->image_states.clear();
     shadow->native_depth_pass.Reset();
+    shadow->attachment_depth_pass = {};
+    shadow->alternate_motion_pass = shadow->attachment_motion_pass = {};
+    shadow->attachment_depth_draws = 0;
+    shadow->attachment_depth_recording.reset();
+  } else if (attachment_depth_observing.load(std::memory_order_relaxed) && WantsAttachmentDepth()) {
+    Shadow(cmd_list);
   }
   std::unique_lock lock(command_lists_mutex);
   command_lists[reinterpret_cast<VkCommandBuffer>(cmd_list->get_native())] = {
@@ -2878,6 +3530,10 @@ inline void SetControlMaskParameters(NVSDK_NGX_Parameter* parameters,
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MaskBlendMode", blend);
 }
 
+inline constexpr bool PresentSdrColor(VkColorSpaceKHR space) noexcept {
+  return space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || space == VK_COLOR_SPACE_BT709_NONLINEAR_EXT;
+}
+
 inline reshade::api::format PresentViewFormat(VkFormat native_format) {
   using reshade::api::format;
   switch (native_format) {
@@ -2886,6 +3542,7 @@ inline reshade::api::format PresentViewFormat(VkFormat native_format) {
     case VK_FORMAT_B8G8R8A8_SRGB:
     case VK_FORMAT_B8G8R8A8_UNORM: return format::b8g8r8a8_unorm;
     case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return format::r10g10b10a2_unorm;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return format::b10g10r10a2_unorm;
     case VK_FORMAT_R16G16B16A16_SFLOAT: return format::r16g16b16a16_float;
     default: return format::unknown;
   }
@@ -2980,7 +3637,7 @@ inline capability::Input UpscaledExecutionInput(bool ray_reconstruction, uint64_
       .plan = RequestedStagePlan(ray_reconstruction, capability::Api::VULKAN),
       .main_resolution = {.follow_input = nr_follow_input_res.load(), .scale = nr_resolution_scale.load()},
       .mode = capability::GeometryMode::EXECUTION};
-  if (input.plan.valid && input.plan.group_count == 1
+  if (input.plan.valid && input.plan.group_count == 1 && !stage_plan::UsesLitePresent(input.plan)
       && input.plan.groups[0].stage == stage_plan::Stage::PRESENT) {
     // The existing Present fallback serves an otherwise unowned SR output.
     input.plan.groups[0].stage = stage_plan::Stage::UPSCALED;
@@ -3010,6 +3667,7 @@ struct DevGroupSample {
   int64_t recorded_ns = 0;
   uint32_t begin = 0, count = 0, width = 0, height = 0;
   std::array<capability::Size, kMaxNrPasses> grids{};
+  scene_feed::Inputs inputs;
 };
 inline std::array<DevGroupSample, 3> dev_group_samples{};  // runtime_mutex
 inline uint64_t dev_render_consumed = 0;  // runtime_mutex
@@ -3022,12 +3680,28 @@ struct RenderTarget {
   uint32_t display_width = 0, display_height = 0;
 };
 
+// Inline NR and Present snapshots use the same NGX render area. A zero
+// pair is valid when the game uses the feature's creation extent.
+// Never fill a partial rectangle with axes from another resource.
+inline sr::RenderExtent GameRenderExtent(const NVSDK_NGX_Parameter* parameters, const sr::Binding& binding,
+                                         const auto& input_color) {
+  const auto width = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width);
+  const auto height = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
+  if (width || height) return {width, height};
+  if (binding.render_width && binding.render_height) return {binding.render_width, binding.render_height};
+  const auto declared = sr::ReadExtent(parameters, NVSDK_NGX_Parameter_Width, NVSDK_NGX_Parameter_Height);
+  if (declared.width && declared.height) return declared;
+  const auto* color = input_color();
+  return color && color->Width && color->Height ? sr::RenderExtent{color->Width, color->Height} : sr::RenderExtent{};
+}
+
 struct PresentGuideEvidence {
   enum class Depth { UNAVAILABLE, NATIVE, ESTIMATED };
   VkColorSpaceKHR color_space = VK_COLOR_SPACE_MAX_ENUM_KHR;
   reshade::api::resource_view visibility{};
   uint32_t width = 0, height = 0;
   Depth depth = Depth::UNAVAILABLE;
+  scene_feed::Inputs inputs;
   ControlMaskDepthFrame depth_frame;
   ControlMaskDepthFrame accepted_depth_frame;
   temporal_guides::Frame look_source;
@@ -3035,6 +3709,7 @@ struct PresentGuideEvidence {
   VkImage look_motion = VK_NULL_HANDLE;
   look::AccumulationMotion look_origin = look::AccumulationMotion::NONE;
   std::shared_ptr<look::ColorDelivery>* look_delivery = nullptr;
+  uint64_t diagnostic_epoch = 0, diagnostic_sequence = 0;
 };
 
 // An intermediate FP16 image can be exposure-relative. A swapchain declared
@@ -3061,7 +3736,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  const NVSDK_NGX_Parameter* parameters,
                                  capability::Input input,
                                  reshade::api::command_list* immediate = nullptr,
-                                 PresentGuideEvidence present_guides = {},
+                                 PresentGuideEvidence present_evidence = {},
                                  bool* evaluated_model = nullptr,
                                  NrGroupReceipt* group_receipt = nullptr,
                                  uint64_t expected_configuration = 0,
@@ -3109,6 +3784,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const auto found = features.find(handle);
   if (found == features.end()) return NrDeclineReason::kNgxNotDlssEvaluation;
   Feature& parent = found->second;
+  if (parent.id != kFeatureDlss && parent.id != kFeatureDlssd) return NrDeclineReason::kNgxNotDlssEvaluation;
   if (parent.device == nullptr) parent.device = api_device;
   if (render != nullptr && parent.render == nullptr) return NrDeclineReason::kMalformedEvaluate;
   Feature& feature = render != nullptr ? *parent.render : parent;
@@ -3129,7 +3805,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   auto* const parameter_block = const_cast<NVSDK_NGX_Parameter*>(parameters);
   const auto resource_vk = [&](const char* name) {
     void* pointer = nullptr;
-    parameter_block->Get(name, &pointer);
+    if (NVSDK_NGX_FAILED(parameter_block->Get(name, &pointer))) return static_cast<NVSDK_NGX_Resource_VK*>(nullptr);
     auto* const resource = static_cast<NVSDK_NGX_Resource_VK*>(pointer);
     return resource != nullptr && resource->Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW
                    && resource->Resource.ImageViewInfo.Image != nullptr
@@ -3138,9 +3814,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                : nullptr;
   };
   const NVSDK_NGX_Resource_VK* const output = render != nullptr ? &render->output : resource_vk(NVSDK_NGX_Parameter_Output);
-  NVSDK_NGX_Resource_VK* const depth = resource_vk(NVSDK_NGX_Parameter_Depth);
-  NVSDK_NGX_Resource_VK* const motion = resource_vk(NVSDK_NGX_Parameter_MotionVectors);
-  if (depth == nullptr || motion == nullptr) return NrDeclineReason::kNgxMissingGuides;
+  auto* const depth = resource_vk(NVSDK_NGX_Parameter_Depth);
+  auto* const motion = resource_vk(NVSDK_NGX_Parameter_MotionVectors);
+  if (input.vulkan_present_route && (!depth || !motion || !present_evidence.inputs.usable)) {
+    return NrDeclineReason::kNgxMissingGuides;
+  }
   if (output == nullptr || !output->ReadWrite) return NrDeclineReason::kNgxOutputGeometry;
   const NVSDK_NGX_ImageViewInfo_VK& out = output->Resource.ImageViewInfo;
   const resource output_image = {reinterpret_cast<uint64_t>(out.Image)};
@@ -3233,11 +3911,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (pass_grids[pass].width == 0 || pass_grids[pass].height == 0) return NrDeclineReason::kStageResolutionBackend;
   }
   const auto visibility = (input.vulkan_present_route && output_x == 0 && output_y == 0
-      && width == present_guides.width && height == present_guides.height ? present_guides.visibility : resource_view{});
+      && width == present_evidence.width && height == present_evidence.height ? present_evidence.visibility : resource_view{});
 
   // Share D3D12's content inference: 10-bit UNORM is PQ only when the
   // game's create contract says HDR; SDR 10-bit surfaces stay SDR.
-  if (present_guides.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+  if (present_evidence.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
     hdr_mode = 2u;
   } else if ((feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0) {
     hdr_mode = output_desc.texture.format == format::r10g10b10a2_unorm
@@ -3260,32 +3938,33 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     Log(reshade::log::level::info, text.str());
   }
 #endif
-  if (const NrDeclineReason decline = EnsureRuntime(
-          game_device.load(std::memory_order_relaxed), input.vulkan_present_route);
-      decline != NrDeclineReason::kCount) {
-    return decline;
-  }
-  if (!EnsureCodec(api_device)) return NrDeclineReason::kWorksetSetupFailed;
-  DrainRetiredFeature(&feature);
-
-  const uint32_t render_width =
-      GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
-              depth->Resource.ImageViewInfo.Width);
-  const uint32_t render_height =
-      GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
-              depth->Resource.ImageViewInfo.Height);
+  const NVSDK_NGX_ImageViewInfo_VK empty_view{};
+  const auto& depth_info = (depth ? depth->Resource.ImageViewInfo : empty_view);
+  const auto& motion_info = (motion ? motion->Resource.ImageViewInfo : empty_view);
+  const auto [render_width, render_height] = [&]() -> sr::RenderExtent {
+    if (render != nullptr) return {render->width, render->height};
+    if (!input.vulkan_present_route) {
+      const auto extent = GameRenderExtent(parameters, parent.ngx.sr_binding, [&] {
+        const auto* color = resource_vk(NVSDK_NGX_Parameter_Color);
+        return color ? &color->Resource.ImageViewInfo : nullptr;
+      });
+      if (extent.width || extent.height) return extent;
+    }
+    return {GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
+                    depth_info.Width != 0 ? depth_info.Width : width),
+            GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
+                    depth_info.Height != 0 ? depth_info.Height : height)};
+  }();
   const uint32_t depth_base_x =
       GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
   const uint32_t depth_base_y =
       GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
-  const NVSDK_NGX_ImageViewInfo_VK& depth_info = depth->Resource.ImageViewInfo;
   const uint32_t motion_x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
   const uint32_t motion_y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
-  const NVSDK_NGX_ImageViewInfo_VK& motion_info = motion->Resource.ImageViewInfo;
-  const MotionWindow motion_window = ResolveMotionWindow(
+  const MotionWindow motion_window = (motion ? ResolveMotionWindow(
       feature.create_flags, motion_x, motion_y, render_width, render_height,
       render != nullptr ? render->display_width : width,
-      render != nullptr ? render->display_height : height, motion_info.Width, motion_info.Height);
+      render != nullptr ? render->display_height : height, motion_info.Width, motion_info.Height) : MotionWindow{});
   const uint32_t motion_width = motion_window.width;
   const uint32_t motion_height = motion_window.height;
   FeatureState motion_contract;
@@ -3293,7 +3972,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       parameters, NVSDK_NGX_Parameter_MV_Scale_X, motion_contract.motion_scale_x);
   motion_contract.has_motion_scale_y = GetFloatIfPresent(
       parameters, NVSDK_NGX_Parameter_MV_Scale_Y, motion_contract.motion_scale_y);
-  ResolveMotionScale(&motion_contract);
+  const bool finite_scale = (!motion_contract.has_motion_scale_x || std::isfinite(motion_contract.motion_scale_x))
+      && (!motion_contract.has_motion_scale_y || std::isfinite(motion_contract.motion_scale_y));
+  if (motion) {
+    ResolveMotionScale(&motion_contract);
+  }
   const float motion_scale_x = motion_contract.motion_scale_x;
   const float motion_scale_y = motion_contract.motion_scale_y;
   const auto read_jitter = [&] {
@@ -3305,19 +3988,67 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     return LookJitter(native_jitter);
   };
   const bool spatial_requested = nr_foveated_enabled.load(std::memory_order_relaxed) && !input.vulkan_present_route;
-  const auto jitter = (spatial_requested ? read_jitter() : std::nullopt);
+  const bool jittered = (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+  const auto jitter = (spatial_requested || jittered ? read_jitter() : std::nullopt);
+  const bool motion_format = SdkMotionFormat(motion_info.Format);
+  const auto* shadow = cmd->get_private_data<ComputeShadow>();
+  const auto current_view = [&](const NVSDK_NGX_ImageViewInfo_VK& view) {
+    const auto& range = view.SubresourceRange;
+    if (view.Image == VK_NULL_HANDLE || view.Image == out.Image || range.aspectMask == 0) return false;
+    const bool remaining_levels = range.levelCount == VK_REMAINING_MIP_LEVELS;
+    const bool remaining_layers = range.layerCount == VK_REMAINING_ARRAY_LAYERS;
+    if ((range.levelCount != 1 && !remaining_levels) || (range.layerCount != 1 && !remaining_layers)) return false;
+    if (remaining_levels || remaining_layers) {
+      // A remaining range can name the same single subresource as an explicit count.
+      const auto desc = api_device->get_resource_desc({reinterpret_cast<uint64_t>(view.Image)});
+      if (desc.type != resource_type::texture_2d || desc.texture.samples != 1
+          || range.baseMipLevel >= desc.texture.levels || range.baseArrayLayer >= desc.texture.depth_or_layers
+          || (remaining_levels && desc.texture.levels - range.baseMipLevel != 1)
+          || (remaining_layers && desc.texture.depth_or_layers - range.baseArrayLayer != 1)) return false;
+    }
+    if (shadow != nullptr) {
+      const auto state = shadow->image_states.find(reinterpret_cast<uint64_t>(view.Image));
+      if (state != shadow->image_states.end()
+          && (state->second.ownership_transfer || state->second.layout == kLayoutUndefined)) return false;
+    }
+    return true;
+  };
+  // Inline groups only see the game's current Evaluate. A later WSI
+  // observation or estimated field cannot establish a reader here.
+  using scene_feed::Source;
+  auto selected = present_evidence.inputs;
+  if (!input.vulkan_present_route) {
+    const bool game_motion = motion_format && current_view(motion_info) && finite_scale && (!jittered || jitter)
+        && motion_width && motion_height && !motion_window.outside;
+    const bool game_depth = (ControlMaskDepthFormat(depth_info.Format) || depth_info.Format == VK_FORMAT_R16_UNORM)
+        && current_view(depth_info)
+        && (!game_motion || depth_info.Image != motion_info.Image) && render_width && render_height
+        && SubrectFits(depth_base_x, depth_base_y, render_width, render_height, depth_info.Width, depth_info.Height);
+    selected = scene_feed::Select(scene_feed::Consumer::NR, game_motion ? Source::GAME : Source::NONE,
+        game_depth ? Source::GAME : Source::NONE, PreferEstimatedMotion());
+  }
+  if (const NrDeclineReason decline = EnsureRuntime(
+          game_device.load(std::memory_order_relaxed), input.vulkan_present_route);
+      decline != NrDeclineReason::kCount) {
+    return decline;
+  }
+  if (!EnsureCodec(api_device)) return NrDeclineReason::kWorksetSetupFailed;
+  DrainRetiredFeature(&feature);
+
+  // Present has already bound its own current, imported or constant views.
+  const bool fallback_motion = !input.vulkan_present_route && selected.motion != Source::GAME;
+  const bool fallback_depth = !input.vulkan_present_route && selected.depth != Source::GAME;
   const temporal_guides::Rect spatial_region{output_x, output_y, width, height};
   const auto spatial_settings = (spatial_requested ? ReadFoveatedLayout() : foveated_nr::kDefaultLayout);
   const auto spatial_work_axes = (spatial_requested ? foveated_nr::MakeCenterAxes(spatial_settings)
                                                     : std::array<foveated_nr::FoveatedAxis, 2>{});
   const auto compact = (spatial_requested ? FoveatedWorkSize({width, height}, spatial_work_axes)
                                           : adaptive_resolution::Sizes::value_type{});
-  const auto* shadow = cmd->get_private_data<ComputeShadow>();
   VkQueue spatial_queue = VK_NULL_HANDLE;
   std::optional<look::AccumulationMotionMap> spatial_mapping;
   bool spatial_history_ready = false;
   // A replay can discard an initialized layout or overwrite a newer model history.
-  if (spatial_requested && hdr_mode == 0
+  if (spatial_requested && !fallback_motion && !fallback_depth && hdr_mode == 0
       && group.count == 1 && group.stage == stage_plan::Stage::UPSCALED && !control_mask_enabled.load()
       && !look_mode.load() && look_upsample.load() == look::kUpsampleClassic && !edit_reuse_enabled.load()
       && shadow != nullptr && shadow->one_time_submit && feature.ngx.sr_sequence != 0
@@ -3422,9 +4153,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     model_groups_x = (model_size.width + 15) / 16;
     model_groups_y = (model_size.height + 15) / 16;
   };
-  const uint32_t model_flags = (spatial ? feature.create_flags
+  const uint32_t model_flags = (spatial || fallback_motion ? feature.create_flags
       & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) : feature.create_flags);
-  const auto current_units = FrameSourceUnits(static_cast<uint8_t>(hdr_mode), present_guides.color_space);
+  const auto current_units = FrameSourceUnits(static_cast<uint8_t>(hdr_mode), present_evidence.color_space);
   auto workset = std::find_if(feature.worksets.begin(), feature.worksets.end(),
                               [&](const Workset& w) {
                                 return w.output == out.Image && w.width == width
@@ -3518,7 +4249,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // (EnsureNrFeature, frame-ahead maturation).  Pass 0 missing keeps the
   // game's image this frame; pass p missing runs the p matured passes.
   if (feature.nr_grids != pass_grids
-      || feature.nr_hdr_mode != hdr_mode || feature.spatial_queue != spatial_queue
+      || feature.nr_hdr_mode != hdr_mode || feature.nr_flags != model_flags || feature.spatial_queue != spatial_queue
       || feature.configuration != configuration_generation.load()) {
     for (uint32_t pass = 0; pass < kMaxNrPasses; ++pass) {
       RetireNrHandle(&feature, pass);
@@ -3527,6 +4258,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       slot.fail_count = 0;
     }
     feature.nr_grids = pass_grids;
+    feature.nr_flags = model_flags;
     feature.spatial_queue = spatial_queue;
     feature.spatial_create.reset();
     feature.spatial_previous.reset();
@@ -3667,6 +4399,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         image_format = work_format;
         usage |= resource_usage::copy_source | resource_usage::copy_dest;
         break;
+      case kProxy:
+        // This private encoded color is the actual NR SDK input. Layer View
+        // retains it for vector validation only when that comparison is open.
+        usage |= resource_usage::copy_source;
+        break;
       case kScale:
         // copy_source: the divisor readout (SampleScale) copies it out.
         image_width = image_height = 1;
@@ -3696,6 +4433,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         break;
       case kSpatialDepth:
         image_format = format::r32_float;
+        break;
+      case kFallbackDepth:
+      case kFallbackMotion:
+        image_format = (surface == kFallbackDepth ? format::r16_float : format::r16g16_float);
+        usage |= resource_usage::copy_dest;
         break;
       case kControlMaskDepthRange:
         image_width = 2;
@@ -3732,7 +4474,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     scratch_state(surface) = resource_usage::undefined;
     return true;
   };
-  bool made = ensure(kOriginal);
+  bool made = ensure(kOriginal) && (!fallback_motion || ensure(kFallbackMotion))
+      && (!fallback_depth || ensure(kFallbackDepth));
   for (uint32_t pass = 0; made && pass < passes; ++pass) {
     select_grid(pass);
     made = ensure(kProxy) && ensure(kNeural);
@@ -3844,7 +4587,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   bool record_spatial_monitor = false;
   if (monitor_requested.load(std::memory_order_relaxed) && input.vulkan_present_route && immediate != nullptr
       && spatial_monitor.immediate_list != nullptr) {
-    spatial_monitor.ObserveImmediate(immediate, command_buffer, present_guides.look_queue);
+    spatial_monitor.ObserveImmediate(immediate, command_buffer, present_evidence.look_queue);
   }
   // A single model evaluate has four timestamp endpoints. Present owns and
   // flushes its immediate recording; a borrowed SR command buffer must be
@@ -3852,7 +4595,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (monitor_requested.load(std::memory_order_relaxed) && group.count == 1
       && (input.vulkan_present_route ? immediate != nullptr : shadow != nullptr && shadow->one_time_submit)) {
     const auto now = SteadyNowNs();
-    if (auto queue = (spatial ? spatial_queue : input.vulkan_present_route ? present_guides.look_queue
+    if (auto queue = (spatial ? spatial_queue : input.vulkan_present_route ? present_evidence.look_queue
                                                         : BorrowedPrimaryQueue(device, command_buffer));
         queue != VK_NULL_HANDLE && spatial_monitor.recording == nullptr && now >= spatial_monitor.next_sample_ns) {
       // A pool created for a different family may not be able to timestamp this queue.
@@ -3916,6 +4659,22 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     Barrier(cmd, 1, &scratch_image(surface), &state, &usage);
     state = usage;
   };
+  // A borrowed recording can be discarded or replayed. Establish constants
+  // on this command buffer before any pass can read the private views.
+  const auto constant_guide = [&](Surface surface, VkFormat format, float value) {
+    const float color[4] = {value, 0.f, 0.f, 0.f};
+    transition(surface, resource_usage::general);
+    cmd->clear_unordered_access_view_float(scratch_view(surface), color, 0, nullptr);
+    transition(surface, resource_usage::shader_resource);
+    return ImageResource(scratch_view(surface), scratch_image(surface), width, height, false, format);
+  };
+  NVSDK_NGX_Resource_VK zero_motion{}, flat_depth{};
+  if (fallback_motion) {
+    zero_motion = constant_guide(kFallbackMotion, VK_FORMAT_R16G16_SFLOAT, 0.f);
+  }
+  if (fallback_depth) {
+    flat_depth = constant_guide(kFallbackDepth, VK_FORMAT_R16_SFLOAT, .5f);
+  }
   // A global memory barrier (ReShade's barrier on a null resource): the look
   // stage's dispatch-to-dispatch order on the bands and the history buffers,
   // as D3D12's UavBarrierAll.
@@ -4060,7 +4819,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // dispatch of the frame.
   const float frame_divisor = hdr_mode != 0 ? FrameCodecDivisor(*workset) : 0.f;
   const uint32_t v6_encoding = V6EncodingConstant(workset->units);
-  const bool sdr_present = present_guides.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  const bool sdr_present = PresentSdrColor(present_evidence.color_space);
   const auto brightness = (hdr_mode == 0 || sdr_present ? HdrBrightness{}
       : FrameHdrBrightness(workset->units, input.vulkan_present_route ? present_white_nits.load() : 0.f));
   const float v6_dark_gate = V6DarkGate(workset->units);
@@ -4181,35 +4940,30 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         model_size.width, model_size.height, false, VK_FORMAT_R16G16B16A16_SFLOAT);
   }
   const bool mask_uses_estimated_depth = input.vulkan_present_route
-      && present_guides.depth == PresentGuideEvidence::Depth::ESTIMATED;
-  const auto& depth_frame = present_guides.depth_frame;
+      && present_evidence.depth == PresentGuideEvidence::Depth::ESTIMATED;
+  const auto& depth_frame = present_evidence.depth_frame;
   const bool estimated_view_valid = depth_frame.generation != 0 && depth_frame.sequence != 0
       && depth_frame.view.width != 0 && depth_frame.view.height != 0
       && depth_frame.view.x >= depth_base_x && depth_frame.view.y >= depth_base_y
       && depth_frame.view.x <= depth_info.Width && depth_frame.view.width <= depth_info.Width - depth_frame.view.x
       && depth_frame.view.y <= depth_info.Height && depth_frame.view.height <= depth_info.Height - depth_frame.view.y;
-  const bool control_mask_depth_usable = (!mask_uses_estimated_depth || estimated_view_valid)
+  const bool control_mask_depth_usable = !fallback_depth && (!mask_uses_estimated_depth || estimated_view_valid)
       && (!input.vulkan_present_route
-      || present_guides.depth != PresentGuideEvidence::Depth::UNAVAILABLE)
+      || present_evidence.depth != PresentGuideEvidence::Depth::UNAVAILABLE)
       && ControlMaskDepthFormat(depth_info.Format) && depth_info.ImageView != 0 && depth_info.Image != 0
       && render_width != 0 && render_height != 0
       && depth_info.Width != 0 && depth_info.Height != 0
       && depth_base_x <= depth_info.Width && render_width <= depth_info.Width - depth_base_x
       && depth_base_y <= depth_info.Height && render_height <= depth_info.Height - depth_base_y;
   const bool any_control_mask_eligible = std::ranges::any_of(control_mask_surface_ready, [](bool ready) { return ready; });
-  const int32_t frame_reset = GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0);
+  const bool guides_changed = feature.nr_motion != selected.motion || feature.nr_depth != selected.depth;
+  const int32_t frame_reset = (guides_changed ? 1 : GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0));
   // Every pass of this frame resets against the same epoch (ProcessInline).
   const uint64_t chain_reset_epoch = history_reset_epoch.load(std::memory_order_relaxed);
   const resource_view output_view = {reinterpret_cast<uint64_t>(out.ImageView)};
-  const bool control_mask_motion_format = motion_info.Format == VK_FORMAT_R16G16_SFLOAT
-      || motion_info.Format == VK_FORMAT_R32G32_SFLOAT
-      || motion_info.Format == VK_FORMAT_R16G16_SNORM
-      || motion_info.Format == VK_FORMAT_R16G16_UNORM
-      || motion_info.Format == VK_FORMAT_R16G16B16A16_SFLOAT
-      || motion_info.Format == VK_FORMAT_R32G32B32A32_SFLOAT;
   const float scaled_motion_x = motion_scale_x * motion_scale_x_multiplier.load();
   const float scaled_motion_y = motion_scale_y * motion_scale_y_multiplier.load();
-  const bool control_mask_motion_usable = control_mask_motion_format
+  const bool control_mask_motion_usable = selected.motion != Source::NEUTRAL && motion_format
       && motion_info.ImageView != 0 && motion_info.Image != 0
       && motion_info.SubresourceRange.layerCount == 1
       && motion_width != 0 && motion_height != 0 && !motion_window.outside
@@ -4217,7 +4971,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const bool temporal_look_requested = std::ranges::any_of(std::span{result_settings}.first(passes),
       [](const look::Settings& settings) { return settings.accumulation != look::AccumulationMode::OFF; });
   const VkQueue look_queue = (!temporal_look_requested ? VK_NULL_HANDLE : spatial ? spatial_queue
-      : input.vulkan_present_route ? present_guides.look_queue : BorrowedPrimaryQueue(device, command_buffer));
+      : input.vulkan_present_route ? present_evidence.look_queue : BorrowedPrimaryQueue(device, command_buffer));
   if (feature.look_submit != nullptr) {
     const bool submitted = feature.look_submit->latest.load(std::memory_order_acquire) != 0;
     if (submitted || feature.look_submit->recording_ended.load(std::memory_order_acquire)) {
@@ -4226,12 +4980,12 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       feature.look_submit.reset();
     }
   }
-  temporal_guides::Frame look_source = present_guides.look_source;
+  temporal_guides::Frame look_source = present_evidence.look_source;
   look::AccumulationMotion look_origin = look::AccumulationMotion::NONE;
   std::optional<std::array<float, 2>> look_jitter;
   if (temporal_look_requested) {
     if (input.vulkan_present_route) {
-      if (motion_info.Image == present_guides.look_motion) look_origin = present_guides.look_origin;
+      if (motion_info.Image == present_evidence.look_motion) look_origin = present_evidence.look_origin;
       // vk_estimator has already converted imported native/ST optical flow to
       // unjittered full-source UV, including the per-source native jitter term.
       look_jitter = std::array{0.f, 0.f};
@@ -4243,7 +4997,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
               .generation = generation, .sequence = feature.ngx.sr_sequence, .output_epoch = generation},
           .time = {.ticks = SteadyNowNs(), .clock = id},
           .region = {.x = output_x, .y = output_y, .width = width, .height = height}};
-      look_origin = look::AccumulationMotion::NATIVE;
+      if (!fallback_motion) {
+        look_origin = look::AccumulationMotion::NATIVE;
+      }
       look_jitter = (spatial ? std::optional{std::array{0.f, 0.f}} : spatial_requested ? jitter : read_jitter());
     }
   }
@@ -4321,7 +5077,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         transition(kControlMaskDepthRange, resource_usage::unordered_access);
       }
       const auto& prior = workset->control_mask_depth_frame;
-      const auto& accepted = present_guides.accepted_depth_frame;
+      const auto& accepted = present_evidence.accepted_depth_frame;
       const bool previous_submitted = prior.generation != 0 && prior.sequence != 0
           && prior.generation == accepted.generation && prior.sequence == accepted.sequence
           && prior.view == accepted.view;
@@ -4662,7 +5418,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     transition(kProxy, resource_usage::shader_resource);
     transition(kNeural, resource_usage::unordered_access);
 
-    // 3. Feature 18: proxy -> neural, with the game's own guides.
+    // 3. Only Feature 18 sees the selected guides. The game's parameter
+    // block remains unchanged for SR and later captures on this recording.
     NrFeatureSlot& slot = feature.slots[pass];
     NVSDK_NGX_Parameter* const nr = slot.parameters;
     NVSDK_NGX_Resource_VK control_mask_vk{};
@@ -4687,8 +5444,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     auto neural_vk = ImageResource(scratch_view(kNeural), scratch_image(kNeural), model_size.width, model_size.height, true);
     nr->Set("DLSSNR.Color", static_cast<void*>(&proxy_vk));
     nr->Set("DLSSNR.Output", static_cast<void*>(&neural_vk));
-    nr->Set("DLSSNR.MVec", static_cast<void*>(spatial ? &compact_motion : motion));
-    nr->Set("DLSSNR.Depth", static_cast<void*>(spatial ? &compact_depth : depth));
+    nr->Set("DLSSNR.MVec", static_cast<void*>(spatial ? &compact_motion : fallback_motion ? &zero_motion : motion));
+    nr->Set("DLSSNR.Depth", static_cast<void*>(spatial ? &compact_depth : fallback_depth ? &flat_depth : depth));
     for (const auto& [key, value] : std::initializer_list<std::pair<const char*, uint32_t>>{
              {NVSDK_NGX_Parameter_Width, model_size.width},
              {NVSDK_NGX_Parameter_Height, model_size.height},
@@ -4699,15 +5456,15 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
              {"DLSSNR.ColorSubrectWidth", model_size.width},
              {"DLSSNR.ColorSubrectHeight", model_size.height},
              {"DLSSNR.DepthSubrectBaseX",
-              spatial ? 0u : depth_base_x},
+              spatial || fallback_depth ? 0u : depth_base_x},
              {"DLSSNR.DepthSubrectBaseY",
-              spatial ? 0u : depth_base_y},
-             {"DLSSNR.DepthSubrectWidth", spatial ? model_size.width : render_width},
-             {"DLSSNR.DepthSubrectHeight", spatial ? model_size.height : render_height},
-             {"DLSSNR.MVecSubrectBaseX", spatial ? 0u : motion_x},
-             {"DLSSNR.MVecSubrectBaseY", spatial ? 0u : motion_y},
-             {"DLSSNR.MVecSubrectWidth", spatial ? model_size.width : motion_width},
-             {"DLSSNR.MVecSubrectHeight", spatial ? model_size.height : motion_height},
+              spatial || fallback_depth ? 0u : depth_base_y},
+             {"DLSSNR.DepthSubrectWidth", spatial ? model_size.width : fallback_depth ? width : render_width},
+             {"DLSSNR.DepthSubrectHeight", spatial ? model_size.height : fallback_depth ? height : render_height},
+             {"DLSSNR.MVecSubrectBaseX", spatial || fallback_motion ? 0u : motion_x},
+             {"DLSSNR.MVecSubrectBaseY", spatial || fallback_motion ? 0u : motion_y},
+             {"DLSSNR.MVecSubrectWidth", spatial ? model_size.width : fallback_motion ? width : motion_width},
+             {"DLSSNR.MVecSubrectHeight", spatial ? model_size.height : fallback_motion ? height : motion_height},
              {"DLSSNR.OutputSubrectBaseX", 0},
              {"DLSSNR.OutputSubrectBaseY", 0},
              {"DLSSNR.OutputSubrectWidth", model_size.width},
@@ -4722,10 +5479,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     NVSDK_NGX_Parameter_SetF(nr, "DLSSNR.ScalingRatio", 1.f);
     NVSDK_NGX_Parameter_SetF(nr, "DLSSNR.Scale", 1.f);
     NVSDK_NGX_Parameter_SetF(nr, "DLSSNR.MVecScaleX",
-                             spatial ? 1.f : motion_scale_x * motion_scale_x_multiplier.load());
+                             spatial || fallback_motion ? 1.f : motion_scale_x * motion_scale_x_multiplier.load());
     NVSDK_NGX_Parameter_SetF(nr, "DLSSNR.MVecScaleY",
-                             spatial ? 1.f : motion_scale_y * motion_scale_y_multiplier.load());
-    if (spatial) {
+                             spatial || fallback_motion ? 1.f : motion_scale_y * motion_scale_y_multiplier.load());
+    if (spatial || fallback_motion) {
       nr->Set("DLSSNR.JitterOffsetX", 0.f);
       nr->Set("DLSSNR.JitterOffsetY", 0.f);
     } else if (render != nullptr) {
@@ -4739,7 +5496,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       }
     }
     SetModelParameters(slot, group.begin + pass, chain_reset_epoch, model_flags,
-        (spatial && !spatial_history_ready ? 1 : frame_reset), false);
+        (spatial && !spatial_history_ready ? 1 : frame_reset), false, 0,
+        (fallback_depth ? std::optional{true} : std::nullopt));
     NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     TrackRecordedUse(cmd, feature.nr_use[pass]);
     if (record_spatial_monitor && spatial_monitor.pending.samples != 0) spatial_monitor.Mark(command_buffer, 1);
@@ -4786,6 +5544,82 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     nr_passes.fetch_add(1, std::memory_order_relaxed);
     ++recorded_passes;
     slot.fail_count = 0;
+    namespace lv = ui::layer_view;
+    if (group.begin + pass == 0u && lv::ObserveWanted(lv::Reader::NR)) {
+      try {
+        // Observe logical pass 1 consistently with DX12, not the last group pass.
+        // Its actual bound inputs can differ from the captured source planes
+        // (foveated guides, zero motion/flat depth, per-pass resolution).
+        const auto* mv = spatial ? &compact_motion : fallback_motion ? &zero_motion : motion;
+        const auto* dv = spatial ? &compact_depth : fallback_depth ? &flat_depth : depth;
+        const auto origin = [](scene_feed::Source source) {
+          using S = scene_feed::Source;
+          switch (source) {
+            case S::GAME: return lv::Origin::GAME;
+            case S::DISCOVERED: return lv::Origin::DISCOVERED;
+            case S::RECONSTRUCTED: return lv::Origin::RECONSTRUCTED;
+            case S::AMD: return lv::Origin::AMD;
+            case S::NVOF: return lv::Origin::NVOF;
+            case S::PLANE: return lv::Origin::PLANE;
+            case S::NEUTRAL: return lv::Origin::NEUTRAL;
+            default: return lv::Origin::UNKNOWN;
+          }
+        };
+        const auto plane = [](const NVSDK_NGX_Resource_VK* resource, uint32_t x, uint32_t y,
+                              uint32_t w, uint32_t h, lv::Origin origin) {
+          if (!resource) return lv::PlaneDetails{};
+          const auto& view = resource->Resource.ImageViewInfo;
+          return lv::PlaneDetails{reinterpret_cast<uintptr_t>(view.Image), static_cast<uint32_t>(view.Format),
+              {.x = x, .y = y, .width = w, .height = h}, origin};
+        };
+        const uint32_t mw = spatial ? model_size.width : fallback_motion ? width : motion_width;
+        const uint32_t mh = spatial ? model_size.height : fallback_motion ? height : motion_height;
+        const uint32_t dw = spatial ? model_size.width : fallback_depth ? width : render_width;
+        const uint32_t dh = spatial ? model_size.height : fallback_depth ? height : render_height;
+        const float sx = spatial || fallback_motion ? 1.f : motion_scale_x * motion_scale_x_multiplier.load();
+        const float sy = spatial || fallback_motion ? 1.f : motion_scale_y * motion_scale_y_multiplier.load();
+        float jx = 0.f, jy = 0.f;
+        const bool jitter_bound = GetFloatIfPresent(nr, "DLSSNR.JitterOffsetX", jx)
+            && GetFloatIfPresent(nr, "DLSSNR.JitterOffsetY", jy);
+        const bool near_one = fallback_depth || (model_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+        lv::Details details{.api = lv::Api::VULKAN, .consumer = lv::Reader::NR,
+            .device = reinterpret_cast<uintptr_t>(device), .context = reinterpret_cast<uintptr_t>(handle),
+            .color = reinterpret_cast<uintptr_t>(proxy_vk.Resource.ImageViewInfo.Image),
+            .epoch = present_evidence.diagnostic_epoch, .sequence = present_evidence.diagnostic_sequence,
+            .motion = plane(mv, spatial || fallback_motion ? 0u : motion_x, spatial || fallback_motion ? 0u : motion_y,
+                            mw, mh, fallback_motion ? lv::Origin::NEUTRAL : origin(selected.motion)),
+            .depth = plane(dv, spatial || fallback_depth ? 0u : depth_base_x, spatial || fallback_depth ? 0u : depth_base_y,
+                           dw, dh, fallback_depth ? lv::Origin::PLANE : origin(selected.depth)),
+            .motion_scale_x = sx, .motion_scale_y = sy, .jitter_x = jx, .jitter_y = jy,
+            .jitter_known = jitter_bound, .reset = slot.model_reset != 0, .depth_direction_known = true,
+            .depth_near_one = near_one, .render_width = model_size.width, .render_height = model_size.height,
+            .output_width = model_size.width, .output_height = model_size.height,
+            .nr_pass = group.begin + pass + 1u};
+        lv::StampDetails(details);
+        lv::PublishDetails(details);
+        if (lv::Wanted(lv::Reader::NR)) {
+          const auto queue = input.vulkan_present_route ? present_evidence.look_queue : BorrowedPrimaryQueue(device, command_buffer);
+          const auto proof = std::make_shared<GuideSubmitProof>();
+          proof->expected = queue;
+          guide_submissions.Register(command_buffer, proof);
+          lv::Ready ready = [proof](uintptr_t queue) {
+            return proof->latest.load(std::memory_order_acquire) != 0
+                && queue && queue == reinterpret_cast<uintptr_t>(proof->expected);
+          };
+          lv::Retired retired = [proof] { return proof->recording_ended.load(std::memory_order_acquire); };
+          lv::Inputs view{.depth = details.depth.region, .motion = details.motion.region,
+              .current = {.width = model_size.width, .height = model_size.height},
+              .motion_to_uv_x = sx / mw, .motion_to_uv_y = sy / mh,
+              .depth_direction_known = true, .depth_near_one = near_one};
+          feature.layer_view.Record(cmd, details, view,
+              {{{details.depth.resource}, {details.motion.resource}, {details.color}}},
+              std::move(ready), std::move(retired), reinterpret_cast<uintptr_t>(queue),
+              input.vulkan_present_route && immediate == cmd);
+        }
+      } catch (...) {
+        // Debug observation cannot alter NR success or the color commit.
+      }
+    }
 
     // Physical chain history is published only after the full color delivery.
     const bool mask_bound = pass_control_mask_eligible;
@@ -4909,8 +5743,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     configuration_facts.recorded_passes = recorded_passes;
   }
   if (recorded_passes == stack && look_delivery != nullptr) {
-    if (present_guides.look_delivery != nullptr) {
-      *present_guides.look_delivery = std::move(look_delivery);
+    if (present_evidence.look_delivery != nullptr) {
+      *present_evidence.look_delivery = std::move(look_delivery);
     } else {
       feature.look_submit = std::move(look_proof);
       feature.look_delivery = std::move(look_delivery);
@@ -4926,6 +5760,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (evaluated_model != nullptr) {
     *evaluated_model = (recorded_passes != 0);
   }
+  if (recorded_passes != 0) {
+    feature.nr_motion = selected.motion;
+    feature.nr_depth = selected.depth;
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (completed_passes == stack && recorded_passes != 0) {
     auto& evidence = dev_group_samples[static_cast<uint32_t>(group.stage)];
@@ -4940,6 +5778,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     evidence.width = width;
     evidence.height = height;
     evidence.grids = pass_grids;
+    evidence.inputs = selected;
   }
 #endif
   const uint64_t count = nr_evaluates.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -4950,6 +5789,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
          << 'x' << height << ", codec " << (hdr_mode != 0 ? "v6" : "legacy") << ", "
          << passes << (passes == 1 ? " pass" : " passes")
          << ", stage=" << stage_plan::Name(group.stage)
+          << ", motion=" << scene_feed::Name(selected.motion) << ", depth=" << scene_feed::Name(selected.depth)
          << (any_look_shaped ? ", look shaped" : "") << ')';
     Log(reshade::log::level::info, text.str());
   }
@@ -4997,6 +5837,12 @@ inline void ShutdownNr(VkDevice device = VK_NULL_HANDLE) {
 inline void OnDestroyGameDevice() {
   spatial_monitor.EndDevice();
   reshade::api::device* const device = game_api_device.load(std::memory_order_relaxed);
+  // All Vulkan work is complete on this actual device destruction.
+  if (device) {
+    ui::layer_view::ForgetConsumed(device->get_native());
+    ui::layer_view::ForgetVkDevice(device);
+    ui::layer_view::ForgetVkThumbnailDevice(reinterpret_cast<VkDevice>(device->get_native()));
+  }
   if (runtime.device != nullptr && runtime.present_owned) {
     // No-SR games never initialize or shut down NGX. This add-on owns the
     // runtime initialized by Present, and the Vulkan device is still valid
@@ -5377,11 +6223,15 @@ inline NVSDK_NGX_Result CreateBody(Entry entry, VkDevice device,
         std::memory_order_relaxed);
   }
   FeatureState& contract = features[*output_handle].ngx;
+  if (auto* api = features[*output_handle].device; api && contract.sr_binding.token) {
+    sr::BindSizeOwner(contract.sr_binding, feature_module, api->get_native(), parameters);
+  }
   if (feature == kFeatureDlss || feature == kFeatureDlssd) {
     if (configuration_facts.source == *output_handle) {
       ClearConfigurationFactsLocked();
     }
     contract.source_generation = ++source_generation;
+    if (feature == kFeatureDlssd) contract.rr_request = sr::ReadRrRequest(parameters);
   }
   contract.declared_output_width = GetUInt(parameters, NVSDK_NGX_Parameter_OutWidth);
   contract.declared_output_height = GetUInt(parameters, NVSDK_NGX_Parameter_OutHeight);
@@ -5416,6 +6266,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreate1(
 // and all motion/depth/exposure arguments remain untouched.
 struct PreparedRender {
   RenderTarget target;
+  VkImage sr_image = VK_NULL_HANDLE;
+  VkExtent2D sr_extent{};
   NVSDK_NGX_Resource_VK* original = nullptr;
   reshade::api::command_list* commands = nullptr;
   VkImageLayout original_layout = kLayoutReadOnly;
@@ -5464,9 +6316,6 @@ inline std::optional<PreparedRender> PrepareRenderColor(VkCommandBuffer commands
   if (color_format == format::unknown) return {};
   const uint32_t x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
   const uint32_t y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
-  const uint32_t width = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, color.Width);
-  const uint32_t height = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, color.Height);
-  if (width == 0 || height == 0 || !SubrectFits(x, y, width, height, color.Width, color.Height)) return {};
   // Match the same sampled-image contract used for the native M/D guides.
   // An explicit incompatible layout or ownership transfer is not readable.
   VkImageLayout layout = kLayoutReadOnly;
@@ -5484,6 +6333,8 @@ inline std::optional<PreparedRender> PrepareRenderColor(VkCommandBuffer commands
   const auto entry = features.find(handle);
   if (entry == features.end() || entry->second.id != kFeatureDlss) return {};
   auto& feature = entry->second;
+  const auto [width, height] = GameRenderExtent(parameters, feature.ngx.sr_binding, [&] { return &color; });
+  if (width == 0 || height == 0 || !SubrectFits(x, y, width, height, color.Width, color.Height)) return {};
   auto* device = cmd->get_device();
   if (feature.device == nullptr) feature.device = device;
   if (feature.device != device || (game_api_device.load(std::memory_order_relaxed) != nullptr
@@ -5548,8 +6399,17 @@ inline std::optional<PreparedRender> PrepareRenderColor(VkCommandBuffer commands
       ? feature.ngx.declared_output_width : GetUInt(parameters, NVSDK_NGX_Parameter_OutWidth, width);
   const auto output_height = feature.ngx.declared_output_height != 0
       ? feature.ngx.declared_output_height : GetUInt(parameters, NVSDK_NGX_Parameter_OutHeight, height);
-  return PreparedRender{.target = {ImageResource(selected->view, selected->image, color.Width, color.Height, true, color.Format),
+  PreparedRender prepared{.target = {ImageResource(selected->view, selected->image, color.Width, color.Height, true, color.Format),
       x, y, width, height, output_width, output_height}, .original = original, .commands = cmd, .original_layout = layout};
+  if (LiteAutomatic() && NVSDK_NGX_SUCCEED(block->Get(NVSDK_NGX_Parameter_Output, &pointer)) && pointer) {
+    const auto& output = *static_cast<NVSDK_NGX_Resource_VK*>(pointer);
+    if (output.Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) {
+      const auto& image = output.Resource.ImageViewInfo;
+      prepared.sr_image = image.Image;
+      prepared.sr_extent = GameSrOutputExtent(image, parameters, feature.ngx);
+    }
+  }
+  return prepared;
 }
 
 inline void FinishRenderColor(const PreparedRender& prepared) {
@@ -5598,6 +6458,7 @@ inline NVSDK_NGX_Result EvaluateBody(
   NrGroupReceipt render_receipt;
   NrDeclineReason render_decline = NrDeclineReason::kStagePlanUnavailable;
   bool render_evaluated = false, render_consumed = false;
+  PresentSrTarget lite_target;
   std::optional<PreparedRender> prepared_render;
   if (enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookRender
       && command_buffer != VK_NULL_HANDLE && handle != nullptr && parameters != nullptr && !NrYieldsToForeign()) {
@@ -5631,12 +6492,146 @@ inline NVSDK_NGX_Result EvaluateBody(
           && completed.configuration == configuration_generation.load(std::memory_order_relaxed)) {
         FinishRenderColor(*prepared_render);
         render_receipt = completed;
+        if (render_evaluated && prepared_render->sr_image && prepared_render->sr_extent.width && prepared_render->sr_extent.height) {
+          const auto native = reinterpret_cast<VkDevice>(prepared_render->commands->get_device()->get_native());
+          lite_target = FindSrTarget(native, prepared_render->sr_image, prepared_render->sr_extent, {.nr = true}, false, false, true);
+        }
       }
     });
   }
+  const auto real_and_observe = [&]() {
+    const auto evaluated = real();
+    namespace lv = ui::layer_view;
+    if (NVSDK_NGX_FAILED(evaluated) || sr::SourceScope::current
+        || !lv::ObserveWanted(lv::Reader::SR) || !handle || !parameters) return evaluated;
+    GuardHook([&] {
+      using namespace reshade::api;
+      command_list* cmd = nullptr;
+      {
+        std::shared_lock lock(command_lists_mutex);
+        const auto found = command_lists.find(command_buffer);
+        if (found != command_lists.end()) cmd = found->second.list;
+      }
+      if (!cmd) return;
+      RuntimeLock lock(runtime_mutex);
+      const auto found = features.find(handle);
+      if (found == features.end() || found->second.id != kFeatureDlss) return;
+      auto& feature = found->second;
+      const auto sdk_resource = [&](const char* key) -> NVSDK_NGX_Resource_VK* {
+        void* pointer = nullptr;
+        if (NVSDK_NGX_FAILED(parameters->Get(key,&pointer)) || !pointer) return nullptr;
+        auto* value = static_cast<NVSDK_NGX_Resource_VK*>(pointer);
+        return value->Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW ? value : nullptr;
+      };
+      auto* motion = sdk_resource(NVSDK_NGX_Parameter_MotionVectors);
+      auto* depth = sdk_resource(NVSDK_NGX_Parameter_Depth);
+      auto* color = sdk_resource(NVSDK_NGX_Parameter_Color);
+      auto* output = sdk_resource(NVSDK_NGX_Parameter_Output);
+      const auto [rw,rh] = GameRenderExtent(parameters, feature.ngx.sr_binding,
+          [&] { return color ? &color->Resource.ImageViewInfo : nullptr; });
+      const auto ow = feature.ngx.declared_output_width ? feature.ngx.declared_output_width
+          : (output ? output->Resource.ImageViewInfo.Width : 0u);
+      const auto oh = feature.ngx.declared_output_height ? feature.ngx.declared_output_height
+          : (output ? output->Resource.ImageViewInfo.Height : 0u);
+      const bool low_res = (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+      const auto plane = [&](const NVSDK_NGX_Resource_VK* value, const char* x, const char* y,
+                             uint32_t w,uint32_t h) {
+        if (!value) return lv::PlaneDetails{};
+        const auto& image = value->Resource.ImageViewInfo;
+        const auto bx = GetUInt(parameters,x), by = GetUInt(parameters,y);
+        if (!w && bx < image.Width) w=image.Width-bx;
+        if (!h && by < image.Height) h=image.Height-by;
+        if (!SubrectFits(bx,by,w,h,image.Width,image.Height)) w=h=0;
+        return lv::PlaneDetails{reinterpret_cast<uintptr_t>(image.Image),static_cast<uint32_t>(image.Format),
+            {.x=bx,.y=by,.width=w,.height=h},lv::Origin::GAME};
+      };
+      const auto m = plane(motion,NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X,
+                           NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y,low_res ? rw : ow,low_res ? rh : oh);
+      const auto d = plane(depth,NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X,
+                           NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y,rw,rh);
+      const auto c = plane(color,NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,
+                           NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y,rw,rh);
+      float sx=0.f,sy=0.f,jx=0.f,jy=0.f;
+      const bool scale = GetFloatIfPresent(parameters,NVSDK_NGX_Parameter_MV_Scale_X,sx)
+          && GetFloatIfPresent(parameters,NVSDK_NGX_Parameter_MV_Scale_Y,sy);
+      const bool jitter = GetFloatIfPresent(parameters,NVSDK_NGX_Parameter_Jitter_Offset_X,jx)
+          && GetFloatIfPresent(parameters,NVSDK_NGX_Parameter_Jitter_Offset_Y,jy);
+      auto* device=cmd->get_device();
+      lv::Details details{.api=lv::Api::VULKAN,.consumer=lv::Reader::SR,
+          .device=device->get_native(),.context=reinterpret_cast<uintptr_t>(handle),
+          .color=c.resource,.epoch=feature.ngx.source_generation,.sequence=++feature.ngx.layer_view_sequence,
+          .motion=m,.depth=d,.motion_scale_x=sx,.motion_scale_y=sy,.jitter_x=jx,.jitter_y=jy,.jitter_known=jitter,
+          .reset=GetUInt(parameters,NVSDK_NGX_Parameter_Reset)!=0,
+          .depth_direction_known=true,.depth_near_one=ResolveDepthInverted(feature.create_flags),
+          .render_width=rw,.render_height=rh,.output_width=ow,.output_height=oh};
+      lv::StampDetails(details);
+      lv::PublishDetails(details);
+      if (!lv::Wanted(lv::Reader::SR)) return;
+      // Preserve actual model results without dependence on diagnostic
+      // commands. Unlike the model itself we may simply omit the debug
+      // image if a known bind point cannot be restored.
+      const auto* shadow=cmd->get_private_data<ComputeShadow>();
+      if (!shadow || shadow->overflow || !shadow->pipeline.handle || !state_restore.load()) return;
+      {
+        std::lock_guard layouts_lock(layouts_mutex);
+        const auto layouts=layout_dynamic_sets.find(device);
+        for (uint32_t index=0;index<ComputeShadow::kSets;++index) {
+          const auto& set=shadow->sets[index];
+          if (!set.order || !set.table.handle) continue;
+          if (layouts==layout_dynamic_sets.end()) return;
+          const auto layout=layouts->second.find(set.layout.handle);
+          if (layout==layouts->second.end() || (layout->second & (1u<<index))) return;
+        }
+      }
+      const auto queue=BorrowedPrimaryQueue(reinterpret_cast<VkDevice>(device->get_native()),command_buffer);
+      if (!queue) return;
+      const auto request=lv::GetRequest();
+      std::array<resource,3> inputs{};
+      std::array<std::optional<SampledInputScope>,3> layouts;
+      const std::array actual{depth,motion,color};
+      const std::array wanted{request.mode==lv::Mode::DEPTH || request.mode==lv::Mode::ALL,
+          request.mode!=lv::Mode::DEPTH,lv::WantsHistory(request)};
+      for (size_t index=0;index<actual.size();++index) {
+        auto* input=actual[index];
+        if (!wanted[index] || !input) continue;
+        const auto& image=input->Resource.ImageViewInfo;
+        if (!image.Image || image.SubresourceRange.baseMipLevel || image.SubresourceRange.baseArrayLayer
+            || image.SubresourceRange.levelCount!=1 || image.SubresourceRange.layerCount!=1) continue;
+        const auto handle_value=reinterpret_cast<uint64_t>(image.Image);
+        if (const auto state=shadow->image_states.find(handle_value); state!=shadow->image_states.end()) {
+          if (state->second.ownership_transfer) continue;
+          const auto layout=state->second.layout;
+          if (layout!=kLayoutReadOnly && ((layout!=kLayoutGeneral && layout!=kLayoutReadOnlyOptimal)
+              || !native_barrier.load() || !layout_observation_complete.load())) continue;
+        }
+        layouts[index].emplace(cmd,input);
+        inputs[index]={handle_value};
+      }
+      if (!inputs[0].handle && !inputs[1].handle && !inputs[2].handle) return;
+      const auto proof=std::make_shared<GuideSubmitProof>();
+      proof->expected=queue;
+      guide_submissions.Register(command_buffer,proof);
+      lv::Ready ready=[proof](uintptr_t presenting_queue) {
+        return proof->latest.load(std::memory_order_acquire)!=0
+            && presenting_queue==reinterpret_cast<uintptr_t>(proof->expected);
+      };
+      lv::Retired retired=[proof] { return proof->recording_ended.load(std::memory_order_acquire); };
+      lv::Inputs view{.depth=d.region,.motion=m.region,.current=c.region,
+          .motion_to_uv_x=scale && m.region.width ? sx/m.region.width : 0.f,
+          .motion_to_uv_y=scale && m.region.height ? sy/m.region.height : 0.f,
+          .depth_direction_known=true,.depth_near_one=details.depth_near_one,
+          .picture_encoding=(feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR)
+              ? lv::Encoding::SCRGB : lv::Encoding::SDR};
+      const sr::SourceScope diagnostic(sr::Source::NATIVE, sr::ReadSettings());
+      feature.layer_view.Record(cmd,details,view,inputs,std::move(ready),std::move(retired),
+                                reinterpret_cast<uintptr_t>(queue));
+      RestoreComputeState(cmd);
+    });
+    return evaluated;
+  };
   const NVSDK_NGX_Result result = [&] {
     if (!prepared_render || render_receipt.completed_passes == 0
-        || render_receipt.configuration != configuration_generation.load(std::memory_order_relaxed)) return real();
+        || render_receipt.configuration != configuration_generation.load(std::memory_order_relaxed)) return real_and_observe();
     auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
     auto replacement = prepared_render->target.output;
     replacement.ReadWrite = prepared_render->original->ReadWrite;
@@ -5649,19 +6644,20 @@ inline NVSDK_NGX_Result EvaluateBody(
     void* installed = nullptr;
     if (NVSDK_NGX_FAILED(block->Get(NVSDK_NGX_Parameter_Color, &installed)) || installed != &replacement) {
       block->Set(NVSDK_NGX_Parameter_Color, static_cast<void*>(prepared_render->original));
-      return real();
+      return real_and_observe();
     }
-    const auto evaluated = real();
+    const auto evaluated = real_and_observe();
     render_consumed = NVSDK_NGX_SUCCEED(evaluated);
     return evaluated;
   }();
+  const bool render_delivered = render_consumed && render_evaluated;
   {
     RuntimeLock lock(runtime_mutex);
     if (const auto feature = features.find(handle); feature != features.end()) {
       ObserveNativeGameSrEvaluationLocked(&feature->second.ngx, feature->second.id, parameters, result,
-          streamline_hooks_installed.load(std::memory_order_relaxed));
+          streamline_hooks_installed.load(std::memory_order_relaxed), sr::Api::VULKAN);
 #if defined(NR_NEXUS_DEV_CONTROL)
-      if (render_consumed && render_evaluated) ++dev_render_consumed;
+      if (render_delivered) ++dev_render_consumed;
 #endif
       if (render_evaluated && !render_consumed && feature->second.render != nullptr) {
         for (auto& slot : feature->second.render->slots) slot.pending_reset = true;
@@ -5670,7 +6666,8 @@ inline NVSDK_NGX_Result EvaluateBody(
       }
     }
   }
-  if (render_consumed && render_evaluated) {
+  if (render_delivered) {
+    if (lite_target.owner) GuardHook([&] { RecordLiteRenderVk(lite_target, command_buffer); });
     ++successful_evaluations;
     static std::atomic_uint64_t accepted{0};
     const auto count = accepted.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -5713,10 +6710,18 @@ inline NVSDK_NGX_Result EvaluateBody(
     return result;
   }
   const bool nr_requested = enabled.load(std::memory_order_relaxed);
-  if (!nr_requested && !VulkanFgGuidesRequested()) {
-    nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
-    CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
-    return result;
+  if (!nr_requested && !VulkanFgGuidesRequested() && !PresentSrRequested()) {
+    // An existing SR-capable window can enable Present SR between the
+    // game's Evaluate and Present. Never provision a new device for this.
+    std::shared_lock lock(present_windows.mutex);
+    if (std::ranges::none_of(present_windows.windows, [](const auto& entry) {
+          const auto& [_, window] = entry;
+          return window->SupportsPresentDlaa();
+        })) {
+      nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+      CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
+      return result;
+    }
   }
   if (command_buffer == nullptr || handle == nullptr || parameters == nullptr) {
     CountNrDecline(NrDeclineReason::kMalformedEvaluate);
@@ -5772,6 +6777,7 @@ inline NVSDK_NGX_Result EvaluateBody(
     ray_reconstruction = feature->second.id == kFeatureDlssd;
     ++feature->second.ngx.sr_sequence;
     native_create_flags = feature->second.create_flags;
+    native_contract.sr_binding = feature->second.ngx.sr_binding;
     native_contract.source_generation = feature->second.ngx.source_generation;
     native_contract.sr_sequence = feature->second.ngx.sr_sequence;
     native_contract.declared_output_width = feature->second.ngx.declared_output_width;
@@ -5791,9 +6797,11 @@ inline NVSDK_NGX_Result EvaluateBody(
   const auto after_group = input.plan.At(stage_plan::Stage::UPSCALED);
   const bool mixed_present = nr_requested && input.plan.valid && input.plan.mixed
       && input.plan.At(stage_plan::Stage::PRESENT).count != 0;
-  uint32_t captured = 0;
   if (!mixed_present || !nr_requested) {
-    GuardHook([&] { captured = RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags); });
+    GuardHook([&] {
+      RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags, nullptr, 0, true,
+                                LiteAutomatic() && !render_delivered);
+    });
   }
   if (!nr_requested) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
@@ -5805,6 +6813,10 @@ inline NVSDK_NGX_Result EvaluateBody(
         "first Vulkan DLSS evaluate intercepted (slot=" + std::to_string(slot) + ")");
   }
   GuardHook([&] {
+    if (stage_plan::UsesLitePresent(input.plan)) {
+      CountNrDecline(NrDeclineReason::kPresentHook);
+      return;
+    }
     if (input.plan.valid && input.plan.requested[0] == stage_plan::Stage::PRESENT) {
       VkDevice evaluating_device = VK_NULL_HANDLE;
       {
@@ -5815,9 +6827,7 @@ inline NVSDK_NGX_Result EvaluateBody(
         }
       }
       bool present_owns_nr = false;
-      const auto guide_policy = present_guides.load(std::memory_order_relaxed);
-      if (evaluating_device != VK_NULL_HANDLE && (guide_policy == kPresentGuidesOptional || guide_policy == kPresentGuidesNever
-          || (guide_policy == kPresentGuidesRequired && (captured & 1u) != 0))) {
+      if (evaluating_device != VK_NULL_HANDLE) {
         std::shared_lock lock(present_windows.mutex);
         present_owns_nr = std::ranges::any_of(present_windows.windows, [&](const auto& entry) {
           const auto& [identity, window] = entry;
@@ -6108,6 +7118,11 @@ inline void OnInitDevice(reshade::api::device* device) {
     reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginTrackedRenderPass);
     reshade::register_event<reshade::addon_event::end_render_pass>(OnEndTrackedRenderPass);
     reshade::register_event<reshade::addon_event::destroy_resource>(OnMixedColorResourceDestroyed);
+    reshade::register_event<reshade::addon_event::destroy_resource>(OnAttachmentDepthDestroyed);
+    reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(OnAttachmentDepthCleared);
+    reshade::register_event<reshade::addon_event::draw>(ObserveAttachmentDraw);
+    reshade::register_event<reshade::addon_event::draw_indexed>(ObserveAttachmentDrawIndexed);
+    reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(ObserveAttachmentDrawIndirect);
     reshade::register_event<reshade::addon_event::execute_secondary_command_list>(
         OnExecuteSecondaryImageStates);
   }
@@ -6143,6 +7158,16 @@ inline void UnregisterDeviceEvents() {
     reshade::unregister_event<reshade::addon_event::begin_render_pass>(OnBeginTrackedRenderPass);
     reshade::unregister_event<reshade::addon_event::end_render_pass>(OnEndTrackedRenderPass);
     reshade::unregister_event<reshade::addon_event::destroy_resource>(OnMixedColorResourceDestroyed);
+    reshade::unregister_event<reshade::addon_event::destroy_resource>(OnAttachmentDepthDestroyed);
+    reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(OnAttachmentDepthCleared);
+    reshade::unregister_event<reshade::addon_event::draw>(ObserveAttachmentDraw);
+    reshade::unregister_event<reshade::addon_event::draw_indexed>(ObserveAttachmentDrawIndexed);
+    reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(ObserveAttachmentDrawIndirect);
+    {
+      std::scoped_lock lock(attachment_depth_mutex);
+      attachment_depth_windows.clear();
+      UpdateAttachmentDepthObservation();
+    }
     reshade::unregister_event<reshade::addon_event::execute_secondary_command_list>(
         OnExecuteSecondaryImageStates);
   }

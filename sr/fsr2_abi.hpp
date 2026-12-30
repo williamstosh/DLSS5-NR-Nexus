@@ -119,10 +119,14 @@ struct Request {
   }
 };
 
-inline bool Valid(const Parameters& values, Extent maximum, Extent display) noexcept {
+inline bool ValidExtent(const Parameters& values, Extent maximum, Extent display) noexcept {
   return values.render.width != 0 && values.render.height != 0
       && values.render.width <= maximum.width && values.render.height <= maximum.height
-      && values.render.width <= display.width && values.render.height <= display.height
+      && values.render.width <= display.width && values.render.height <= display.height;
+}
+
+inline bool Valid(const Parameters& values, Extent maximum, Extent display) noexcept {
+  return ValidExtent(values, maximum, display)
       && std::isfinite(values.scale_x) && std::isfinite(values.scale_y)
       && values.scale_x != 0.f && values.scale_y != 0.f
       && std::isfinite(values.jitter_x) && std::isfinite(values.jitter_y)

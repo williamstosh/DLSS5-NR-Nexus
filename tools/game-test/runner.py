@@ -283,7 +283,7 @@ def confirm_game_exit(cfg, out, owned, startup_deadline):
 @contextmanager
 def bg3_external_addon_config(cfg, out):
     external = cfg.get('external_addon_path')
-    if external is None:
+    if external is None or cfg.get('game', 'bg3-vulkan') != 'bg3-vulkan':
         yield
         return
     path = independent_fixture_file(Path(cfg['executable']).parent / 'ReShade.ini')
@@ -308,10 +308,11 @@ def bg3_external_addon_config(cfg, out):
             if not count:
                 section = line + ending + section
         return data[:first] + section + data[end:]
+    backend = {'amd-fsr': b'0', 'streamline': b'3'}[cfg.get('bg3_external_fg_backend', 'streamline')]
     staged = update(original, b'ADDON', {b'AddonPath': str(Path(external).parent).encode('utf8')})
     staged = update(staged, b'RenoDX.DLSS5', {
-        b'NeuralUplift': b'1', b'NRTemporalGuideEstimation': b'1', b'NRIndependentFG': b'1',
-        b'NRIndependentFGBackend': b'3', b'NRDLSSMFGModel': b'1', b'NRDLSSMFGMultiplier': b'3',
+        b'NeuralUplift': b'1', b'NRSceneFeed': b'1', b'NRIndependentFG': b'1',
+        b'NRIndependentFGBackend': backend, b'NRDLSSMFGModel': b'1', b'NRDLSSMFGMultiplier': b'3',
         b'NRFrameGenerationInput': b'0', b'NRIndependentFGOutputFps': b'0',
         b'NRPasses': b'2', b'NRPass2Stage': b'3', b'NRHookPoint': b'2', b'NRPresentBlockHudless': b'1',
     })
@@ -370,6 +371,15 @@ def protected_game_run(cfg, out, protected, verify_exit=None):
     if cfg.get('bridge_root') and cfg.get('carrier'):
         from carrier_guard import fixed_inputs
         fixed = fixed_inputs(cfg)
+    elif cfg.get('game') == 're4-dx12' and cfg.get('external_addon_path'):
+        # The external candidate is a read-only fixture. Hold its files
+        # without backing up another copy of the runtime in each game run.
+        from carrier_guard import fixed_hashes
+        addon = Path(cfg['external_addon_path'])
+        hashes = {str(addon if name == cfg['required_module'] else Path(name)): digest
+                  for name, digest in cfg['module_sha256'].items()}
+        protected = [path for path in protected if str(path) not in hashes]
+        fixed = fixed_hashes(hashes)
     native_logs = nullcontext()
     if cfg.get('crysis_logs'):
         from steam_game import protected_crysis_logs
@@ -554,6 +564,8 @@ def query_processes(filter_expression):
     return data
 
 def crash_reports(cfg):
+    if cfg.get('game') in crash_evidence.UE_TARGETS:
+        return {}  # UE contexts are attributed once after exit. Never copy a REDengine queue for these games.
     root = Path(os.environ['LOCALAPPDATA']) / 'REDEngine/ReportQueue'
     pattern = 'Cyberpunk2077-*' if cfg.get('game') == 'cyberpunk2077' else 'Witcher3_*'
     return {p.name: p for p in root.glob(pattern) if p.is_dir()}
@@ -2105,7 +2117,9 @@ def run_attempt(cfg, out):
     mod_restored = True
     hang_capture_reason = None
     crashes_before = crash_reports(cfg)
-    final = dict(result='failed', started=stamp())
+    ue_exit = None
+    attempt_started = stamp()
+    final = dict(result='failed', started=attempt_started)
 
     def verify_restore_exit():
         if child is not None and (not game_exited or not capture_process_stopped or child.poll() is None):
@@ -2336,6 +2350,8 @@ def run_attempt(cfg, out):
                             final['direct_exit_receipt_error'] = repr(error)
                             problem = problem or 'direct_exit_receipt_failed'
                     game_exited = confirm_game_exit(cfg, out, owned, startup_deadline)
+                    if game_exited and cfg.get('game') in crash_evidence.UE_TARGETS:
+                        ue_exit = stamp()
 
                     if recovery_method:
                         problem = problem or 'worker_left_owned_process'
@@ -2382,6 +2398,16 @@ def run_attempt(cfg, out):
         except Exception as error:
             problem = problem or 'diagnostic_collection_failed'
             final['diagnostic_error'] = str(error)
+        if ue_exit is not None:
+            try:
+                crash = crash_evidence.owned_ue_crash(cfg, owned, attempt_started, ue_exit)
+                if crash:
+                    final.update(crashes=['ue_crash_context'], ue_crash=crash, safe_exit='failed_crash_report_created')
+                    problem = problem or 'crash_report_created'
+            except Exception:
+                # A diagnostic failure cannot abort the guard receipt or disclose a report path.
+                final.setdefault('diagnostic_error', 'ue_crash_check_failed')
+                problem = problem or 'diagnostic_collection_failed'
         originals_restored = guard_ok and mod_restored
         final.update(guard='verified_original_hashes_and_released' if originals_restored else 'failed',
                      finished=stamp())

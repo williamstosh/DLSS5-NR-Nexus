@@ -116,6 +116,30 @@ class BoundController:
             time.sleep(.05)
         raise RuntimeError("Controller did not return to neutral; no retry")
 
+    def pan(self, direction):
+        if (direction not in ("left", "right") or self.slot is None or self.process is None
+                or self.process.poll() is not None):
+            raise ValueError("No qualified controller or unsupported pan")
+        command = "PAN_" + direction.upper()
+        self.check("virtual controller " + command)
+        self.process.stdin.write(command + "\n")
+        self.process.stdin.flush()
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            self.check("virtual controller camera readback")
+            for row in self.rows():
+                # Unlike a button, a stick pulse returns its movement and neutral
+                # readbacks together on the already bound helper's log.
+                if row.get("event") == "camera_pan":
+                    if (row.get("command") != command or row.get("neutral") is not True
+                            or row.get("samples", 0) <= 0 or row.get("held_ms", 0) <= 0):
+                        raise RuntimeError("Camera movement or neutral was not verified; no retry")
+                    return row
+            if self.process.poll() is not None:
+                break
+            time.sleep(.05)
+        raise RuntimeError("Missing controller camera readback; no retry")
+
     def close(self):
         if self.process is None:
             return

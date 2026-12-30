@@ -66,12 +66,16 @@
           }
           runtime::EvaluationStagePlan(internal_present.Handle(), false);
         }
-        frame();
+        runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING);
+        runtime::ui_selected_pass = 0;
+        frame(); frame();
         const bool render_available = source == 0;
         check(find(ui::StageDisplayName(renodx::addons::dlss5::stage_plan::Stage::RENDER)).disabled == !render_available,
-            "Home Render button follows game RR / SR / released evidence on every frame");
-        check(find("NR Lite").disabled == !render_available && !find("NR Balanced").disabled && !find("NR Max").disabled,
-            "Home Lite follows Render eligibility while Balanced and Max retain Present eligibility");
+            "NR Render button follows game RR / SR / released evidence on every frame");
+        runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW);
+        frame(); frame();
+        check(!find("Lite").disabled && !find("Balanced").disabled && !find("Max").disabled,
+            "Home offers Lite on a usable Present output even while the manual Render hook lacks evidence");
         std::vector<Item> custom_buttons;
         for (const auto& [id, item] : items) {
           if (item.label == "##custom_slot") custom_buttons.push_back(item);
@@ -82,12 +86,12 @@
         check(custom_buttons.size() == 3, "Home exposes all three custom Slot buttons");
         if (custom_buttons.size() == 3) {
           check(custom_buttons[0].disabled == !render_available && !custom_buttons[1].disabled && !custom_buttons[2].disabled,
-              "Custom Render / Present targets use the same per-frame source gate as official recipes");
+              "Custom Slots keep explicit Before SR and Present requests independent of automatic Lite");
         }
         compare();
         for (int index = 0; index < 6; ++index) {
           std::string reason;
-          check(profile::SlotDisplayAvailable(index, &reason) == (index % 3 != 0 || render_available),
+          check(profile::SlotDisplayAvailable(index, &reason) == (index != 3 || render_available),
               "Every Slot has an explicit expected capability, independent of fresh/cache agreement");
           check(profile::slot_display_cache[index].rebuilds == builds[index],
               "Game source changes refresh eligibility without rebuilding unchanged Slot payloads");
@@ -134,10 +138,14 @@
   profile::state.slots[3].template_version = profile::data::TEMPLATE_VERSION + 1;
   compare();
   profile::state.slots[3].template_version = profile::data::TEMPLATE_VERSION;
+  const auto balanced_builds = profile::slot_display_cache[1].rebuilds;
   profile::defaults_snapshot["NRIntensity"] = 0.89f;
+  profile::defaults_snapshot["NRTransferStrength"] = 0.72f;
   compare();
-  check(profile::slot_display_cache[1].settings["NRIntensity"] == 0.89f,
-      "new registered defaults invalidate cached official recipes");
+  const auto& balanced = profile::slot_display_cache[1];
+  check(balanced.rebuilds == balanced_builds + 1 && balanced.settings.at("NRTransferStrength") == 0.72f
+            && balanced.settings.at("NRIntensity") == 1.f,
+        "new registered defaults refresh inherited fields while preserving explicit recipe strength");
   profile::state.slots[4].populated = false;
   compare();
   profile::state.slots = saved_slots;

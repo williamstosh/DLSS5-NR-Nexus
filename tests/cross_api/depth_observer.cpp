@@ -113,7 +113,25 @@ void CheckRetirement() {
     observer.Hold(ticket, texture);
     Check(!texture && view.texture.references == 2, "source has an outstanding texture before Present");
   };
+  const auto draw = [&] { internal::Draw(observer.immediate, 3, 1, 0, 0); };
+  draw();
+  Check(!observer.current.draws, "no DSV draw evidence before any scene demand");
   arm();
+  observer.Record(true);
+  draw();
+  Check(observer.current.draws == 1, "armed source observes real draw events");
+  {
+    auto pending = seal();
+    PresentScope scope{&pending};
+    draw();
+    Check(observer.current.draws == 1, "intervening draw before a claim is still visible");
+  }
+  Check(!observer.Recording() && !Observer::depth_users.load(), "an unclaimed Present closes the draw interval");
+  (void)seal();
+  draw();
+  Check(!observer.current.draws, "stop collecting while inactive");
+  arm();
+  observer.Record(true);
   hold();
 #if defined(NR_NEXUS_DEV_CONTROL)
   internal::active = std::make_shared<internal::Probe>(observer.immediate, &source);
@@ -157,6 +175,7 @@ void CheckRetirement() {
         "same device and DSV remain usable by the rebuilt chain");
   Check(view.texture.references == 1, "rebuilt chain has no leaked lease");
   Retire(&source);
+  internal::recent = nullptr;
   internal::devices.erase(key);
   enabled = false;
 }
@@ -248,7 +267,7 @@ void CheckSnapshot(bool diagnostics, Change change) {
   auto cold = seal();
   Check(cold.Cleared() && !cold.Eligible() && !mock.copies, "learn a single cleared interval before capturing");
   if (change != Change::NO_DEMAND) {
-    Check(!observer.Take(&chain, cold, CaptureMock::Copy, epoch), "learning cannot publish a snapshot");
+    Check(!observer.Take(&chain, cold, CaptureMock::Copy, epoch, reverse), "learning cannot publish a snapshot");
   }
   if (change == Change::REPLACED_VIEW) {
     observer.DestroyView(dsv);
@@ -261,6 +280,16 @@ void CheckSnapshot(bool diagnostics, Change change) {
   if (change == Change::BAD_MAX) draw_vp.max_depth = 1.01f;
   if (change != Change::STALE_VIEWPORT) observer.Viewport(draw_vp);
   if (change != Change::NO_OPEN) clear(clear_value, change == Change::PARTIAL_OPEN ? 1 : 0);
+  const api::resource vs{77};
+  constexpr float FX = 1080.f / 1920.f;
+  std::array<float, 16> rows{FX, 0, 0, -FX, 0, 1, 0, 0, 0, 0, 0, .125f, 0, 0, 1, -.5f};
+  if (reverse) {
+    const api::resource_desc desc(sizeof(rows), api::memory_heap::gpu_only, api::resource_usage::constant_buffer);
+    const api::subresource_data data{rows.data()};
+    const api::buffer_range range{vs, 0, UINT64_MAX};
+    observer.camera.Init(vs, desc, &data);
+    observer.camera.Bind({{}, 1, 0, 1, api::descriptor_type::constant_buffer, &range});
+  }
   if (change == Change::OTHER_VIEW) observer.Bind(dsv + 1);
   observer.Draw(30, 1);
   if (change == Change::MIXED_RANGE) observer.Viewport({0, 0, 1920, 1080, 0, 0.9f});
@@ -289,6 +318,10 @@ void CheckSnapshot(bool diagnostics, Change change) {
   } else if (change != Change::LIVE) {
     clear(change == Change::BAD_CLOSE ? 0.f : clear_value, change == Change::PARTIAL_CLOSE ? 1 : 0);
   }
+  if (reverse) {
+    rows[3] = -2 * FX;
+    observer.camera.Update(vs, 0, UINT64_MAX, rows.data());
+  }
   if (change == Change::REWRITE || change == Change::TWO_FULL) {
     observer.Viewport(screen);
     observer.Draw(9, 1);
@@ -314,11 +347,11 @@ void CheckSnapshot(bool diagnostics, Change change) {
   if (change == Change::SHARED) sample.shared = true;
   if (change == Change::POST_SEAL) observer.Overwrite(resource);
   const bool success = change == Change::BASE || reverse || partition || change == Change::FULL_RANGE
-      || change == Change::SAME_CLEAR || change == Change::REUSE;
+      || change == Change::SAME_CLEAR || change == Change::REUSE || change == Change::BAD_CLOSE;
   const bool attempted = success || (change >= Change::REWRITE && change < Change::REUSE) || change == Change::BAD_CHAIN;
   {
     auto candidate = observer.Take(change == Change::BAD_CHAIN ? &peer : &chain, sample, CaptureMock::Copy,
-                                   change == Change::NEW_ROUTE ? epoch + 1 : epoch);
+                                   change == Change::NEW_ROUTE ? epoch + 1 : epoch, reverse);
     if (mock.copies != static_cast<unsigned int>(attempted)
         || static_cast<bool>(candidate) != (success || change == Change::LIVE)) {
       std::fprintf(stderr, "unexpected snapshot scenario=%d attempts=%u eligible=%d cleared=%d\n",
@@ -329,6 +362,10 @@ void CheckSnapshot(bool diagnostics, Change change) {
       Check(candidate.snapshot && candidate.texture.Get() == &mock.image && candidate.reversed == reverse
           && candidate.min_depth == (partition ? 0.f : vp.min_depth) && candidate.max_depth == (partition ? 1.f : vp.max_depth)
           && candidate.generation == cold.representative.birth, "snapshot carries the observed depth mapping");
+      if (reverse) {
+        Check(candidate.camera.world_to_clip[3] == (partition ? 0.0 : -FX),
+              "pre-clear camera survives a later upload and never merges incompatible depth ranges");
+      }
     }
     if (change == Change::LIVE) {
       Check(!candidate.snapshot && candidate.texture.Get() == &mock.view.texture

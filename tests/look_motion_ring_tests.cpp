@@ -85,6 +85,7 @@ int main() {
     constexpr auto srv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     auto target = gpu.Texture();
     auto source = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    auto source32 = gpu.Texture(8, 8, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_STATE_COPY_SOURCE);
     std::array<ComPtr<ID3D12Resource>, size + 1> motion;
     ComPtr<ID3D12CommandAllocator> borrowed_allocator;
     ComPtr<ID3D12GraphicsCommandList> borrowed;
@@ -94,10 +95,11 @@ int main() {
               borrowed_allocator.Get(), nullptr, IID_PPV_ARGS(&borrowed))), "borrowed list");
     submission::SetRecordingOwner(borrowed.Get(), submission::RecordingOwner::kBorrowedGame);
     for (uint32_t i = 0; i <= size; ++i) {
-      motion[i] = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT, srv_state);
+      const auto format = i == 1 ? DXGI_FORMAT_R16G16_TYPELESS : i == 2 ? DXGI_FORMAT_R32G32_TYPELESS : DXGI_FORMAT_R16G16_FLOAT;
+      motion[i] = gpu.Texture(8, 8, format, srv_state);
       if (i == size) break;
       native::Transition(borrowed.Get(), motion[i].Get(), srv_state, D3D12_RESOURCE_STATE_COPY_DEST);
-      borrowed->CopyResource(motion[i].Get(), source.Get());
+      borrowed->CopyResource(motion[i].Get(), format == DXGI_FORMAT_R32G32_TYPELESS ? source32.Get() : source.Get());
       native::Transition(borrowed.Get(), motion[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST, srv_state);
       submission::TrackUse(borrowed.Get(), motion[i].Get(), submission::UseKind::kIndependentGuide);
     }
@@ -218,6 +220,8 @@ int main() {
               "Compose does not publish when the fixture has no colour consumer");
       };
       for (uint32_t i = 0; i < size; ++i) run(0, i);
+      Check(res->motion_views[1] == motion[1].Get() && res->motion_views[2] == motion[2].Get(),
+            "Look binds both typeless XY guides through the production float SRVs");
       auto* keys = res->look_motion_slots.get();
       Check(keys != nullptr && !submission::ResourceReleasable(&(*keys)[2]), "Look tracks each actual SRV slot");
       run(1, 2);

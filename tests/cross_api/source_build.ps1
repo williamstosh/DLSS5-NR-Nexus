@@ -3,7 +3,10 @@ param(
     [Parameter(Mandatory)][ValidateSet('x86','x64')][string]$Architecture,
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "../../tmp/cross-api/fixture/$([guid]::NewGuid().ToString('N'))"),
     [string]$VulkanIncludeDirectory,
-    [switch]$LargeAddressAware
+    [switch]$LargeAddressAware,
+    [switch]$VulkanSceneFields,
+    [switch]$VulkanDepthCamera,
+    [string]$ToolRoot = (Join-Path $PSScriptRoot '../../.local/shader-tools')
 )
 
 # Compile only. The caller chooses the ReShade host and owns the executable's lifetime.
@@ -30,7 +33,39 @@ try {
     $laa = if ($Architecture -eq 'x86' -and -not $LargeAddressAware) { '/LARGEADDRESSAWARE:NO' } else { '/LARGEADDRESSAWARE' }
     # Load only the renderer under test. In particular, a GL or DX9 proxy must
     # not be loaded just because an unrelated backend is linked in this binary.
-    $arguments = @(
+    # The DX12 fixture compiles the same pixel program via D3DCompile. Embed
+    # its text here so that a staged x86 source needs no loose shader files.
+    $source = Join-Path $PSScriptRoot 'source_scene_fields.frag.slang'
+    $textHeader = Join-Path $output 'scene_fields_hlsl.inc'
+    Register-TestDisposable $output $textHeader
+    [IO.File]::WriteAllText($textHeader, 'R"SCENE(' + [IO.File]::ReadAllText($source) + ')SCENE"', [Text.Encoding]::UTF8)
+    $shaderArgs = @("/I$output")
+    # Keep the regular source fixture independent of a shader toolchain.
+    $shaders = @()
+    if ($VulkanSceneFields) {
+        $shaders += @{ name = 'scene_fields'; source = $source; stage = 'fragment' }
+    }
+    if ($VulkanDepthCamera) {
+        $shaders += @{ name = 'depth_camera'; source = Join-Path $PSScriptRoot 'source_depth_camera.vert.slang'; stage = 'vertex' }
+    }
+    foreach ($shader in $shaders) {
+        $slang = (Resolve-Path -LiteralPath (Join-Path $ToolRoot 'slangc.exe')).Path
+        $binary = Join-Path $output ($shader.name + '.spv')
+        $header = Join-Path $output ($shader.name + '_spv.inc')
+        Register-TestDisposable $output $binary
+        Register-TestDisposable $output $header
+        & $slang $shader.source -stage $shader.stage -O3 -g0 -entry main -Wno-30056 -Wno-15205 -target spirv -o $binary | Out-Host
+        if ($LASTEXITCODE) { throw "Vulkan $($shader.name) shader compilation failed." }
+        $bytes = [IO.File]::ReadAllBytes($binary)
+        if ($bytes.Length -lt 20 -or $bytes.Length % 4 -or [BitConverter]::ToUInt32($bytes, 0) -ne 0x07230203) {
+            throw 'Invalid SPIR-V for the Vulkan source.'
+        }
+        $words = [uint32[]]::new($bytes.Length / 4)
+        [Buffer]::BlockCopy($bytes, 0, $words, 0, $bytes.Length)
+        [IO.File]::WriteAllText($header, ($words -join "u,`n") + 'u', [Text.Encoding]::ASCII)
+        $shaderArgs += '/DNR_TEST_VULKAN_' + $shader.name.ToUpperInvariant()
+    }
+    $arguments = $shaderArgs + @(
         '/nologo','/std:c++20','/EHsc','/W3','/WX','/utf-8','/O2','/MT',
         "/I$VulkanIncludeDirectory", "/I$root/.local/renodx/external/reshade/include",
         (Join-Path $PSScriptRoot 'source_app.cpp'), "/Fo$obj", "/Fe$exe",

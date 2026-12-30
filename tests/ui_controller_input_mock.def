@@ -1,0 +1,4 @@
+EXPORTS
+XInputGetState=FixtureState
+XInputGetStateEx @100 NONAME
+XInputGetKeystroke=FixtureKey

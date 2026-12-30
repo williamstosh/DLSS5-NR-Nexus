@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <utility>
 
 #include "../brand.h"
 #include "output_control.hpp"
@@ -46,6 +47,20 @@ class CarrierDisplay {
   HWND Window() const noexcept { return window_; }
   bool Visible() const noexcept { return window_ && IsWindowVisible(window_); }
   bool Editing() const noexcept { return editing_; }
+  bool TakeLegacyToggle() noexcept { return std::exchange(legacy_toggle_, false); }
+
+  // The add-on's own menu request reaches the same window/focus owner as
+  // the compatibility shortcut. A closed or unrelated foreground restores
+  // click-through; an explicit open is only relevant to this visible session.
+  bool RequestEditing(bool editing) noexcept {
+    if (!window_) return false;
+    if (editing_ == editing) return true;
+    if (editing) {
+      const auto foreground = GetForegroundWindow();
+      if (!Visible() || !SourceCurrent() || (foreground != root_ && foreground != window_)) return false;
+    }
+    return SetEditing(editing);
+  }
 
   struct Target {
     LONG width = 0, height = 0;
@@ -140,8 +155,16 @@ class CarrierDisplay {
 
     if (editor_owns_focus) {
       click_deadline_ = 0;
-    } else if (editing_ && GetTickCount64() >= click_deadline_) {
-      if (!SetEditing(false)) return false;
+    } else if (editing_) {
+      const auto now = GetTickCount64();
+      if (now >= click_deadline_) {
+        if (!SetEditing(false)) return false;
+      } else if (foreground == root_ && now >= next_activation_) {
+        // The source may grant foreground permission after our first
+        // explicit request. Retry inside the existing short edit window.
+        next_activation_ = now + 200;
+        SetForegroundWindow(window_);
+      }
     }
     if (foreground == root_ || foreground == window_) {
       // ReShade can block GetAsyncKeyState while its own overlay is open.
@@ -159,6 +182,7 @@ class CarrierDisplay {
       if (toggle_) {
         toggle_ = false;
         if (!SetEditing(!editing_)) return false;
+        legacy_toggle_ = true;
       }
     } else {
       ReleaseShortcut();
@@ -192,9 +216,9 @@ class CarrierDisplay {
   DWORD source_pid_ = 0, source_thread_ = 0;
   DPI_AWARENESS_CONTEXT previous_dpi_ = nullptr;
   ATOM window_class_ = 0;
-  ULONGLONG click_deadline_ = 0;
+  ULONGLONG click_deadline_ = 0, next_activation_ = 0;
   Shortcut shortcut_ = Shortcut::IDLE;
-  bool closing_ = false, editing_ = false, home_down_ = true, toggle_ = false;
+  bool closing_ = false, editing_ = false, home_down_ = true, toggle_ = false, legacy_toggle_ = false;
 
   bool SourceCurrent() const noexcept {
     DWORD pid = 0, root_pid = 0;
@@ -218,9 +242,12 @@ class CarrierDisplay {
                       | SWP_FRAMECHANGED)) return false;
     editing_ = editing;
     if (editing_) {
-      // Windows can deny foreground activation. A click is then an explicit
-      // alternative, with a short deadline to resume normal click-through.
-      click_deadline_ = GetTickCount64() + 2000;
+      // Windows can deny foreground activation until the source permits
+      // the transfer. A click remains an alternative; return to passive
+      // output after the existing short deadline.
+      const auto now = GetTickCount64();
+      click_deadline_ = now + 2000;
+      next_activation_ = now + 200;
       if (GetForegroundWindow() == root_ && SourceCurrent()) {
         SetForegroundWindow(window_);
       }
@@ -241,6 +268,7 @@ class CarrierDisplay {
 
   bool Hide() noexcept {
     ReleaseShortcut();
+    legacy_toggle_ = false;
     if (editing_ && !SetEditing(false)) return false;
     if (!Visible()) return true;
     return SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE

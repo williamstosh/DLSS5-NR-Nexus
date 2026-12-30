@@ -24,6 +24,8 @@ function Get-BridgeImage {
         $graphics = @{
             'd3d9.dll'='D3D9'; 'd3d10.dll'='D3D10'; 'd3d10_1.dll'='D3D10'; 'd3d11.dll'='D3D11'
             'd3d12.dll'='D3D12'; 'opengl32.dll'='OpenGL'; 'vulkan-1.dll'='Vulkan'
+            'ddraw.dll'='ddraw'; 'd3dim.dll'='ddraw'; 'd3dimm.dll'='ddraw'; 'd3dim700.dll'='ddraw'
+            'd3d8.dll'='dx8'; 'glide.dll'='glide'; 'glide2x.dll'='glide'; 'glide3x.dll'='glide'
         }
         # These dependencies identify a renderer route, not an EXE's graphics API.
         if ($IncludeDxvkD3D9) { $graphics['dxvk_d3d9.dll'] = 'DXVK' }
@@ -243,7 +245,7 @@ function Assert-BridgeDgConfig([string]$Path, [string]$Renderer) {
     }
 }
 
-function Get-BridgeLegacyAdapter([string]$Directory, [int]$Bits, [string]$LegacyApi, [string]$Adapter, [string]$Renderer) {
+function Get-BridgeLegacyAdapter([string]$Directory, [int]$Bits, [string]$LegacyApi, [string]$Adapter, [string]$Renderer, [string[]]$RequiredMembers=@()) {
     $eight = $LegacyApi -in 'dx8','dx8.1'
     $names = switch ($Adapter) {
         'd3d8to9' {
@@ -276,6 +278,21 @@ function Get-BridgeLegacyAdapter([string]$Directory, [int]$Bits, [string]$Legacy
         }
         default { throw 'Unknown graphics adapter.' }
     }
+    if ($RequiredMembers.Count) {
+        $allowed = if ($LegacyApi -in 'glide','glide2','glide3' -and $Adapter -eq 'dgVoodoo') {
+            @('glide.dll','glide2x.dll','glide3x.dll')
+        } elseif ($LegacyApi -eq 'ddraw' -and $Adapter -eq 'dgVoodoo') { @('ddraw.dll','d3dimm.dll') }
+        else { @($names | Where-Object { $_ -like '*.dll' }) }
+        foreach ($member in $RequiredMembers) {
+            if ($member -notin $allowed) { throw "Unexpected graphics adapter member $member." }
+        }
+        $required = @($names | Where-Object { $_ -like '*.dll' })
+        foreach ($member in $required) {
+            if ($member -notin $RequiredMembers) { throw "Missing required graphics adapter member $member." }
+        }
+        $names = @($RequiredMembers | Sort-Object -Unique)
+        if ($Adapter -eq 'dgVoodoo') { $names += 'dgVoodoo.conf' }
+    }
     $expected = Get-BridgeLegacyHashes $Adapter $Bits
     $hashes = @{}
     foreach ($name in $names) {
@@ -288,6 +305,328 @@ function Get-BridgeLegacyAdapter([string]$Directory, [int]$Bits, [string]$Legacy
         if ($hashes[$name] -ine $expected[$name]) { throw "Unrecognized $Adapter release or changed DLL. $name" }
     }
     return [pscustomobject]@{api=$LegacyApi;adapter=$Adapter;renderer=$Renderer;bits=$Bits;hashes=$hashes}
+}
+
+
+# Shared route and immutable release facts, synced against RHI f74e9233.
+# Keep DLL member fingerprints in Get-BridgeLegacyHashes.
+function Get-BridgeConverterAsset([string]$Adapter) {
+    switch ($Adapter) {
+        'dgVoodoo' {
+            [pscustomobject]@{
+                name='dgVoodoo2_87_8.zip'; version='2.87.8'; format='zip'
+                url='https://github.com/dege-diosg/dgVoodoo2/releases/download/v2.87.8/dgVoodoo2_87_8.zip'
+                sha256='8F711A0CADD8D9B74A5092C2CC2805A07C5ACE9940D5ACD5E2EAF8007C979B9F'; bytes=9492099
+            }
+        }
+        'DXVK' {
+            [pscustomobject]@{
+                name='dxvk-3.2.1.tar.gz'; version='3.2.1'; format='tar.gz'
+                url='https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz'
+                sha256='18798917339C189A6B310F7F72A52FB85BBFFC3B2C947B7934B5D271E522405C'; bytes=18671440
+            }
+        }
+        'd3d8to9' {
+            [pscustomobject]@{
+                name='d3d8.dll'; version='1.17.0'; format='dll'
+                url='https://github.com/crosire/d3d8to9/releases/download/v1.17.0/d3d8.dll'
+                sha256='900B33CD1CCA7B0EEFBC5915C3A7C5561946D5E087A5825263A8990E4F3CD706'; bytes=124928
+            }
+        }
+        default { throw "Unknown graphics adapter $Adapter." }
+    }
+}
+
+function Get-BridgeConverterRoutes {
+    # Order is the default recommendation order. Existing verified inputs win.
+    @(
+        @{id='dgvoodoo-dx11'; original=@('ddraw','dx8'); renderer='D3D11'; adapter='dgVoodoo'; bits=@(32)}
+        @{id='dgvoodoo-glide-dx11'; original=@('glide'); renderer='D3D11'; adapter='dgVoodoo'; bits=@(32,64)}
+        @{id='d3d8to9'; original=@('dx8'); renderer='D3D9'; adapter='d3d8to9'; bits=@(32)}
+        @{id='dxvk-dx8'; original=@('dx8'); renderer='Vulkan'; adapter='DXVK'; bits=@(32,64)}
+        @{id='dgvoodoo-dx12'; original=@('ddraw','dx8'); renderer='D3D12'; adapter='dgVoodoo'; bits=@(32)}
+        @{id='dgvoodoo-glide-dx12'; original=@('glide'); renderer='D3D12'; adapter='dgVoodoo'; bits=@(32,64)}
+        @{id='dgvoodoo-dx9-dx11'; original=@('D3D9'); renderer='D3D11'; adapter='dgVoodoo'; bits=@(32,64)}
+        @{id='dgvoodoo-dx9-dx12'; original=@('D3D9'); renderer='D3D12'; adapter='dgVoodoo'; bits=@(32,64)}
+    ) | ForEach-Object { [pscustomobject]$_ }
+}
+
+function Get-BridgeRouteMembers([string]$LegacyApi, [string]$Adapter, [int]$Bits, [string]$Renderer,
+                                [string[]]$GlideDlls=@()) {
+    $eight = $LegacyApi -in 'dx8','dx8.1'
+    $names = switch ($Adapter) {
+        'd3d8to9' {
+            if (!$eight -or $Renderer -ne 'D3D9') { throw 'd3d8to9 requires DX8/8.1 to D3D9.' }
+            'd3d8.dll'
+        }
+        'DXVK' {
+            if ((!$eight -and $LegacyApi -ne 'dx9') -or $Renderer -ne 'Vulkan') {
+                throw 'DXVK requires DX8/8.1 or DX9 to Vulkan.'
+            }
+            if ($eight) { 'd3d8.dll' }
+            'd3d9.dll'
+        }
+        'dgVoodoo' {
+            if ($Renderer -notin 'D3D11','D3D12') { throw 'dgVoodoo requires D3D11 or D3D12 output.' }
+            switch ($LegacyApi) {
+                { $_ -in 'ddraw','dx2','dx3','dx5','dx6','dx7' } { 'ddraw.dll'; 'd3dimm.dll' }
+                { $_ -in 'dx8','dx8.1' } { 'd3d8.dll' }
+                'dx9' { 'd3d9.dll' }
+                { $_ -in 'glide','glide2','glide3' } {
+                    if ($GlideDlls.Count) {
+                        foreach ($name in ($GlideDlls | Sort-Object -Unique)) {
+                            if ($name -notin 'glide.dll','glide2x.dll','glide3x.dll') {
+                                throw "Invalid Glide ABI: $name"
+                            }
+                            $name.ToLowerInvariant()
+                        }
+                    } else {
+                        switch ($LegacyApi) {
+                            'glide' {'glide.dll'}
+                            'glide2' {'glide2x.dll'}
+                            'glide3' {'glide3x.dll'}
+                        }
+                    }
+                }
+                default { throw 'Unknown dgVoodoo source.' }
+            }
+        }
+        default { throw 'Unknown graphics adapter.' }
+    }
+    $expected = Get-BridgeLegacyHashes $Adapter $Bits
+    foreach ($name in $names) {
+        if (!$expected.ContainsKey($name)) { throw "No supported $Bits-bit $Adapter $name." }
+        $name
+    }
+}
+
+function Get-BridgeConverterMembers([string]$Adapter, [int]$Bits, [string[]]$Names) {
+    $expected = Get-BridgeLegacyHashes $Adapter $Bits
+    foreach ($name in $Names) {
+        if (!$expected.ContainsKey($name)) { throw "No supported $Bits-bit $Adapter $name." }
+        $entry = switch ($Adapter) {
+            'dgVoodoo' {
+                $arch = if ($Bits -eq 32) { 'x86' } else { 'x64' }
+                $prefix = if ($name -like 'glide*.dll') { '3Dfx' } else { 'MS' }
+                $leaf = switch ($name) {
+                    'ddraw.dll' {'DDraw.dll'}
+                    'd3dimm.dll' {'D3DImm.dll'}
+                    'd3d8.dll' {'D3D8.dll'}
+                    'd3d9.dll' {'D3D9.dll'}
+                    'glide.dll' {'Glide.dll'}
+                    'glide2x.dll' {'Glide2x.dll'}
+                    'glide3x.dll' {'Glide3x.dll'}
+                }
+                "$prefix/$arch/$leaf"
+            }
+            'DXVK' {
+                $arch = if ($Bits -eq 32) { 'x32' } else { 'x64' }
+                "dxvk-3.2.1/$arch/$name"
+            }
+            'd3d8to9' { $name }
+        }
+        [pscustomobject]@{name=$name; entry=$entry; sha256=$expected[$name]}
+    }
+}
+
+function Get-BridgeDgConfigText([string]$Renderer, [string]$FullscreenMode='Follow') {
+    $api = switch ($Renderer) {
+        'D3D11' { 'd3d11_fl11_0' }
+        'D3D12' { 'd3d12_fl11_0' }
+        default { throw "Unexpected dgVoodoo output: $Renderer" }
+    }
+    if ($FullscreenMode -notin 'Follow','Borderless','Auto') { throw "Unexpected fullscreen mode: $FullscreenMode" }
+    $lines = @('[General]',"OutputAPI = $api")
+    if ($FullscreenMode -eq 'Borderless') {
+        $lines += @('FullScreenMode = false','ScalingMode = stretched_ar','','[GeneralExt]',
+            'WindowedAttributes = borderless,fullscreensize','FullscreenAttributes = fake')
+    }
+    $lines += @('','[Glide]','3DfxWatermark = false','','[DirectX]','DisableAndPassThru = false','dgVoodooWatermark = false')
+    if ($FullscreenMode -eq 'Borderless') { $lines += 'AppControlledScreenMode = false' }
+    return ($lines + '') -join [Environment]::NewLine
+}
+
+function Get-BridgeAutomaticPlan($Directory, $Image, [string]$Api='Auto', [string]$LegacyApi='',
+                                 [string]$Adapter='', [hashtable]$Unresolved=@{}, [string]$GraphicsRoute='') {
+    # The caller has already augmented Image.candidates with verified Source modules.
+    $bits = $Image.bits
+    $candidates = @($Image.candidates)
+    $result = [pscustomobject]@{
+        action='needs-choice'; renderer=$null; legacy=$null; route=$null; original=$null; candidates=$candidates
+        routes=@(); startup=$null; source='PE imports or verified renderer module (static hint)'
+        message=$null; asset=$null; members=@(); configName=$null; bits=$bits
+    }
+    if ($bits -notin 32,64) {
+        $result.action='unsupported'; $result.message="No supported $bits-bit Bridge."
+        return $result
+    }
+    # Manual overrides retain their existing semantics: the three-part route
+    # borrows a verified installed adapter, while -Api selects a renderer.
+    if ($LegacyApi -or $Adapter) {
+        if (!$LegacyApi -or !$Adapter -or $Api -eq 'Auto') {
+            $result.message='Specify -LegacyApi, -Adapter and the output -Api together.'
+            return $result
+        }
+        try {
+            $result.legacy = Get-BridgeLegacyAdapter $Directory $bits $LegacyApi $Adapter $Api
+        } catch {
+            $result.action='conflict'; $result.message=$_.Exception.Message
+            return $result
+        }
+        $result.original = $LegacyApi
+        $result.source='Explicit installed graphics adapter'
+        $result.action='reuse'; $result.renderer=$Api
+        $result.startup=if ($Api -eq 'Vulkan') {'LaunchVulkan'} else {'Normal'}
+        $result.asset=Get-BridgeConverterAsset $Adapter
+        return $result
+    }
+    if ($Api -ne 'Auto' -and !$GraphicsRoute) {
+        $result.original=$Api; $result.renderer=$Api; $result.action='direct'; $result.route='native'
+        $result.source='Explicit API selection'; $result.startup=if ($Api -eq 'Vulkan') {'LaunchVulkan'} else {'Normal'}
+        return $result
+    }
+    if ($candidates.Count -ne 1 -or $Unresolved.ContainsKey($candidates[0])) {
+        $result.message='No unique renderer. Specify the game renderer with -Api, select the actual game executable, or use the explicit adapter route for an existing conversion.'
+        return $result
+    }
+    $original = $candidates[0]
+    $result.original=$original
+    $native = $original -in 'D3D9','D3D10','D3D11','D3D12','Vulkan','OpenGL'
+    $routes = @(Get-BridgeConverterRoutes | Where-Object { $original -in $_.original -and $bits -in $_.bits })
+    $result.routes=@($routes | ForEach-Object id)
+    if ($GraphicsRoute -and $GraphicsRoute -notin $result.routes) {
+        $result.action='unsupported'; $result.message="The requested route '$GraphicsRoute' is not supported for $bits-bit $original."
+        return $result
+    }
+
+    $legacyName = switch ($original) {
+        'D3D9' { 'dx9' }
+        'glide' {
+            $glideNames = @($Image.imports | Where-Object { $_.api -eq 'glide' } | ForEach-Object { $_.dll.ToLowerInvariant() } | Sort-Object -Unique)
+            if ($glideNames.Count) {
+                switch ($glideNames[0]) { 'glide.dll' {'glide'}; 'glide2x.dll' {'glide2'}; 'glide3x.dll' {'glide3'} }
+            }
+        }
+        default { $original }
+    }
+    if ($original -eq 'glide' -and !$legacyName) {
+        $result.message='Glide ABI is not known. Select the executable with a Glide import or the explicit adapter route.'
+        return $result
+    }
+    if ($native -and !$routes.Count -and !$GraphicsRoute) {
+        $result.renderer=$original; $result.route='native'; $result.action='direct'
+        $result.startup=if ($bits -eq 64 -and $original -in 'D3D11','D3D12','Vulkan') {'Standard'}
+            elseif ($original -eq 'Vulkan') {'LaunchVulkan'} else {'Normal'}
+        return $result
+    }
+    if (!$routes.Count) {
+        $result.action='unsupported'; $result.message="No supported converter for $bits-bit $original."
+        return $result
+    }
+
+    # Existing route candidates must have complete, verified members. A d3d9.dll
+    # can be a ReShade host for d3d8to9 and is not by itself proof of a DXVK pair.
+    # A DX9 game with an unrecognized local d3d9.dll still uses the existing
+    # native-host validation; we never infer a legacy adapter from its name.
+    $observed = @{}
+    $present = @{}
+    $probeNames = @($routes | ForEach-Object {
+        $glides = if ($original -eq 'glide') { $glideNames } else { @() }
+        Get-BridgeRouteMembers $legacyName $_.adapter $bits $_.renderer $glides
+        if ($_.adapter -eq 'dgVoodoo') { 'dgVoodoo.conf' }
+    } | Sort-Object -Unique)
+    foreach ($name in $probeNames) {
+        $path = Get-NexusFullPath (Join-Path $Directory $name)
+        if (Test-Path -LiteralPath $path) { $present[$name]=$true; $observed[$name]=Get-NexusHash $path }
+    }
+    $matches = @()
+    $problems = @()
+    $recognizedAdapters = @{}
+    # Preserve the historical verified DX9 -> DXVK input, but do not offer
+    # an unsupported new installation route for the single DX9 DLL.
+    if ($original -eq 'D3D9' -and $observed.ContainsKey('d3d9.dll') -and
+        $observed['d3d9.dll'] -ieq (Get-BridgeLegacyHashes DXVK $bits)['d3d9.dll']) {
+        try {
+            $recognizedAdapters['DXVK']=$true
+            $verified = Get-BridgeLegacyAdapter $Directory $bits dx9 DXVK Vulkan
+            $matches += [pscustomobject]@{
+                route=[pscustomobject]@{id='dxvk-dx9-existing';adapter='DXVK';renderer='Vulkan'}
+                legacy=$verified
+            }
+        } catch { $problems += $_.Exception.Message }
+    }
+    foreach ($r in $routes) {
+        $glides = if ($original -eq 'glide') { $glideNames } else { @() }
+        $names = @(Get-BridgeRouteMembers $legacyName $r.adapter $bits $r.renderer $glides)
+        $expected = Get-BridgeLegacyHashes $r.adapter $bits
+        # Distinguish alternatives by actual converter hashes, not merely names.
+        $recognized = @($names | Where-Object { $observed.ContainsKey($_) -and $observed[$_] -ieq $expected[$_] })
+        if (!$recognized.Count) { continue }
+        $recognizedAdapters[$r.adapter]=$true
+        try {
+            $verified = Get-BridgeLegacyAdapter $Directory $bits $legacyName $r.adapter $r.renderer $names
+            $matches += [pscustomobject]@{route=$r; legacy=$verified}
+        } catch {
+            $problems += $_.Exception.Message
+        }
+    }
+    if ($matches.Count -gt 0 -and $recognizedAdapters.Count -gt 1) {
+        $result.action='conflict'; $result.message='Multiple graphics adapters are present, including incomplete alternative routes. Remove incompatible converter files before proceeding.'
+        return $result
+    }
+    if ($matches.Count -gt 1) {
+        $result.action='conflict'; $result.message='Multiple existing graphics routes match. Remove the conflicting converter before proceeding.'
+        return $result
+    }
+    if ($matches.Count) {
+        $chosen=$matches[0].route
+        if ($GraphicsRoute -and $chosen.id -ne $GraphicsRoute) {
+            $result.action='conflict'; $result.message="Existing verified route '$($chosen.id)' differs from '$GraphicsRoute'. Remove the existing converter before changing routes."
+            return $result
+        }
+        # Also protect a partially installed alternative that would collide
+        # with the verified route's ReShade proxy or convert from the wrong ABI.
+        if ($original -eq 'dx8' -and $chosen.adapter -eq 'd3d8to9' -and
+            $present.ContainsKey('d3d9.dll') -and
+            $observed['d3d9.dll'] -in (Get-BridgeLegacyHashes DXVK $bits)['d3d9.dll'],(Get-BridgeLegacyHashes dgVoodoo $bits)['d3d9.dll']) {
+            $result.action='conflict'; $result.message='Existing d3d8to9 and an incompatible D3D9 graphics converter both present.'
+            return $result
+        }
+        if ($chosen.adapter -ne 'dgVoodoo' -and $present.ContainsKey('dgVoodoo.conf')) {
+            $result.action='conflict'; $result.message='Conflicting dgVoodoo configuration present beside another converter.'
+            return $result
+        }
+        $result.action='reuse'; $result.legacy=$matches[0].legacy
+        $result.route=$chosen.id; $result.renderer=$chosen.renderer; $result.asset=Get-BridgeConverterAsset $chosen.adapter
+        $result.configName=if ($chosen.adapter -eq 'dgVoodoo') {'dgVoodoo.conf'}
+        $result.startup=if ($chosen.renderer -eq 'Vulkan') {'LaunchVulkan'} else {'Normal'}
+        return $result
+    }
+
+    if ($native -and !$GraphicsRoute) {
+        if (!$problems.Count) {
+            $result.action='direct'; $result.route='native'; $result.renderer=$original; $result.startup='Normal'
+            return $result
+        }
+    }
+    if ($present.Count) {
+        $result.action='conflict'
+        $detail = if ($problems.Count) { $problems -join '; ' } else { 'Existing converter-adjacent files: ' + (@($present.Keys | Sort-Object) -join ', ') }
+        $result.message="Cannot verify a complete supported converter. $detail. Remove or repair existing files before installing a different route."
+        return $result
+    }
+    $chosen = if ($GraphicsRoute) { $routes | Where-Object id -eq $GraphicsRoute } else { $routes[0] }
+    $glides = if ($original -eq 'glide') { $glideNames } else { @() }
+    $names = @(Get-BridgeRouteMembers $legacyName $chosen.adapter $bits $chosen.renderer $glides)
+    $result.members=@(Get-BridgeConverterMembers $chosen.adapter $bits $names)
+    $hashes=@{}
+    foreach ($member in $result.members) { $hashes[$member.name]=$member.sha256 }
+    $result.legacy=[pscustomobject]@{api=$legacyName; adapter=$chosen.adapter; renderer=$chosen.renderer; bits=$bits; hashes=$hashes}
+    $result.action='install'; $result.route=$chosen.id; $result.renderer=$chosen.renderer
+    $result.asset=Get-BridgeConverterAsset $chosen.adapter
+    $result.configName=if ($chosen.adapter -eq 'dgVoodoo') {'dgVoodoo.conf'}
+    $result.startup=if ($chosen.renderer -eq 'Vulkan') {'LaunchVulkan'} else {'Normal'}
+    return $result
 }
 
 function Assert-BridgeRelativePath([string]$Relative) {
@@ -348,6 +687,60 @@ function Read-BridgeRhiOwnership([string]$Directory, [switch]$IncludeBin, [switc
         if (!$method) { $method = $child.method }
     }
     return [pscustomobject]@{records=$records;claims=$claims;method=$method}
+}
+
+function Get-BridgeRhiMarker([string]$Directory, [bool]$Converted) {
+    # The RHI bridge can have a valid receipt even if its shared manifest is lost.
+    $markers = @('.rhi-nexus-bridge-pending.json','NR-Nexus-Carrier/rhi-bridge-install.json','NR-Nexus-Carrier/NR-Nexus/rhi-nr-nexus.txt')
+    if ($Converted) {
+        $markers += 'rhi_install.txt','.rhi-legacy-graphics.json','.rhi-legacy-graphics.pending','RDXC_VULKAN_FOOTPRINT'
+    }
+    foreach ($name in $markers) {
+        if (Test-Path -LiteralPath (Join-Path $Directory $name)) { return $name }
+    }
+}
+
+function Read-BridgeGraphicsLinks([string]$Directory, $Ownership, [string]$ActionName='Inspect') {
+    $path = Get-NexusFullPath (Join-Path $Directory '.rhi-graphics-dependencies.json')
+    $hash = Get-NexusHash $path
+    $links = @()
+    if ($hash) {
+        $links = @(Get-Content -Raw -LiteralPath $path | ConvertFrom-Json)
+        foreach ($link in $links) {
+            if (!$link.Plugin -or $link.Executable -ne [IO.Path]::GetFileName($link.Executable) -or
+                $link.Bits -notin 32,64 -or $link.Route -notin 'dgvoodoo-dx11','dgvoodoo-glide-dx11','d3d8to9','dxvk-dx8',
+                    'dgvoodoo-dx12','dgvoodoo-glide-dx12','dgvoodoo-dx9-dx11','dgvoodoo-dx9-dx12' -or
+                $link.Pending -isnot [bool]) { throw 'Invalid RHI graphics dependency link.' }
+            if ($link.Pending) {
+                if ($ActionName -ne 'Inspect') { throw 'RHI owns a pending graphics dependency operation. Finish recovery in RHI.' }
+                $Ownership.method = 'RHI pending graphics dependency operation'
+            }
+            if ($link.Plugin -eq 'NrNexus') { $Ownership.method = 'NrNexus' }
+            if ($link.PSObject.Properties['Files'] -and $link.Files) {
+                foreach ($file in $link.Files.PSObject.Properties) {
+                    $relative = $file.Name.Replace('\','/')
+                    Assert-BridgeRelativePath $relative
+                    if ($file.Value -notmatch '^[0-9a-f]{64}$') { throw 'Invalid RHI graphics dependency hash.' }
+                    $Ownership.claims[$relative] = $true
+                }
+            }
+        }
+    } elseif ([IO.Directory]::Exists($path)) { throw 'Expected an RHI graphics dependency file.' }
+    $Ownership.records += [pscustomobject]@{path=$path;hash=$hash}
+    foreach ($name in '.rhi-legacy-graphics.json','.rhi-legacy-graphics.pending','RDXC_VULKAN_FOOTPRINT') {
+        $receipt = Get-NexusFullPath (Join-Path $Directory $name)
+        if ([IO.Directory]::Exists($receipt)) {
+            if ($ActionName -ne 'Inspect') { throw "RHI owns a graphics installation. $name" }
+            $Ownership.method = $name
+        }
+        $receiptHash = Get-NexusHash $receipt
+        if ($receiptHash -and $name -eq '.rhi-legacy-graphics.pending') {
+            if ($ActionName -ne 'Inspect') { throw 'RHI owns a pending graphics installation.' }
+            $Ownership.method = $name
+        }
+        $Ownership.records += [pscustomobject]@{path=$receipt;hash=$receiptHash}
+    }
+    return ,$links
 }
 
 function Test-BridgeRhiClaim($Ownership, [string]$Relative) {
@@ -605,7 +998,7 @@ function Get-BridgePayload([string]$Root, [string]$RhiStage, [string]$RhiRuntime
                 throw "Missing or mismatched package file $relative ($origin)"
             }
             if ($relative -match '\.(dll|exe|addon32|addon64)$') {
-                $expectedBits = if ($bridge) { Get-BridgeComponentBits $relative } else { 64 }
+                $expectedBits = Get-BridgeComponentBits $relative
                 $image = Get-BridgeImage $source -Dll:($relative -notlike '*.exe')
                 if ($image.bits -ne $expectedBits) { throw "Expected $expectedBits-bit image in $relative" }
             }

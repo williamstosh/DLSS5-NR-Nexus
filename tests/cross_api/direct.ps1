@@ -6,6 +6,19 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "../../tmp/cross-api/pipeline/direct-$([guid]::NewGuid().ToString('N'))"),
     [string]$ReShadeBridgeDirectory = 'stock',
     [switch]$NoVulkanWSI,
+    [switch]$ExplicitBufferSize,
+    [switch]$SceneFields,
+    [ValidateRange(1,1000000)][int]$SceneCutAt,
+    [switch]$EmbeddedFsr2,
+    [ValidateSet('Unknown','Forward','Reversed')][string]$Fsr2DepthDirection,
+    [switch]$Fsr2Faults,
+    # Timed thirds: FSR2, spatial-only with the same sharpening PSO and UAV,
+    # then FSR2 with a fresh output allocation. See capture.json/fsr2_samples.
+    [switch]$Fsr2SourceSwitch,
+    [switch]$Fsr2Snorm,
+    [switch]$Fsr2Typeless,
+    [switch]$Fsr2Rgba,
+    [switch]$ExpectFsr2Replacement,
     [switch]$DevControl,
     [switch]$StageOnly,
     [ValidateSet('Follow','Borderless')][string]$FullscreenMode = 'Follow',
@@ -85,8 +98,28 @@ if ($FullscreenMode -eq 'Borderless' -and $Api -ne 'vk') { $ModeProbe = $true }
 $displayPlan = Get-PipelineDisplayPlan
 $arguments = @('--api',$Api,'--width',$Width,'--height',$Height,'--seconds',$Seconds,'--fps',$Fps,'--csv','source.csv')
 $arguments += $displayPlan.arguments
+if ($SceneFields) { $arguments += '--scene-fields' }
+if ($ExplicitBufferSize) {
+    if ($Api -ne 'dx12' -or $ResizeAt) { throw 'Explicit buffer size uses fixed DX12 dimensions.' }
+    $arguments += @('--client-width', $Width, '--client-height', $Height)
+}
 if ($Vendor) { $arguments += @('--vendor',$Vendor.ToLowerInvariant()) }
 if ($VSync) { $arguments += @('--vsync',$VSync.ToLowerInvariant()) }
+if (($Fsr2Faults -or $Fsr2SourceSwitch -or $ExpectFsr2Replacement -or $Fsr2Snorm) -and !$EmbeddedFsr2) {
+    throw 'Use -EmbeddedFsr2 for FSR2 checks.'
+}
+if (($Fsr2Typeless -or $Fsr2Rgba) -and !$Fsr2Snorm) { throw 'Use -Fsr2Snorm for signed vector layout variants.' }
+if ($EmbeddedFsr2) {
+    if (!$Signal) { $Signal = 'scrgb' }
+    if ($Api -ne 'dx12' -or $Signal -notin 'scrgb','sdr8') { throw 'Embedded FSR2 uses DX12 scRGB or SDR8.' }
+    $arguments += $(if ($Fsr2Faults) { '--fsr2-faults' } else { '--embedded-fsr2' })
+    if ($Fsr2SourceSwitch) { $arguments += '--fsr2-source-switch' }
+    if ($Fsr2Snorm) {
+        $motionLayout = if ($Fsr2Rgba) { 'rgba' } else { 'rg' }
+        if ($Fsr2Typeless) { $motionLayout += '-typeless' }
+        $arguments += @('--fsr2-snorm',$motionLayout)
+    }
+}
 if ($Signal) { $arguments += @('--signal',$Signal.ToLowerInvariant()) }
 if ($MetadataChangeAt) { $arguments += @('--metadata-change-at',$MetadataChangeAt) }
 if ($MetadataClearAt) { $arguments += @('--metadata-clear-at',$MetadataClearAt) }
@@ -157,12 +190,7 @@ if ($Api -eq 'vk') {
 # source executable. No bridge add-on or Carrier is staged or launched.
 $runtime = [ordered]@{}
 $prefix = 'NR-Nexus-Carrier/'
-foreach ($item in Get-ChildItem -LiteralPath (Join-Path $build 'NR-Nexus') -File -Recurse) {
-    if ($item.Extension -notin '.dll','.exe','.dxil','.fatbin','.onnx','.bin','.dat','.json') { continue }
-    $relative = [IO.Path]::GetRelativePath($build,$item.FullName).Replace('\','/')
-    $runtime[$prefix + $relative] = $item.FullName
-}
-Add-BridgeRuntimeInputs $runtime
+Add-BridgeRuntimeInputs $runtime -Build $build
 foreach ($entry in $runtime.GetEnumerator()) { $paths[$entry.Key.Substring($prefix.Length)] = $entry.Value }
 $nr = 'NR-Nexus/nvngx_dlssnr.dll'
 if (!$paths.Contains($nr) -and $env:NR_NEXUS_NGX_RUNTIME_DIR) {
@@ -209,6 +237,8 @@ try {
     $request = [ordered]@{ architecture='x64'; route='direct'; arguments=$arguments; configuration=$config; dev=[bool]$DevControl;
         fullscreen_mode=$FullscreenMode; stage_only=[bool]$StageOnly; warmup_frames=$WarmupFrames; capture_seconds=$CaptureSeconds;
         hosts=@{x64=$hostRecord}; source_ini_sha256=(Get-FileHash -LiteralPath $ini).Hash }
+    if ($SceneFields) { $request.scene_fields = Get-PipelineSceneName $Api }
+    if ($EmbeddedFsr2) { $request.expect_fsr2_replacement = [bool]$ExpectFsr2Replacement }
     if ($wsi) { $request.vulkan_wsi = $wsi }
     if ($NoVulkanWSI) { $request.no_vulkan_wsi = $true }
     if ($VfgTrace) { $request.vfg_trace = $true }
@@ -287,6 +317,45 @@ try {
     if ($first.event -cne 'started' -or $first.pid -ne $foreground.pid -or $first.hwnd -ne $foreground.hwnd -or
         $first.bits -ne 64 -or $first.api -cne $Api -or $first.hidden -or $last.event -cne 'finished' -or
         $last.api -cne $Api -or $last.quit -or $last.frames -lt 2) { throw 'Inconsistent direct fixture identity or lifetime.' }
+    if ($SceneFields) { Assert-PipelineSceneFields $events $Api -CutAt $SceneCutAt }
+    if ($EmbeddedFsr2) {
+        Assert-PipelineFsr2Probes $events $SceneCutAt $Fsr2DepthDirection
+        $outputDxgi = if ($Signal -eq 'sdr8') { 28 } else { 10 } # RGBA8_UNORM or RGBA16_FLOAT
+        if (!$first.embedded_fsr2 -or $first.fsr2_output_dxgi -ne $outputDxgi -or
+            [bool]$first.fsr2_faults -ne $Fsr2Faults.IsPresent -or
+            $last.fsr2_frames -ne $last.frames -or ($last.fsr2_original + $last.fsr2_changed) -ne $last.frames) {
+            throw 'Missing embedded FSR2 output or binding samples.'
+        }
+        if ($Fsr2Snorm -and ($first.fsr2_snorm -cne $motionLayout -or $last.fsr2_snorm_frames -ne $last.frames)) {
+            throw 'Missing the selected FSR2 signed motion layout or per-frame foreground probe.'
+        }
+        if ($Fsr2Faults -and (!$last.fsr2_wrong_groups -or !$last.fsr2_wrong_constants -or !$last.fsr2_resumed)) {
+            throw 'Missing FSR2 fault or resumption frames. Allow at least 48 frames.'
+        }
+        if ($Fsr2SourceSwitch) {
+            $segments = @($events | Where-Object event -CEQ 'fsr2_segment')
+            if (!$first.fsr2_source_switch -or $segments.Count -ne 3 -or
+                ($segments.source -join ',') -cne 'fsr2,spatial,fsr2_restored' -or
+                ($segments.output_allocation -join ',') -ne '1,1,2' -or
+                ($segments | Measure-Object frames -Sum).Sum -ne $last.frames -or
+                ($segments | Measure-Object changed -Sum).Sum -ne $last.fsr2_changed -or
+                $segments[1].changed -or
+                ($ExpectFsr2Replacement -and (!$segments[0].changed -or !$segments[2].changed))) {
+                throw 'Unexpected FSR2 sources, output allocation, spatial overwrite or missing replacement.'
+            }
+            foreach ($segment in $segments) {
+                if (!$segment.frames -or $segment.original + $segment.changed -ne $segment.frames -or
+                    !$segment.begin_qpc -or $segment.end_qpc -le $segment.begin_qpc) {
+                    throw 'Missing a completed FSR2 source segment.'
+                }
+            }
+        }
+        if ($ExpectFsr2Replacement) {
+            if (!$last.fsr2_changed -or ($Fsr2Faults -and !$last.fsr2_resumed_changed)) {
+                throw 'The expected FSR2 replacement or its recovery did not reach the back buffer.'
+            }
+        } elseif ($last.fsr2_changed) { throw 'The original FSR2 output was unexpectedly replaced.' }
+    }
     $display = (Get-Content -LiteralPath $analysis -Raw | ConvertFrom-Json).display
     if ($official -and $FullscreenMode -eq 'Borderless' -and !$NoVulkanWSI) {
         if (!$display.covered -or !$display.focused -or !$display.coordinates) {
@@ -309,6 +378,15 @@ try {
             !$captured.presentmon.chain -or !$captured.presentmon.displayed -or
             ($captured.end_qpc - $captured.start_qpc) -ne ($first.qpc_frequency * $CaptureSeconds)) {
             throw 'Missing verified physical chain for the direct fixture.'
+        }
+        if ($Fsr2SourceSwitch -and $DevControl) {
+            foreach ($segment in $segments) {
+                $samples = @($captured.fsr2_samples | Where-Object source -CEQ $segment.source)
+                if ($samples.Count -ne 2 -or $samples[0].begin_qpc -lt $segment.begin_qpc -or
+                    $samples[1].end_qpc -gt $segment.end_qpc -or $samples[0].end_qpc -ge $samples[1].begin_qpc) {
+                    throw "Missing in-segment DEV evidence for $($segment.source). Check warmup and -Seconds."
+                }
+            }
         }
         if ($VfgTrace -and (!$captured.vfg_trace.verified -or
             $captured.vfg_trace.chain -ne $captured.presentmon.chain -or

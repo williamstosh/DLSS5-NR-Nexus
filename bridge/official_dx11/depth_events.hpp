@@ -4,7 +4,11 @@
 #include <windows.h>
 #include <d3d11_4.h>
 #include <wrl/client.h>
+#if __has_include(<include/reshade_api_device.hpp>)
+#include <include/reshade_api_device.hpp>
+#else
 #include <reshade_api_device.hpp>
+#endif
 
 #include <array>
 #include <atomic>
@@ -23,7 +27,7 @@ namespace renodx::addons::dlss5::bridge::official_dx11 {
 
 using Queue = reshade::api::command_queue;
 // A borrowed resource for a discard, or nullptr for an unknown context state.
-using OnInvalidate = void (*)(Queue*, ID3D11Resource*) noexcept;
+using OnInvalidate = void (*)(Queue*, ID3D11Resource*, ID3D11View*) noexcept;
 
 namespace detail {
 using Microsoft::WRL::ComPtr;
@@ -170,13 +174,13 @@ struct Call {
   void Invalidate(ID3D11Resource* resource, ID3D11View* view = nullptr) const noexcept {
     if (!binding) return;
     // No registry locks across a game COM call or an observer callback.
-    // A partial discard invalidates the whole depth image as an SR guide.
+    // The view identifies which slice can still be saved before discard.
     ComPtr<ID3D11Resource> held;
     if (view) {
       view->GetResource(&held);
       if (!binding->Attached(true)) return;  // A view can re-enter Detach.
     }
-    if (const auto notify = binding->notify.load()) notify(binding->queue, view ? held.Get() : resource);
+    if (const auto notify = binding->notify.load()) notify(binding->queue, view ? held.Get() : resource, view);
   }
 };
 

@@ -8,12 +8,36 @@
 #include <dxgi1_4.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
 #include "temporal_depth_policy.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend {
+
+// The application and companion must agree before a supplied depth
+// texture can displace the plane or invalidate an independent motion field.
+namespace dx12 {
+inline DXGI_FORMAT NativeDepthSrvFormat(const D3D12_RESOURCE_DESC& depth) {
+  if (depth.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || depth.DepthOrArraySize != 1
+      || depth.SampleDesc.Count != 1 || (depth.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+    return DXGI_FORMAT_UNKNOWN;
+  }
+  switch (depth.Format) {
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R32_FLOAT: return depth.Format;
+    case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case DXGI_FORMAT_R16_TYPELESS:
+      return (depth.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_UNKNOWN;
+    default: return DXGI_FORMAT_UNKNOWN;
+  }
+}
+}  // namespace dx12
 
 inline constexpr uint32_t ABI_VERSION = 4;
 inline constexpr uint32_t RING_SIZE = 8;
@@ -141,6 +165,8 @@ struct FrameDx12 {
   float motion_view_scale_x = 1.f, motion_view_scale_y = 1.f;
   float motion_view_offset_x = 0.f, motion_view_offset_y = 0.f;
   float motion_to_uv_x = 1.f, motion_to_uv_y = 1.f;
+  // The absolute scale and offset name the active rectangle. Negative Y
+  // reads it bottom-up against color, independently of reverse Z.
   float depth_view_scale_x = 1.f, depth_view_scale_y = 1.f;
   float depth_view_offset_x = 0.f, depth_view_offset_y = 0.f;
   bool native_depth_inverted = true;
@@ -152,6 +178,39 @@ struct FrameDx12 {
   float native_jitter_u = 0.f, native_jitter_v = 0.f;
 };
 
+
+// Optional ABI 4 recorder. The source owns view correspondence, continuity,
+// and the unjittered current-to-previous transform (CameraClipToPrevClip).
+// Its X, Y and W coefficients, with W.w = 1 implicit, must match the depth
+// as sampled. Omit D only for this frame's retained near-one depth.
+// velocity_format names a UE4 packed SRV. No SRV means camera-only motion.
+struct SceneMotionDx12 {
+  float camera[11]{};
+  DXGI_FORMAT velocity_format = DXGI_FORMAT_UNKNOWN;
+
+  bool MatchesCamera(const FrameDx12& frame) const noexcept {
+    if (frame.motion_includes_jitter || frame.media_body.sample) return false;
+    for (const auto value : camera) {
+      if (!std::isfinite(value)) return false;
+    }
+    if ((camera[0] == 0.f && camera[1] == 0.f && camera[2] == 0.f && camera[3] == 0.f)
+        || (camera[4] == 0.f && camera[5] == 0.f && camera[6] == 0.f && camera[7] == 0.f)) return false;
+    return true;
+  }
+
+  bool Matches(const FrameDx12& frame) const noexcept {
+    if (!MatchesCamera(frame)) return false;
+    if (!frame.native_motion) return velocity_format == DXGI_FORMAT_UNKNOWN;
+    const auto desc = frame.native_motion->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return false;
+    if (velocity_format == DXGI_FORMAT_R16G16_UNORM) {
+      return desc.Format == velocity_format || desc.Format == DXGI_FORMAT_R16G16_TYPELESS;
+    }
+    return velocity_format == DXGI_FORMAT_R16G16B16A16_UNORM
+        && (desc.Format == velocity_format || desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS);
+  }
+};
 
 // The source owner stages this after its real color writer has submitted.
 enum class NvofQuality : uint8_t { QUALITY, BALANCED, SPEED };
@@ -364,8 +423,14 @@ inline AmdAnalysisUse ObserveAmdAnalysis(AnalysisExtent grid, AnalysisExtent ful
                                         MotionSourceDx12 motion_source, const OutputDx12& delivered,
                                         AmdFlowReceiptDx12 refinement = {}) {
   if (delivered.source_generation != source.source_generation || delivered.source_sequence != source.source_sequence) return {};
-  const bool exact = refinement.source_generation == source.source_generation
-      && refinement.source_sequence == source.source_sequence && refinement.grid == grid;
+  const bool same_source = refinement.source_generation == source.source_generation
+      && refinement.source_sequence == source.source_sequence;
+  // A lazy allocation can fall back after creation. The same source may also report a more specific HQ fallback.
+  if (same_source && refinement.grid != grid && refinement.fallback != AmdFlowFallback::NONE
+      && refinement.grid == AmdAnalysisExtent(full.width, full.height)) {
+    grid = refinement.grid;
+  }
+  const bool exact = same_source && refinement.grid == grid;
   const bool warming = exact && refinement.requested == AmdFlowRefinement::HIGH
       && refinement.write_status == AmdFlowWriteStatus::WARMING;
   if (motion_source != MotionSourceDx12::AMD_ESTIMATED || (!delivered.motion_ready && !warming)) return {};
@@ -379,6 +444,115 @@ inline AmdAnalysisUse ObserveAmdAnalysis(AnalysisExtent grid, AnalysisExtent ful
 
 using RecordWithMotionSourceDx12Fn = Result (*)(
     void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*) noexcept;
+// Optional v4 recorder for the source's explicitly decoded current motion.
+// Reset still invalidates history; the normalizer keeps this current vector.
+using RecordCurrentGuidesDx12Fn = Result (*)(void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*, bool) noexcept;
+using RecordSceneGuidesDx12Fn = Result (*)(
+    void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*, const SceneMotionDx12*) noexcept;
+
+// Retain the proven sparse encoding for StoredEmpty in ComposeCS.
+// The ordinary decoded texture remains available without a camera or D.
+// Scales are current-to-previous pixels in the active velocity rectangle.
+struct SparseMotionDx12 {
+  ID3D12Resource* packed = nullptr;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  uint32_t width = 0, height = 0;
+  float bias_x = 0.f, bias_y = 0.f, scale_x = 0.f, scale_y = 0.f;
+  uint32_t curve = 0, flipped = 0;
+  // These tags occupy the old x64 padding. R8 is a separate coverage
+  // plane alongside already decoded UVs, never packed game velocity.
+  enum class Empty : uint32_t { X_ZERO, XY_ZERO = 0x30305958u, COVERAGE_R8 = 0x38525643u };
+  Empty empty = Empty::X_ZERO;
+
+  bool Masked() const noexcept {
+    return empty == Empty::COVERAGE_R8 && packed && format == DXGI_FORMAT_R8_UINT;
+  }
+};
+static_assert(sizeof(void*) != 8 || sizeof(SparseMotionDx12) == 48);
+
+// Upstream game camera intrinsics and its view rotation, when available.
+// A rotation-only camera can inform a solve without claiming translation.
+struct SceneLensDx12 {
+  float x = 0.f, y = 0.f;
+  bool turn_known = false;
+  float turn[3]{};
+};
+
+// Source facts for the optional Scene Feed composer. The key belongs to the
+// observed depth target, never to a rotating import or normalization slot.
+// Zero leaves SDK inputs and directly supplied pass data out of depth learning.
+struct CompositionSourceDx12 {
+  uint64_t observed_depth = 0;
+  float vertical_focal = 0.f;
+  bool orthographic = false;
+  SceneLensDx12 lens;
+};
+
+// Optional ABI 4 companion entry points. Record also returns true for a
+// history-only frame. Submit exactly once after executing a recorded list.
+// The output is sampled on that list by the existing guide normalizer.
+struct SceneCompositionDx12 {
+  ID3D12Resource* motion = nullptr;
+  uint32_t width = 0, height = 0;
+  bool with_vectors = false, fitted = false, layered = false;
+  bool camera_resting = false;  // Applies to the reconstruction, not to input M/D.
+  bool decoded_only = false;  // The composer only converted game M. No camera fill ran.
+
+  bool Bind(FrameDx12& frame) const noexcept {
+    if (!motion || !width || !height || frame.reset || (frame.native_motion && !with_vectors)) return false;
+    frame.native_motion = motion;
+    frame.motion_view_scale_x = frame.motion_view_scale_y = 1.f;
+    frame.motion_view_offset_x = frame.motion_view_offset_y = 0.f;
+    // Composer writes current-to-previous pixels of its active output.
+    frame.motion_to_uv_x = 1.f / static_cast<float>(width);
+    frame.motion_to_uv_y = 1.f / static_cast<float>(height);
+    frame.motion_includes_jitter = false;
+    return true;
+  }
+};
+
+using RecordSceneComposeDx12Fn = bool (*)(
+    void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*, const SparseMotionDx12*,
+    CompositionSourceDx12) noexcept;
+// An optional v4 entry point carries explicit flags. Older callers pass
+// CompositionSourceDx12 by value, so its size and padding must not change.
+inline constexpr uint32_t SCENE_COMPOSE_PICTURE_LAYERS = 1u;
+// Raw depth can be usable before its convention is known. In that case
+// native_depth_inverted remains a sampling hint, not an observation.
+inline constexpr uint32_t SCENE_COMPOSE_DEPTH_DIRECTION_UNKNOWN = 2u;
+using RecordSceneComposeOptionsDx12Fn = bool (*)(
+    void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*, const SparseMotionDx12*,
+    CompositionSourceDx12, uint32_t) noexcept;
+using SubmitSceneComposeDx12Fn = void (*)(void*, ID3D12CommandQueue*) noexcept;
+
+// Optional companion extension. The base v4 result stays the same size.
+// Values below already use the near-one Z of the normalized FG inputs.
+// A fit can be several frames old. Its age is not a new frame identity.
+enum class GeneratorCameraSourceDx12 : uint8_t { NONE, GAME, FIT, CONFIGURED };
+struct SceneGeneratorCameraDx12 {
+  using Source = GeneratorCameraSourceDx12;
+  std::array<float, 16> view{}, clip_to_previous{};
+  uint64_t discovery_generation = 0;
+  float vertical_fov = 0.f;
+  uint32_t age = 0;
+  Source matrix = Source::NONE, lens = Source::NONE;
+  bool pose = false;
+
+  bool Available() const noexcept { return matrix != Source::NONE || lens != Source::NONE || pose; }
+
+  float Focal(float fallback = 0.f) const noexcept {
+    if (!vertical_fov || (fallback > 0.f && lens == Source::FIT)) return fallback;
+    return 1.f / std::tan(.5f * vertical_fov);
+  }
+
+  template <typename Clip>
+  void Apply(float* destination, Clip& clip, bool reset) const noexcept {
+    if (reset) return;
+    if (pose) std::copy(view.begin(), view.end(), destination);
+    if (matrix != Source::NONE && !clip) clip = clip_to_previous;
+  }
+};
+using ReadSceneGeneratorCameraDx12Fn = bool (*)(void*, uint64_t, uint64_t, SceneGeneratorCameraDx12*) noexcept;
 
 struct StandaloneEstimatedGuidesDx12 {
   ID3D12Resource* motion = nullptr;

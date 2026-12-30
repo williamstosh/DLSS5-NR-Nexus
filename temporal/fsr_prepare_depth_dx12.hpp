@@ -4,7 +4,10 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 namespace renodx::addons::dlss5::temporal_backend::fsr_prepare {
@@ -14,6 +17,15 @@ inline bool MatchesRaster(ID3D12Resource* texture, uint32_t width, uint32_t heig
   const auto desc = texture->GetDesc();
   return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width == width && desc.Height == height
       && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1 && (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+}
+
+inline std::array<float, 2> JitterPixels(const std::optional<std::array<float, 2>>& raster_jitter_uv,
+                                         uint32_t width, uint32_t height) noexcept {
+  if (!raster_jitter_uv) return {};
+  const float x = (*raster_jitter_uv)[0] * static_cast<float>(width);
+  const float y = (*raster_jitter_uv)[1] * static_cast<float>(height);
+  if (!std::isfinite(x) || !std::isfinite(y)) return {};
+  return {x, y};
 }
 
 struct Plane {

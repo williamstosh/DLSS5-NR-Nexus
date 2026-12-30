@@ -10,6 +10,8 @@
 // path detect a write from a different recording. Copies have their own hooks.
 namespace present_source_hooks {
 
+namespace depth_source = temporal_backend::standalone_camera_source;
+
 struct Hook {
   void** original;
   void* callback;
@@ -38,26 +40,53 @@ struct Command {
     const CallbackScope callback;
     const PresentCommandScope scope;
     auto forward = reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, Args...)>(original);
+    if constexpr (Slot == 47) {
+      forward(list, args...);
+      if (callback && scope.outermost && !SuppressCommandStateObservation()) {
+        const auto values = std::tie(args...);
+        depth_source::NativeDepthClear(list, std::get<0>(values), std::get<1>(values),
+                                       std::get<2>(values), std::get<4>(values));
+        GuardHook([&] {
+          embedded_fsr2::ClearDepth(list, std::get<0>(values), std::get<1>(values),
+                                    std::get<2>(values), std::get<4>(values), std::get<5>(values));
+        });
+      }
+      return;
+    }
     if constexpr (Slot == 55) {
       forward(list, args...);
       // NGX and addon-injected calls can also change inherited predication.
       ObservePredication(list, std::get<0>(std::tie(args...)));
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (callback && scope.outermost) dev_census::Predicate(list, std::get<0>(std::tie(args...)));
+#endif
+      if (callback && !SuppressCommandStateObservation()) {
+        if (auto* recording = embedded_fsr2::Find(list)) recording->predicated = std::get<0>(std::tie(args...)) != nullptr;
+      }
       return;
     }
     if constexpr (Slot == 19 || Slot == 49 || Slot == 50 || Slot == 51 || Slot == 64) {
       forward(list, args...);
       if (callback && scope.outermost) {
+        constexpr size_t destination_index = (Slot == 49 || Slot == 50) ? 2 : 0;
+        auto* destination = std::get<destination_index>(std::tie(args...));
+        if (!SuppressCommandStateObservation()) {
+          depth_source::NativeDepthOverwrite(list, destination, depth_source::observer.DirectVelocity());
+        }
+        embedded_fsr2::Write(list, destination);
         GuardHook([&] {
-          if constexpr (Slot == 49 || Slot == 50) {
-            ObserveStandaloneSceneWrite(list, std::get<2>(std::tie(args...)));
-          } else {
-            ObserveStandaloneSceneWrite(list, std::get<0>(std::tie(args...)));
+          if constexpr (Slot == 51) {
+            const auto* region = std::get<1>(std::tie(args...));
+            if (destination && (!region || (!region->FirstSubresource && region->NumSubresources))
+                && scene_layers::Active()) {
+              if (auto* state = embedded_fsr2::Find(list); state && state->layer_list) {
+                scene_layers::Invalidate(state->layer_list, destination, nullptr);
+              }
+            }
           }
+          ObserveStandaloneSceneWrite(list, destination);
           ObservePresentSourceWork(list, UnknownLayout);
-          if (!SuppressCommandStateObservation()) {
-            if constexpr (Slot == 49 || Slot == 50) native_renderer::OnWrite(list,std::get<2>(std::tie(args...)));
-            else native_renderer::OnWrite(list,std::get<0>(std::tie(args...)));
-          }
+          if (!SuppressCommandStateObservation()) native_renderer::OnWrite(list, destination);
         });
       }
       return;
@@ -66,22 +95,38 @@ struct Command {
       GuardHook([&] {
         if constexpr (Slot == 26) {
           ObservePresentSourceBarriers(list, args...);
+          if (!SuppressCommandStateObservation()) embedded_fsr2::Barriers(list, args...);
         } else {
-          if constexpr (Slot == 80) ObserveStandaloneSrEnhanced(list, args...);
+          if constexpr (Slot == 80) {
+            ObserveStandaloneSrEnhanced(list, args...);
+            if (!SuppressCommandStateObservation()) embedded_fsr2::Layouts(list, args...);
+          }
           ObservePresentSourceWork(list, UnknownLayout);
         }
       });
     }
     forward(list, args...);
-    if (callback && scope.outermost && !SuppressCommandStateObservation()
-        && native_renderer::has_renderer.load(std::memory_order_relaxed)) {
+    if (callback && scope.outermost && !SuppressCommandStateObservation()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if constexpr (Slot == 26) dev_census::Barriers(list, args...);
+      if constexpr (Slot == 80) dev_census::Enhanced(list, args...);
+#endif
+      const bool renderer = native_renderer::has_renderer.load(std::memory_order_relaxed);
+      const bool velocity = depth_source::observer.VelocityArmed() && scene_feed::Enabled();
+      if (!renderer && !velocity && !depth_source::observer.DepthArmed()) return;
       GuardHook([&] {
         if constexpr (Slot == 12 || Slot == 13) {
           const auto values = std::tie(args...);
-          native_renderer::OnDraw(list, std::get<0>(values), std::get<1>(values), PresentSourceUnpredicated(list));
+          const bool unpredicated = PresentSourceUnpredicated(list);
+          depth_source::NativeDepthDraw(list, std::get<0>(values), std::get<1>(values), unpredicated, velocity);
+          if (renderer) native_renderer::OnDraw(list, std::get<0>(values), std::get<1>(values), unpredicated);
         } else if constexpr (Slot == 26) {
-          native_renderer::Barrier(list,args...);
+          depth_source::NativeDepthBarriers(list, args..., velocity, native_renderer::PlacementOf);
+          if (renderer) native_renderer::Barrier(list, args...);
         } else if constexpr (UnknownLayout || Slot == 79) {
+          if constexpr (Slot == 80) depth_source::NativeDepthLayouts(list, args..., velocity);
+          else depth_source::InvalidateDepthRecording(list, Slot == 59);
+          if (!renderer) return;
           using Effect = native_renderer::BoundaryEffect;
           constexpr bool may_draw = Slot == 27 || Slot == 59 || Slot == 79;
           native_renderer::Boundary(list, may_draw ? Effect::POSSIBLE_DRAW : Effect::UNKNOWN_LAYOUT);
@@ -100,6 +145,8 @@ using CopyTiles = Command<ID3D12GraphicsCommandList, 18, true, ID3D12Resource*, 
 using Resolve = Command<ID3D12GraphicsCommandList, 19, false, ID3D12Resource*, UINT, ID3D12Resource*, UINT, DXGI_FORMAT>;
 using Barriers = Command<ID3D12GraphicsCommandList, 26, false, UINT, const D3D12_RESOURCE_BARRIER*>;
 using Bundle = Command<ID3D12GraphicsCommandList, 27, true, ID3D12GraphicsCommandList*>;
+using ClearDepth = Command<ID3D12GraphicsCommandList, 47, false, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_CLEAR_FLAGS, FLOAT, UINT8, UINT, const D3D12_RECT*>;
 using ClearUInt = Command<ID3D12GraphicsCommandList, 49, false, D3D12_GPU_DESCRIPTOR_HANDLE,
     D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource*, const UINT*, UINT, const D3D12_RECT*>;
 using ClearFloat = Command<ID3D12GraphicsCommandList, 50, false, D3D12_GPU_DESCRIPTOR_HANDLE,
@@ -118,7 +165,7 @@ using EnhancedBarriers = Command<ID3D12GraphicsCommandList7, 80, true, UINT32, c
 using Graph = Command<ID3D12GraphicsCommandList10, 85, true, const D3D12_DISPATCH_GRAPH_DESC*>;
 
 inline std::array hooks{&Draw::hook, &DrawIndexed::hook, &Dispatch::hook, &CopyTiles::hook, &Resolve::hook,
-    &Barriers::hook, &Bundle::hook, &ClearUInt::hook, &ClearFloat::hook, &Discard::hook, &Indirect::hook,
+    &Barriers::hook, &Bundle::hook, &ClearDepth::hook, &ClearUInt::hook, &ClearFloat::hook, &Discard::hook, &Indirect::hook,
     &Predication::hook, &ResolveRegion::hook, &InitMeta::hook, &ExecuteMeta::hook, &Rays::hook, &Mesh::hook, &EnhancedBarriers::hook, &Graph::hook};
 inline std::shared_mutex mutex;
 
@@ -162,7 +209,7 @@ inline bool InstallPresentSourceHooks(ID3D12GraphicsCommandList* list) {
       || (list10 != nullptr && static_cast<ID3D12GraphicsCommandList*>(list10.Get()) != list)) return false;
   const auto ray_tracing = (list4 != nullptr ? entries(list4.Get()) : nullptr);
   const std::array targets{base[Draw::slot], base[DrawIndexed::slot], base[Dispatch::slot], base[CopyTiles::slot], base[Resolve::slot],
-      base[Barriers::slot], base[Bundle::slot], base[ClearUInt::slot], base[ClearFloat::slot], base[Discard::slot],
+      base[Barriers::slot], base[Bundle::slot], base[ClearDepth::slot], base[ClearUInt::slot], base[ClearFloat::slot], base[Discard::slot],
       base[Indirect::slot], base[Predication::slot], (list1 != nullptr ? entries(list1.Get())[ResolveRegion::slot] : nullptr),
       (ray_tracing != nullptr ? ray_tracing[InitMeta::slot] : nullptr),
       (ray_tracing != nullptr ? ray_tracing[ExecuteMeta::slot] : nullptr), (ray_tracing != nullptr ? ray_tracing[Rays::slot] : nullptr),

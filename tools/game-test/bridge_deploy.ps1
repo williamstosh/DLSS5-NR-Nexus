@@ -34,6 +34,7 @@ param(
     [switch]$BridgeSupport,
     [string]$ReShadeBridgeDirectory,
     [string]$ReShadePackageDirectory,
+    [string]$CandidateDirectory,
     [string]$ReShade32PackageDirectory,
     [string]$RhiServicePlan,
     [string]$CarrierIni,
@@ -69,12 +70,22 @@ function Get-VerifiedBridgeHost([string]$Stage, [string]$Architecture) {
     $hash = (Get-FileHash -LiteralPath (Join-Path $Stage 'dxgi.dll')).Hash
     $lockPath = Join-Path $project 'host/reshade-build.lock.json'
     $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json
+    # GitHub Windows checkouts can materialize the pinned lock with CRLF while
+    # a local checkout uses LF. Accept only the SHA of the same lock bytes,
+    # including either newline representation; all other source checks remain.
+    $lockText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($lockPath))
+    $lockLf = $lockText.Replace("`r`n", "`n")
+    $lockCrLf = $lockLf.Replace("`n", "`r`n")
+    $lockHashes = @((Get-FileHash -LiteralPath $lockPath).Hash)
+    foreach ($body in $lockLf, $lockCrLf) {
+        $lockHashes += [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($body)))
+    }
     if ($source.schema -cne 'nr-nexus-reshade-source/1' -or $source.architecture -cne $Architecture -or
         $source.configuration -cne $lock.configuration -or $source.fullAddonLevel -ne $lock.fullAddonLevel -or
         $source.addonApi -ne $lock.addonApi -or $source.dll -cne 'dxgi.dll' -or
         $source.sourceTag -cne $lock.source.tag -or $source.sourceTree -cne $lock.source.tree -or
         $source.sourceRevision -cne $lock.source.revision -or $source.dllSha256 -ine $hash -or
-        $source.buildLockSha256 -ine (Get-FileHash -LiteralPath $lockPath).Hash) {
+        $source.buildLockSha256 -notin $lockHashes) {
         throw "ReShade $Architecture does not match its build and source lock."
     }
     Assert-BridgeReShadeRules -Receipt $source -RequireBridge:$BridgeSupport
@@ -263,12 +274,7 @@ function New-BridgePayload([string]$Directory, [string]$Build, [hashtable]$Displ
         $inputs.wgl_component = $early
         $paths[$early.dll] = Join-Path $Build "bridge/$($early.relative)"
     }
-    foreach ($item in Get-ChildItem -LiteralPath (Join-Path $Build 'NR-Nexus') -File -Recurse) {
-        if ($item.Extension -notin '.dll','.exe','.dxil','.fatbin','.onnx','.bin','.dat','.json') { continue }
-        $relative = [IO.Path]::GetRelativePath($Build, $item.FullName).Replace('\','/')
-        $paths['NR-Nexus-Carrier/' + $relative] = $item.FullName
-    }
-    Add-BridgeRuntimeInputs $paths
+    Add-BridgeRuntimeInputs $paths -Build $Build
     $runtimeKey = 'NR-Nexus-Carrier/NR-Nexus/nvngx_dlssnr.dll'
     $runtimeLock = Get-Content -LiteralPath (Join-Path $project 'host/dlssnr-runtime-lock.json') -Raw | ConvertFrom-Json
     if ($Installed) {
@@ -554,6 +560,14 @@ if ($RhiServicePlan) {
 $outcome = 'Failed'
 try {
     $build = Join-Path $project $(if ($DevControl) { 'build/dev-control/Release' } else { 'build/Release' })
+    if ($CandidateDirectory) {
+        $build = [IO.Path]::GetFullPath($CandidateDirectory, $project)
+        if ([IO.Path]::GetRelativePath($project, $build) -notmatch '^tmp[\\/]' -or
+                 !(Test-Path -LiteralPath $build -PathType Container)) {
+            throw 'An explicit candidate must be an existing frozen test candidate below project tmp/.'
+        }
+        Assert-TestArtifactPath (Join-Path $build 'bridge/bridge-build.json')
+    }
     $hotHash = if ($HotSettings.Count) { Write-BridgeHotSettings $directory }
     New-BridgePayload $directory $build $displayRequest $service
     $options.Scene = $Scene

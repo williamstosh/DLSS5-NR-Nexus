@@ -314,6 +314,9 @@ int main(int argc, char** argv) {
     const std::string test_case = argv[1];
     base_directory = std::filesystem::current_path();
     ini_path = (base_directory / "ReShade.ini").string();
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", (base_directory / L"local-appdata").c_str())) {
+      throw std::runtime_error("Cannot isolate the startup profile root.");
+    }
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     const std::string policy_keys =
         "NRPresentSdrRestorePolicy=0\r\nNRPresentSdrRestoreConfigVersion=1\r\n"
@@ -544,6 +547,11 @@ int main(int argc, char** argv) {
       Check(initial.explicit_route && initial.route == cfg::Route{3, 2},
             "cold production load starts from saved VFG Streamline");
       const auto raw = runtime::ReadFgRouteRaw();
+      const auto captured = runtime::profile_ui::CaptureCurrentSlot();
+      Check(captured.at("NRIndependentFGBackend") == 3u && captured.at("NRDLSSMFGModel") == 2u
+                && captured.at("NRDLSSMFGMultiplier") == 3u && captured.at("NRDLSSMFGDynamic") == 0u
+                && captured.at("NRIndependentXeFGFrames") == 2u && captured.at("NRIndependentXeFGDynamic") == 1u,
+            "Saving a Custom Slot retains every explicit device request, including fixed mode and the dormant provider.");
       const auto wanted = demand::Read(raw, initial.route, rec::Algorithm::XESS);
       const rec::Capability ready{rec::Support::SUPPORTED, rec::Reason::NONE, 5, rec::Support::SUPPORTED};
       const rec::RouteCapabilities unknown_sl{.intel_sdk = ready, .nexus = ready};
@@ -634,18 +642,24 @@ int main(int argc, char** argv) {
                 && runtime::nr_adaptive_limited_residency.load(),
             "adaptive preferences persist and reload through production settings");
       const auto saved = runtime::profile_ui::Snapshot();
-      Check(saved.at("NRAdaptiveEnabled") == true && saved.at("NRAdaptiveTargetFPS") == 120.f
+      const auto target = Read("NRAdaptiveTargetFPS");
+      Check(saved.at("NRAdaptiveEnabled") == true && !saved.contains("NRAdaptiveTargetFPS")
+                && !original.contains("NRAdaptiveTargetFPS") && target != "<absent>"
                 && saved.at("NRAdaptiveMinScale") == .5f && saved.at("NRAdaptiveLevelCount") == 15
                 && saved.at("NRAdaptiveLimitedResidency") == true,
-            "profiles include adaptive preferences without transient levels or statistics");
+            "Profiles capture adaptive preferences without the independent output FPS target.");
       std::string error;
-      Check(runtime::profile_ui::ApplySnapshot(original, &error), "profile undo restores adaptive preferences");
-      Check(!runtime::nr_adaptive_enabled.load() && runtime::nr_adaptive_target_fps.load() == 60.f
-                && runtime::nr_adaptive_selected_levels.load() == 0 && !runtime::nr_adaptive_limited_residency.load(),
-            "profile undo restores the original adaptive toggle and target");
-      Check(runtime::profile_ui::ApplySnapshot(saved, &error), "profile redo restores adaptive preferences");
-      Check(runtime::nr_adaptive_limited_residency.load() && runtime::nr_adaptive_selected_levels.load() == 15,
-            "profile redo restores preparation mode without reducing the logical level count");
+      auto legacy = original;
+      legacy["NRAdaptiveTargetFPS"] = 60.f;
+      Check(runtime::profile_ui::ApplySnapshot(legacy, &error), "Restore an older profile with an archived FPS target.");
+      Check(!runtime::nr_adaptive_enabled.load() && runtime::nr_adaptive_target_fps.load() == 120.f
+                && runtime::nr_adaptive_selected_levels.load() == 0 && !runtime::nr_adaptive_limited_residency.load()
+                && Read("NRAdaptiveTargetFPS") == target,
+            "An archived target cannot change either the live or persisted FPS preference.");
+      Check(runtime::profile_ui::ApplySnapshot(saved, &error), "Restore the current adaptive profile.");
+      Check(runtime::nr_adaptive_limited_residency.load() && runtime::nr_adaptive_selected_levels.load() == 15
+                && runtime::nr_adaptive_target_fps.load() == 120.f && Read("NRAdaptiveTargetFPS") == target,
+            "A missing target keeps the independent FPS preference while restoring preparation mode and level count.");
       Check(WritePrivateProfileStringA(runtime::kConfigSection, "NRAdaptiveTargetFPS", "nan", ini_path.c_str())
                 && WritePrivateProfileStringA(runtime::kConfigSection, "NRAdaptiveMinScale", "2", ini_path.c_str()),
             "write invalid adaptive preference fixture");
@@ -988,15 +1002,93 @@ int main(int argc, char** argv) {
     }
     if (test_case == "presets") {
       constexpr const char* PRESENT_FRAMES_KEY = "NRPresentFrames";
+      const auto preset_fg = runtime::ReadFgRouteRaw();
       {
+        namespace adapter = runtime::preset_ui;
+        namespace pipeline = renodx::addons::dlss5::pipeline_preset;
+        namespace presets = renodx::addons::dlss5::presets;
         const auto before_capture = Bytes();
-        const auto initial = runtime::preset_ui::Capture(renodx::addons::dlss5::presets::Scope::FULL, {});
+        const auto initial = adapter::Capture(presets::Scope::FULL, {});
         const auto present_frames = initial.settings.find(PRESENT_FRAMES_KEY);
         Check(Read(PRESENT_FRAMES_KEY) == "<absent>" && runtime::present_frames.load() == 0u
                   && present_frames != initial.settings.end()
                   && present_frames->is_number_integer() && *present_frames == 0u
                   && Bytes() == before_capture,
               "The absent legacy key loads Every present and Full capture exports integer zero without writing.");
+        for (const auto key : {"NRPresentGuides", "NRSceneMotionPolicy", "NRTemporalGuideEstimation",
+                               "NRIndependentFG", "NRFrameGenerationInput"}) {
+          Check(!initial.settings.contains(key), "Full capture preserves a missing source or FG choice.");
+        }
+        presets::Document automatic{.scope = presets::Scope::FULL, .settings = pipeline::AutomaticSources()};
+        std::string error;
+        Check(adapter::Apply(automatic, false, false, &error) && Bytes() == before_capture,
+              "A compatibility opt-out leaves missing source choices absent.");
+        Check(runtime::first_install_evidence == runtime::profile_ui::FirstInstallEvidence::EXISTING
+                  && runtime::kSetEnabled.Get() == 0.f && runtime::kSetIndependentFg.Get() == 0.f
+                  && runtime::kSetFgInput.Get() == 5.f && initial.settings.at("NRSceneFeed") == true && initial.settings.at("NRDLSSSRMode") == 0u
+                  && !initial.settings.at("NRUnifiedDLSSSR").get<bool>()
+                  && runtime::TemporalGuideEstimationEnabled() && !runtime::PreferEstimatedMotion(),
+              "An existing configuration retains NR Off and uses automatic input without enabling SR or FG.");
+        Check(adapter::Apply(automatic, true, true, &error) && Read("NRSceneFeed") == "1"
+                  && !runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation") && adapter::Undo(&error),
+              "An explicit Full default does not recreate the local optical-flow switch.");
+        automatic.scope = presets::Scope::LOCAL_PIPELINE;
+        Check(adapter::Apply(automatic, true, true, &error) && Read("NRSceneFeed") == "1"
+                  && Read("NRPresentGuides") == "<absent>" && runtime::TemporalGuideEstimationEnabled(),
+              "The pipeline restores discovery without creating a retired preference.");
+        const auto configured = adapter::Capture(presets::Scope::FULL, {});
+        Check(configured.settings.at("NRSceneFeed") == true && !configured.settings.contains("NRTemporalGuideEstimation"),
+              "Full capture retains explicit defaults and omits retired switches.");
+        Check(adapter::Undo(&error) && runtime::TemporalGuideEstimationEnabled()
+                  && !runtime::ReadPresentRestoreRaw("NRSceneFeed")
+                  && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
+              "Undo restores absent values and leaves unrelated settings unchanged.");
+        Check(!runtime::kSetScenePictureLayers.Get() && !runtime::kSetSceneInterfaceStands.Get(),
+              "Both upstream refinements are opt-in.");
+        const presets::Document refinements{.scope = presets::Scope::FULL, .settings = {
+            {"NRSceneFeed", false}, {"NRScenePictureLayers", true}, {"NRSceneInterfaceStands", true}}};
+        Check(adapter::Apply(refinements, true, true, &error) && !runtime::kSetSceneFeed.Get()
+                  && Read("NRScenePictureLayers") == "1" && Read("NRSceneInterfaceStands") == "1",
+              "Discovery can be off without losing explicit refinement settings.");
+        for (const auto scope : {presets::Scope::FULL, presets::Scope::LOCAL_PIPELINE}) {
+          const auto saved = adapter::Capture(scope, {});
+          Check(saved.settings.at("NRScenePictureLayers") == true && saved.settings.at("NRSceneInterfaceStands") == true,
+                "Scene refinements round-trip through Full and local slots.");
+        }
+        Check(adapter::Undo(&error) && !runtime::kSetScenePictureLayers.Get() && !runtime::kSetSceneInterfaceStands.Get()
+                  && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
+              "Undo restores the original scene settings.");
+        for (int target = 0; target <= 4; ++target) {
+          Check(!adapter::DefaultsDocument(target).settings.contains("NRPresentGuides"),
+                "Resetting a picture or the game never writes retired guide metadata.");
+        }
+        for (const auto scope : {presets::Scope::QUALITY, presets::Scope::QUALITY_MULTIPASS, presets::Scope::FULL}) {
+          for (const auto value : {0u, 1u, 2u}) {
+            const presets::Document stored{.scope = scope, .settings = {{"NRPresentGuides", value}}};
+            const auto history = runtime::history_reset_epoch.load();
+            const auto restore = runtime::present_restore_configuration.epoch;
+            const auto profile_epoch = runtime::profile_commit_epoch.load();
+            const auto monitor_epoch = runtime::monitor_settings_epoch.load();
+            const auto generation = runtime::configuration_generation.load();
+            const auto fg = runtime::ReadFgRouteRaw();
+            const auto revision = runtime::ReadFgRouteIntent().revision;
+            const auto feed = runtime::kSetSceneFeed.Get();
+            Check(adapter::Apply(stored, false, false, &error) && !runtime::ReadPresentRestoreRaw("NRPresentGuides"),
+                  "Ordinary import keeps the missing NR guide preference without compatibility opt-in.");
+            Check(adapter::Apply(stored, true, true, &error) && Read("NRPresentGuides") == std::to_string(value)
+                      && adapter::Capture(presets::Scope::FULL, {}).settings.at("NRPresentGuides") == value,
+                  "A retired guide value survives compatible import and Full capture.");
+            Check(runtime::kSetSceneFeed.Get() == feed && runtime::TemporalGuideEstimationEnabled() && !runtime::PreferEstimatedMotion()
+                      && runtime::ReadFgRouteRaw() == fg && runtime::ReadFgRouteIntent().revision == revision,
+                  "Legacy values cannot select a motion policy, estimation mode or FG route.");
+            Check(adapter::Undo(&error) && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
+                  "Undo removes the explicit override and restores a missing source preference.");
+            Check(runtime::history_reset_epoch.load() == history && runtime::present_restore_configuration.epoch == restore
+                      && runtime::configuration_generation.load() == generation && runtime::ReadFgRouteIntent().revision == revision
+                      && runtime::profile_commit_epoch.load() == profile_epoch && runtime::monitor_settings_epoch.load() == monitor_epoch,
+                  "Metadata-only import and undo leave the runtime epochs unchanged.");
+          }
+        }
       }
       {
         namespace profile = runtime::profile_ui;
@@ -1064,14 +1156,15 @@ int main(int argc, char** argv) {
         };
         if (!reload()) throw std::runtime_error(profile::notice);
         runtime::kSetAmdAnalysisWidth.Commit(1280.f);
-        switch_slot(4, 1u, "Explicit high-quality Slot applies its saved choice.");
-        switch_slot(3, 0u, "Activating a legacy Slot resets high quality to Standard.");
+        runtime::kSetAmdFlowRefinement.Commit(0.f);
+        switch_slot(4, 1u, "An explicit Slot selection applies its saved estimator refinement.");
+        switch_slot(3, 1u, "Missing Slot refinement keeps the active high quality setting.");
         Check(runtime::kSetIntensity.Get() == 0.5f && runtime::kSetAmdAnalysisWidth.Get() == 1280.f,
               "Legacy Slot applies its saved intensity and inherits the missing AMD analysis width.");
         profile::Request(profile::Action::UNDO);
         settle();
         Check(profile::active == 4 && runtime::kSetAmdFlowRefinement.Get() == 1.f && Read(refinement_key) == "1",
-              "Undo restores the preceding high-quality Slot and its saved setting.");
+              "Undo restores the previous Slot without changing shared motion settings.");
 
         manifest = profile::state;
         manifest.slots[3].snapshot[refinement_key] = 2u;
@@ -1080,14 +1173,14 @@ int main(int argc, char** argv) {
         std::cout << "AMD_SLOT invalid manifest loaded=" << invalid_loaded << " notice=" << profile::notice << '\n';
         Check(invalid_loaded, "Invalid refinement values do not prevent loading the Slot manifest.");
         if (invalid_loaded) {
-          switch_slot(3, 0u, "An out-of-range refinement in a Slot applies Standard.");
+          switch_slot(3, 0u, "An invalid refinement normalizes to Standard before applying the Slot.");
           data::State persisted;
           Check(data::Read(fixture_path, profile::Validate, &persisted)
                     && persisted.slots[3].snapshot.value(refinement_key, 1u) == 0u
                     && persisted.slots[5].snapshot.value(refinement_key, 1u) == 0u,
                 "The next Slot save persists valid refinement values for both malformed fields.");
           switch_slot(4, 1u, "An invalid value in another Slot preserves an explicit high-quality choice.");
-          switch_slot(5, 0u, "A string refinement in a Slot applies Standard.");
+          switch_slot(5, 0u, "Selecting the Slot with a malformed string uses the same Standard fallback.");
         }
         profile::loaded = false;
         profile::active = -1;
@@ -1098,6 +1191,20 @@ int main(int argc, char** argv) {
       }
 #include "profile_runtime_cases.hpp"
       RunProfileRuntimeCases(base_directory / "profile-runtime-cases");
+      {
+        // Slot and reset cases restore a dense live snapshot. Restore the original
+        // key presence too, before testing Full export of an inherited FG route.
+        namespace cfg = renodx::addons::dlss5::fg_route_config;
+        const auto current = runtime::ReadFgRouteRaw();
+        cfg::Changes restore;
+        for (const auto& key : cfg::keys) {
+          const auto saved = cfg::Value(preset_fg, key.name);
+          if (cfg::Value(current, key.name) != saved) restore[key.name] = saved;
+        }
+        Check(restore.empty() || runtime::WriteFgRouteGroup(std::move(restore)), "Restore the sparse FG fixture.");
+        runtime::LoadConfiguration();
+        Check(runtime::ReadFgRouteRaw() == preset_fg, "Reload restores the exact FG keys and values before Full export.");
+      }
       namespace presets = renodx::addons::dlss5::presets;
       namespace adapter = runtime::preset_ui;
       namespace ui = renodx::addons::dlss5::ui;
@@ -1156,8 +1263,9 @@ int main(int argc, char** argv) {
         const char* refinement_key = runtime::kSetAmdFlowRefinement.key;
         runtime::kSetAmdFlowRefinement.Commit(1.f);
         auto saved = adapter::Capture(presets::Scope::QUALITY, {{"name", "AMD refinement"}});
-        Check(saved.settings.value(refinement_key, 0u) == 1u && Read(refinement_key) == "1",
-              "High quality is saved to INI and captured in a Quality preset");
+        Check(!saved.settings.contains(refinement_key) && Read(refinement_key) == "1"
+                  && adapter::Capture(presets::Scope::FULL, {}).settings.at(refinement_key) == 1u,
+              "Shared motion settings are persisted and belong to Full, separately from NR quality.");
         const auto preview_import = [&](const presets::Document& document) {
           std::string error;
           Check(presets::Parse(presets::Serialize(document), &adapter::worker.document, &error), "read AMD refinement preset");
@@ -1166,21 +1274,25 @@ int main(int argc, char** argv) {
           adapter::Pump();
         };
         preview_import(saved);
-        Check(adapter::preview.settings.value(refinement_key, 0u) == 1u, "preset import keeps explicit High quality");
+        Check(!adapter::preview.settings.contains(refinement_key), "Quality import omits shared refinement.");
         std::string error;
         Check(adapter::Apply({.scope = presets::Scope::QUALITY}, false, false, &error)
                   && adapter::ReadSetting(refinement_key) == 1u,
               "a partial settings transaction keeps the current refinement");
-        for (const auto& settings : {Json::object(), Json{{refinement_key, 2u}}, Json{{refinement_key, "1"}}}) {
+        for (const auto& settings : {Json{{"NRAmdAnalysisDetail", 0u}}, Json{{refinement_key, 2u}}, Json{{refinement_key, "1"}}}) {
           preview_import({.scope = presets::Scope::QUALITY, .settings = settings});
-          const auto row = std::ranges::find_if(adapter::rows, [&](const auto& item) { return item.key == refinement_key; });
-          Check(row != adapter::rows.end() && row->apply && row->before == 1u && row->after == 0u && Read(refinement_key) == "1",
-                "missing or invalid imported refinement previews Standard before writing");
-          Check(adapter::Apply(adapter::preview, false, true, &error) && Read(refinement_key) == "0"
+          Check(adapter::Apply(adapter::preview, false, true, &error) && adapter::ReadSetting(refinement_key) == 1u,
+                "Older picture presets do not change shared motion settings.");
+          const presets::Document legacy{.scope = presets::Scope::FULL, .settings = settings};
+          const auto rows = adapter::Preview(legacy, true);
+          const auto row = std::ranges::find_if(rows, [&](const auto& item) { return item.key == refinement_key; });
+          Check(row != rows.end() && row->apply && row->before == 1u && row->after == 0u && Read(refinement_key) == "1",
+                "A legacy Full estimator selection previews Standard for missing or invalid refinement.");
+          Check(adapter::Apply(legacy, true, true, &error) && Read(refinement_key) == "0"
                     && adapter::ReadSetting(refinement_key) == 0u,
-                "applying an old or invalid preset replaces the live High quality choice with Standard");
+                "A compatible Full import restores the old estimator defaults.");
           Check(adapter::Undo(&error) && adapter::ReadSetting(refinement_key) == 1u,
-                "undo restores the previous High quality choice");
+                "Undo restores the previous high quality choice.");
         }
         runtime::kSetAmdFlowRefinement.Commit(0.f);
         adapter::have_preview = false;
@@ -1292,13 +1404,21 @@ int main(int argc, char** argv) {
       }
       for (const auto selected_scope : {presets::Scope::QUALITY, presets::Scope::QUALITY_MULTIPASS, presets::Scope::FULL}) {
         const auto document = adapter::Capture(selected_scope, {{"name", "Scope test"}});
-        const bool implicit_auto = renodx::addons::dlss5::fg_route_config::MfgRate(runtime::ReadFgRouteRaw()).implicit_auto;
+        const auto raw = runtime::ReadFgRouteRaw();
+        const bool implicit_auto = renodx::addons::dlss5::fg_route_config::MfgRate(raw).implicit_auto;
         for (const auto& rule : presets::FieldRules()) {
           const std::string_view key(rule.key);
           const bool implicit_rate = implicit_auto
               && (key == "NRDLSSMFGMultiplier" || key == "NRDLSSMFGDynamic"
                   || key == "NRDLSSMFGDynamicTarget" || key == "NRDLSSMFGDynamicMaximum");
-          const bool expected = !implicit_rate && rule.category != Category::EXCLUDED
+          const auto& local_rates = renodx::addons::dlss5::fg_route_config::local_rates;
+          const bool omitted = key == "NRIndependentXeFGStreamline" || key == "NRIndependentVFGPreferDriverPacing"
+              || (!raw.contains(key) && std::ranges::find(local_rates, key) != local_rates.end())
+              || (key == "NRPresentGuides" && !runtime::ReadPresentRestoreRaw(rule.key))
+              || ((key == "NRIndependentFGBackend" || key == "NRDLSSMFGModel" || key == "NRStreamlineLimiter"
+                   || key == "NRStreamlineLimitFps" || key == "NRIndependentFG" || key == "NRFrameGenerationInput")
+                  && !raw.contains(key));
+          const bool expected = !omitted && !implicit_rate && rule.category != Category::EXCLUDED
                                 && (selected_scope == presets::Scope::FULL || rule.category == Category::QUALITY
                                     || (selected_scope == presets::Scope::QUALITY_MULTIPASS && rule.category == Category::MULTIPASS
                                         && (rule.pass == 0 || rule.pass <= runtime::stack_passes.load())))
@@ -1325,6 +1445,8 @@ int main(int argc, char** argv) {
               "HDR protection survives INI reload and Full preset capture.");
         protection.Commit(protection.fallback);
       }
+      Check(runtime::ReadFgRouteIntent().ImplicitXeSS() && runtime::dlss_mfg_implicit_auto.load(),
+            "The Full round trip starts with implicit XeSS-FG Auto.");
       const auto stage_original = capture();
       const Json invalid_stages{{"NRPasses", 4u}, {"NRPass2Stage", 2u}, {"NRPass3Stage", 0u}, {"NRPass4Stage", 3u}};
       const auto invalid_stage_bytes = Bytes();
@@ -1362,6 +1484,9 @@ int main(int argc, char** argv) {
       std::string stage_error;
       Check(adapter::Undo(&stage_error), "Undo partial preset without changing stages.");
       Check(adapter::Apply(stage_original, true, true, &stage_error), "Restore original configuration before stage undo.");
+      Check(runtime::ReadFgRouteIntent().ImplicitXeSS() && runtime::dlss_mfg_implicit_auto.load()
+                && runtime::ReadDlssMfgDynamic().enabled,
+            "Applying Full to the same game cannot promote inherited local rates to an explicit fixed choice.");
       Check(Read(PRESENT_FRAMES_KEY) == "0" && runtime::present_frames.load() == 0u,
             "Explicit Full import with compatibility persists the Every present key as zero.");
       Check(apply(stage_settings, presets::Scope::QUALITY_MULTIPASS, false) && adapter::Undo(&stage_error)
@@ -1784,6 +1909,20 @@ int main(int argc, char** argv) {
       const auto game_two_bytes = Bytes();
       Check(game_two_bytes.find("Persistent=29") != std::string::npos && game_two_bytes.find("PresetPath=game-two.ini") != std::string::npos,
             "Game two unrelated sections remain intact.");
+      Check(runtime::ReadFgRouteIntent().ImplicitXeSS() && runtime::dlss_mfg_implicit_auto.load()
+                && runtime::ReadDlssMfgDynamic().enabled,
+            "A serialized Full preset keeps automatic FG cadence after import and restart.");
+      Check(apply({{"NRIndependentVFGDynamic", 0u}, {"NRIndependentXeFGDynamic", 0u},
+                   {"NRIndependentFGDynamicTargetFps", 0u}}), "Save explicit local rate defaults.");
+      runtime::LoadConfiguration();
+      const auto fixed = capture();
+      Check(Read("NRIndependentVFGDynamic") == "0" && Read("NRIndependentXeFGDynamic") == "0"
+                && Read("NRIndependentFGDynamicTargetFps") == "0"
+                && fixed.settings.at("NRIndependentVFGDynamic") == 0u && fixed.settings.at("NRIndependentXeFGDynamic") == 0u
+                && fixed.settings.at("NRIndependentFGDynamicTargetFps") == 0u
+                && !fixed.settings.contains("NRIndependentXeFGFrames") && !fixed.settings.contains("NRIndependentVFGMultiplier")
+                && !runtime::dlss_mfg_implicit_auto.load(),
+            "Explicit local zeros survive Full export without inventing a fixed multiplier.");
       base_directory = fixture_root;
       ini_path = fixture_ini;
       Check(Bytes() == game_one_bytes, "Game two import never writes game one's INI.");
@@ -2015,13 +2154,23 @@ int main(int argc, char** argv) {
     }
     using renodx::addons::dlss5::look::AccumulationMode;
     if (test_case == "new" || test_case == "empty-section") {
+      Check(runtime::first_install_evidence == runtime::profile_ui::FirstInstallEvidence::PROVEN_EMPTY
+                && runtime::kSetEnabled.Get() == 1.f && runtime::kSetSceneFeed.Get() == 1.f
+                && runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 0.f
+                && renodx::addons::dlss5::sr::profile_mode.load() == renodx::addons::dlss5::sr::GameMode::QUALITY
+                && runtime::kSetDlssSrPreset.Get() == 100.f && runtime::kSetDlssSrUnifiedRatio.Get() == 1.f
+                && runtime::kSetDlssSrGlobalRatio.Get() == 0.f && runtime::present_frames.load() == 1u
+                && runtime::kSetIndependentFg.Get() == 1.f && runtime::kSetFgInput.Get() == 5.f
+                && runtime::kSetIndependentVfgInferenceBackend.Get() == 1.f
+                && runtime::kSetFrayxelHudProtection.Get() == 0.f,
+            "A proven empty install arms Balanced before the first swapchain and SR feature.");
       const auto after_sr = runtime::LookSettingsSnapshots(true);
       const auto before_sr = runtime::LookSettingsSnapshots(false);
       Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::OFF)
                 && after_sr[0].accumulation == AccumulationMode::OFF && after_sr[0].accumulation_ms == 80.f
                 && before_sr[0].accumulation == AccumulationMode::OFF
-                && !runtime::temporal_guide_estimation_enabled.load(),
-            "first install defaults to Off at 80 ms without enabling guide estimation or pre-SR");
+                && runtime::TemporalGuideEstimationEnabled(),
+            "first install defaults to Off at 80 ms without requesting pre-SR or restricting fallback motion");
     }
     if (test_case.starts_with("accumulation-")) {
       const auto check = [&] {
@@ -2230,7 +2379,7 @@ int main(int argc, char** argv) {
                      return pass.accumulation_mode.Get() == static_cast<float>(AccumulationMode::OFF);
                    })
                 && runtime::LookSettingsSnapshots(true)[0].accumulation == AccumulationMode::OFF
-                && !runtime::temporal_guide_estimation_enabled.load(),
+                && runtime::TemporalGuideEstimationEnabled(),
             "factory reset saves Off for persisted passes and resets the dormant defaults");
       for (const auto& event : writes) {
         if (event.key == "ConfigVersion") Check(event.pair_present_at_global, "reset verifies restore defaults before stamp");
@@ -2274,6 +2423,11 @@ int main(int argc, char** argv) {
         Check(!saw_global, "an already current global schema does not need a second stamp");
         Check(WasWritten(SCOPE_KEY) && WasWritten(VERSION_KEY), "missing scope pair is initialized at current global schema");
         Check(Read("NRIntensity") == "0.75", "missing scope initialization preserves tuning");
+        Check(runtime::first_install_evidence == runtime::profile_ui::FirstInstallEvidence::EXISTING
+                  && runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetUnifiedDlssSr.Get() == 0.f
+                  && runtime::present_frames.load() == 0u && Read("NRIndependentFG") == "<absent>"
+                  && Read("NRUnifiedDLSSSR") == "<absent>" && Read("NRPresentFrames") == "<absent>",
+              "Filling in missing restore policies never installs Balanced over an existing game.");
         Check(Read("NRIndependentXeFGTensorCore") == "1" && Read("NRXeFGTensorCoreConfigVersion") == "1"
                   && WasWritten("NRXeFGTensorCoreConfigVersion"),
               "independent Tensor default migration still runs when the global schema is already current");

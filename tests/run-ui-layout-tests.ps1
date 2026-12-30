@@ -17,6 +17,7 @@ if ($MonitorSessionMode -and ($SnapshotMode -or $DevControlOnly -or
     throw 'Monitor session parity requires an explicit mode without snapshot, DEV-only or compiler environment overrides.'
 }
 . (Join-Path $PSScriptRoot 'test-support.ps1')
+. (Join-Path $PSScriptRoot 'test-inputs.ps1')
 $RetentionMode = @('Standard','Full','Acceptance') | Where-Object { $_ -ieq $RetentionMode } | Select-Object -First 1
 $OutputDirectory = Initialize-TestOutput $OutputDirectory -RetentionMode $RetentionMode
 $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -26,9 +27,11 @@ $executable = Join-Path $OutputDirectory 'ui-layout-tests.exe'
 $sources = @((Join-Path $SourceRoot 'tests/ui_layout_tests.cpp'))
 $sources += @('imgui.cpp','imgui_draw.cpp','imgui_tables.cpp','imgui_widgets.cpp') | ForEach-Object { Join-Path $imguiRoot $_ }
 if (-not $SnapshotMode -and -not $DevControlOnly -and -not $MonitorSessionMode) {
-$arguments = @('/nologo','/std:c++20','/EHsc','/O2','/MT','/utf-8','/DNOMINMAX',"/I$SourceRoot","/I$imguiRoot")
+$arguments = @('/nologo','/std:c++20','/EHsc','/O2','/MT','/utf-8','/DNOMINMAX',"/I$SourceRoot","/I$imguiRoot","/I$HostRoot/external/json/include")
 $arguments += $sources
-$arguments += @("/Fo$OutputDirectory/", "/Fe$executable")
+$layoutDependencies = Join-Path $OutputDirectory 'layout-dependencies'
+New-Item -ItemType Directory -Path $layoutDependencies | Out-Null
+$arguments += @("/Fo$OutputDirectory/", "/Fe$executable", '/sourceDependencies', ($layoutDependencies + '/'))
 Register-TestCompilerOutput $OutputDirectory -ObjectPath @($sources | ForEach-Object { Join-Path $OutputDirectory ([IO.Path]::GetFileNameWithoutExtension($_) + '.obj') }) -ExecutablePath $executable
 $arguments | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'layout-arguments.json') -Encoding utf8
 & cl.exe @arguments *> (Join-Path $OutputDirectory 'compile.log')
@@ -46,9 +49,12 @@ if ($DevControlOnly -or $MonitorSessionMode -eq 'On') { $arguments += '/DNR_NEXU
 if ($MonitorSessionMode -eq 'Off') { $arguments += '/UNR_NEXUS_DEV_CONTROL' }
 $arguments += @($projectInputs.Includes | ForEach-Object { "/I$_" })
 $arguments += $sources
-$arguments += @("/Fo$menuDirectory/", "/Fe$menuExecutable", '/link', '/OPT:REF', '/OPT:ICF') + $projectInputs.Libraries
-# The full monitor fixture needs more than the Windows linker's default stack.
-if ($MonitorSessionMode) { $arguments += '/STACK:2097152' }
+$menuDependencies = Join-Path $OutputDirectory 'menu-dependencies'
+New-Item -ItemType Directory -Path $menuDependencies | Out-Null
+$arguments += @("/Fo$menuDirectory/", "/Fe$menuExecutable", '/sourceDependencies', ($menuDependencies + '/'), '/link', '/OPT:REF', '/OPT:ICF') + $projectInputs.Libraries
+# The complete ordinary menu also runs the same large monitor fixtures.
+# Keep the existing 2 MiB test stack in all menu modes.
+$arguments += '/STACK:2097152'
 Register-TestCompilerOutput $OutputDirectory -ObjectPath @($sources | ForEach-Object { Join-Path $menuDirectory ([IO.Path]::GetFileNameWithoutExtension($_) + '.obj') }) -ExecutablePath $menuExecutable
 $arguments | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'menu-arguments.json') -Encoding utf8
 @{ sourceCommit=(& git --no-optional-locks -C $SourceRoot rev-parse HEAD)
@@ -63,6 +69,22 @@ $arguments | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirecto
     }) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'inputs.json') -Encoding utf8
 & cl.exe @arguments *> (Join-Path $OutputDirectory 'menu-compile.log')
 if ($LASTEXITCODE -ne 0) { throw "Production menu test build failed: $OutputDirectory/menu-compile.log" }
+$dependencyFiles = @(Get-ChildItem -LiteralPath $menuDependencies -Filter '*.json' -File | ForEach-Object FullName)
+if (!$SnapshotMode -and !$DevControlOnly -and !$MonitorSessionMode) {
+    $dependencyFiles += @(Get-ChildItem -LiteralPath $layoutDependencies -Filter '*.json' -File | ForEach-Object FullName)
+}
+$receipt = Get-Content -LiteralPath (Join-Path $OutputDirectory 'inputs.json') -Raw | ConvertFrom-Json -AsHashtable
+$fontFiles = @($receipt.fonts | ForEach-Object { Join-Path $env:WINDIR "Fonts/$($_.name)" })
+$receipt.inputs = @(Get-ReleaseTestInputHashes (@($receipt.inputs | ForEach-Object path) +
+    (Get-ReleaseTestCompilerInputs $dependencyFiles) + (Get-ReleaseTestLinkInputs $projectInputs.Libraries) +
+    $fontFiles + @((Join-Path $PSScriptRoot 'test-inputs.ps1'))))
+$receipt.compiler = (Get-Command cl.exe).Source
+$receipt.compilerSha256 = (Get-FileHash -LiteralPath $receipt.compiler).Hash
+$receipt.compilerEnvironment = @{CL=$env:CL;_CL_=$env:_CL_;INCLUDE=$env:INCLUDE;LIB=$env:LIB}
+$receipt.dependencies = @(Get-ReleaseTestInputHashes $dependencyFiles)
+$receipt.arguments = @(Get-ReleaseTestInputHashes (@((Join-Path $OutputDirectory 'menu-arguments.json')) +
+    @(if (!$SnapshotMode -and !$DevControlOnly -and !$MonitorSessionMode) { Join-Path $OutputDirectory 'layout-arguments.json' })))
+$receipt | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'inputs.json') -Encoding utf8
 $previousSnapshotMode = $env:NR_NEXUS_UI_SNAPSHOTS
 $previousAdaptiveOnly = $env:NR_NEXUS_ADAPTIVE_UI_ONLY
 $previousDevControlOnly = $env:NR_NEXUS_DEV_CONTROL_ONLY

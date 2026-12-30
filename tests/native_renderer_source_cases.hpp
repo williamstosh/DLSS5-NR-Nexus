@@ -27,6 +27,10 @@ inline void CheckRecordings(Gpu& gpu) {
   renderer::devices.emplace(gpu.device.Get(), owner);
   renderer::has_renderer = true;
   auto* list = gpu.list.Get();
+  renderer::OnReset(list, nullptr);
+  Check(!renderer::lists.contains(list), "a device without composition descriptor coverage cannot record HDR pairs");
+  // This fixture supplies the six observed descriptor operations directly.
+  owner->composition_descriptors = true;
   const auto before = submission::RecordingIdentity(list);
   submission::OnCommandListReset(list);
   renderer::OnReset(list, nullptr);

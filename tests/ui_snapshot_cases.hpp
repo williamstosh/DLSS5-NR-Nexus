@@ -36,45 +36,128 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     float summary_width = 0.f;
     bool monitor_minimal = false;
   };
-  const char* pages[] = {"quality", "multipass", "diagnostics", "advanced", "frame-generation"};
+  const char* pages[] = {"quality", "multipass", "diagnostics", "advanced", "frame-generation", "upscaling"};
   std::vector<Scenario> scenarios;
   if (!docs_only) {
+    for (int language : {1, 14}) {
+      for (const auto page : ui::menu_navigation::kPageOrder) {
+        const int index = static_cast<int>(page);
+        scenarios.push_back({.id = "six-page-" + std::to_string(index) + (language == 14 ? "-zh" : "-en"),
+            .page = index, .action = "six-page", .language = language,
+            .width = language == 14 ? 450.f : 1000.f, .font = 20.f, .passes = 2});
+      }
+    }
+    // Each public theme gets the same real Overview and both viewport widths.
+    // Use the normal page interaction fixture, not a second presentation UI.
+    for (const auto& theme : ui::kThemes) {
+      for (int language : {1, 14}) {
+        scenarios.push_back({.id = std::string("six-page-theme-") + theme.slug + (language == 14 ? "-zh" : "-en"),
+            .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW), .action = "six-page",
+            .theme = theme.id, .language = language,
+            .width = language == 14 ? 450.f : 1080.f, .font = 20.f, .passes = 2});
+      }
+    }
+    for (const auto& theme : ui::kThemes) {
+      for (bool wide : {true, false}) {
+        scenarios.push_back({.id = std::string("concept-glass-") + theme.slug + (wide ? "-wide" : "-narrow"),
+            .action = "concept-glass", .theme = theme.id, .language = wide ? 1 : 14,
+            .width = wide ? 1280.f : 450.f, .font = 20.f});
+      }
+    }
+    for (const bool wide : {true, false}) {
+      scenarios.push_back({.id=wide?"controller-artwork-switch2-wide":"controller-artwork-switch2-narrow",
+          .page=static_cast<int>(ui::menu_navigation::Page::GENERAL),.action="six-page",
+          .theme=ui::ThemeId::NEON_VIOLET,.language=wide?1:14,.width=wide?1280.f:450.f,.font=20.f});
+      scenarios.push_back({.id = wide ? "overview-gauge-wide" : "overview-gauge-narrow",
+          .action = "overview-gauge", .theme = ui::ThemeId::NEON_VIOLET, .language = wide ? 1 : 14,
+          .width = wide ? 1280.f : 450.f, .font = 20.f});
+    }
+    for (int language = 1; language <= ui::kLanguageCount; ++language) {
+      scenarios.push_back({.id = std::string("overview-window-hint-") + ui::kLanguages[language - 1].code,
+          .action = "overview-window-hint", .theme = ui::ThemeId::NEON_VIOLET,
+          .language = language, .width = 450.f, .font = 20.f});
+    }
+    scenarios.push_back({.id = "overview-window-hint-wide-en", .action = "overview-window-hint",
+        .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1250.f, .font = 20.f});
+    for (const int language : {1, 14}) {
+      scenarios.push_back({.id = (language == 14 ? "welcome-zh" : "welcome-en"),
+          .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW), .action = "welcome",
+          .theme = ui::ThemeId::NEON_VIOLET, .language = language,
+          .width = (language == 14 ? 450.f : 1080.f), .font = 20.f});
+    }
+    // The responsive matrix exposed the 320px large-font Overview boundary
+    // with a real first-run card, not just an isolated metric widget.
+    scenarios.push_back({.id = "welcome-compact-en", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "welcome", .theme = ui::ThemeId::CYBER_NEON, .language = 1, .width = 320.f, .font = 26.f});
+    scenarios.push_back({.id = "overview-community-compact-en", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "overview-community", .theme = ui::ThemeId::CYBER_NEON, .language = 1, .width = 320.f, .font = 39.f});
+    scenarios.push_back({.id = "overview-community-zh", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "overview-community", .theme = ui::ThemeId::NEON_VIOLET, .language = 14, .width = 450.f, .font = 20.f});
+    scenarios.push_back({.id = "overview-community-open-en", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "overview-community-open", .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1080.f, .font = 20.f});
+    scenarios.push_back({.id = "overview-community-open-zh", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "overview-community-open", .theme = ui::ThemeId::NEON_VIOLET, .language = 14, .width = 450.f, .font = 20.f});
+    scenarios.push_back({.id = "overview-community-known-zh", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "overview-community-known", .theme = ui::ThemeId::NEON_VIOLET, .language = 14, .width = 450.f, .font = 20.f});
+    for (const bool middle : {true, false}) {
+      scenarios.push_back({.id = middle ? "tab-motion-mid" : "tab-motion-end", .action = "tab-motion",
+          .theme = ui::ThemeId::NEON_VIOLET, .language = 1, .width = 1280.f, .font = 20.f});
+    }
+    for (const int language : {1, 2, 14}) {
+      scenarios.push_back({.id = std::string("scene-summary-") + (language == 1 ? "en" : language == 2 ? "de" : "zh"),
+          .action = "scene-summary", .language = language, .width = language == 1 ? 1080.f : 450.f, .font = 20.f});
+    }
     for (const char* action : {"updates-checking", "updates-available", "updates-error",
                                "updates-downloading", "updates-complete"}) {
       scenarios.push_back({.id = action, .page = 3, .action = action});
     }
     for (int language : {1, 14}) {
       const std::string suffix = (language == 14 ? "-zh" : "-en");
+      scenarios.push_back({.id = "floating-host" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+                           .action = "floating-host", .language = language, .width = 1280.f, .font = 20.f});
+      scenarios.push_back({.id = "gamepad-host" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+                           .action = "gamepad-host", .language = language, .width = 1280.f, .font = 20.f});
+      scenarios.push_back({.id = "gamepad-embedded" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+                           .action = "gamepad-host", .language = language, .width = 450.f, .font = 20.f});
+      scenarios.push_back({.id = "floating-host-violet" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+                           .action = "floating-host", .theme = ui::ThemeId::NEON_VIOLET, .language = language,
+                           .width = 1280.f, .font = 20.f});
+      scenarios.push_back({.id = "layer-view" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS),
+                           .action = "layer-view", .language = language, .width = language == 14 ? 450.f : 1080.f, .font = 20.f});
+      for (const std::string action : {"scene-rules", "compatibility-report"}) {
+        scenarios.push_back({.id = action + suffix, .page = static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS),
+                             .action = action, .language = language, .width = language == 14 ? 480.f : 760.f, .font = 20.f});
+      }
       scenarios.push_back({.id = "carrier-controls" + suffix, .action = "carrier-controls", .language = language,
                            .width = (language == 14 ? 480.f : 760.f), .font = 22.f});
       scenarios.push_back({.id = "dlss-sr" + suffix, .action = "r7-dlss-sr", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 1});
       scenarios.push_back({.id = "video-sr" + suffix, .action = "r7-video-sr", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 2});
-      scenarios.push_back({.id = "sdr-hdr" + suffix, .action = "r7-sdr-hdr", .language = language,
+      scenarios.push_back({.id = "sdr-hdr" + suffix, .page = 3, .action = "r7-sdr-hdr", .language = language,
                            .width = (language == 14 ? 500.f : 760.f), .font = 22.f, .passes = 1});
-      scenarios.push_back({.id = "sdr-hdr-hans-advanced" + suffix, .action = "r7-sdr-hdr", .language = language,
+      scenarios.push_back({.id = "sdr-hdr-hans-advanced" + suffix, .page = 3, .action = "r7-sdr-hdr", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 1});
-      scenarios.push_back({.id = "frame-generation" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-restart", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "frame-generation-vfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation-vfg" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-vfg", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "frame-generation-dlss-mfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation-dlss-mfg" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-dlss-mfg", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "frame-generation-dlss-mfg-vfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation-dlss-mfg-vfg" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-dlss-mfg-vfg", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "frame-generation-frayxel" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation-frayxel" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-frayxel", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "frame-generation-f11" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation-f11" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-f11", .language = language});
-      scenarios.push_back({.id = "motion-estimator" + suffix, .action = "motion-estimator", .language = language,
+      scenarios.push_back({.id = "motion-estimator" + suffix, .page = 3, .action = "motion-estimator", .language = language,
                            .width = (language == 14 ? 665.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "amd-flow-feedback" + suffix, .action = "amd-flow-feedback", .language = language,
+      scenarios.push_back({.id = "amd-flow-feedback" + suffix, .page = 3, .action = "amd-flow-feedback", .language = language,
                            .width = 480.f});
     }
     scenarios.push_back({.id = "carrier-controls-light", .action = "carrier-controls",
@@ -82,6 +165,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     scenarios.push_back({.id = "updates-available-en", .page = 3, .action = "updates-available",
                          .language = 1, .width = 450.f});
     scenarios.push_back({.id = "updates-complete-en", .page = 3, .action = "updates-complete", .language = 1});
+    for (int language : {1, 14}) {
+      const auto suffix = (language == 14 ? "-zh" : "-en");
+      scenarios.push_back({.id = std::string("updates-current-highlights") + suffix, .page = 3,
+          .action = "updates-current-highlights", .language = language, .width = 450.f});
+      scenarios.push_back({.id = std::string("updates-available-highlights") + suffix, .page = 3,
+          .action = "updates-available-highlights", .language = language, .width = 450.f});
+    }
     scenarios.push_back({.id = "adaptive-resolution", .action = "adaptive-resolution", .language = 1});
     scenarios.push_back({.id = "adaptive-resolution-zh", .action = "adaptive-resolution", .language = 14});
     for (int language : {1, 14}) {
@@ -93,6 +183,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .action = "r7-common", .width = width});
     }
     scenarios.push_back({.id = "r7-quality-expanded", .action = "r7-expanded", .language = 1});
+    scenarios.push_back({.id = "scene-general-expanded-en", .page = 3, .action = "r7-expanded", .language = 1});
+    scenarios.push_back({.id = "scene-general-expanded-zh", .page = 3, .action = "r7-expanded", .language = 14});
+    for (int language : {1, 14}) {
+      const std::string suffix = language == 14 ? "-zh" : "-en";
+      scenarios.push_back({.id = "scene-overview" + suffix, .action = "scene-overview", .language = language});
+      scenarios.push_back({.id = "scene-upscaling" + suffix, .page = 5, .action = "scene-upscaling", .language = language});
+    }
     scenarios.push_back({.id = "r7-control-mask-depth-fine", .action = "r7-depth-fine", .language = 1});
     scenarios.push_back({.id = "control-mask-depth-zh", .action = "r7-depth-fine", .width = 600.f});
     scenarios.push_back({.id = "r7-quality-collapsed", .action = "r7-collapsed"});
@@ -223,7 +320,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     scenarios.push_back({.id = "a-stage-narrow", .page = 1, .action = "a-stage-preview", .width = 600.f, .font = 24.f});
     for (const int language : {1, 14}) {
       const std::string suffix = language == 1 ? "-en" : "-zh";
-      for (const char* action : {"b-hud-compact", "b-hud-detailed", "b-hud-edit", "b-hud-hidden", "b-hud-keep", "b-hud-menuclose"}) {
+      for (const char* action : {"b-hud-minimal", "b-hud-compact", "b-hud-detailed", "b-hud-trends", "b-hud-edit", "b-hud-hidden", "b-hud-keep", "b-hud-menuclose"}) {
         scenarios.push_back({.id = std::string(action) + suffix, .action = action, .language = language, .width = 1500.f});
       }
     }
@@ -269,6 +366,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                          .action = "restore-all-confirmation", .language = 1, .width = 450.f});
     scenarios.push_back({.id = "quality-viewport", .action = "viewport"});
     scenarios.push_back({.id = "status-details", .action = "status-details"});
+    scenarios.push_back({.id = "header-profile-wide", .page = 1, .action = "header-profile-selector",
+        .theme = ui::ThemeId::OBSIDIAN, .language = 1, .width = 1080.f});
+    scenarios.push_back({.id = "header-profile-narrow", .page = 3, .action = "header-profile-selector",
+        .theme = ui::ThemeId::OBSIDIAN, .language = 14, .width = 450.f});
+    scenarios.push_back({.id = "monitor-diy-edit-wide", .action = "monitor-diy-edit", .language = 1, .width = 1080.f});
+    scenarios.push_back({.id = "monitor-diy-edit-narrow", .action = "monitor-diy-edit", .language = 14, .width = 450.f});
+    scenarios.push_back({.id = "issue-report-review-en", .page = 2, .action = "issue-report-review", .language = 1, .width = 1080.f});
+    scenarios.push_back({.id = "issue-report-ready-zh", .page = 2, .action = "issue-report-ready", .language = 14, .width = 520.f});
     for (const char* action : {"slot-context", "official-context", "slot-rename", "slot-copy", "slot-export", "slot-import", "slot-clear"}) {
       scenarios.push_back({.id = action, .action = action});
     }
@@ -382,12 +487,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const std::string suffix = (language == 14 ? "-zh" : "");
       scenarios.push_back({.id = "doc-dlss-sr" + suffix, .action = "r7-dlss-sr",
                            .language = language, .doc_role = "dlss-sr", .passes = 1});
-      scenarios.push_back({.id = "doc-fg-route" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "doc-fg-route" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-dlss-mfg-vfg", .language = language, .width = 760.f,
                            .font = 22.f, .doc_role = "fg-route"});
       scenarios.push_back({.id = "doc-video-sr" + suffix, .action = "r7-video-sr",
                            .language = language, .doc_role = "video-sr", .passes = 2});
-      scenarios.push_back({.id = "doc-sdr-hdr" + suffix, .action = "r7-sdr-hdr",
+      scenarios.push_back({.id = "doc-sdr-hdr" + suffix, .page = 3, .action = "r7-sdr-hdr",
                            .language = language, .doc_role = "sdr-hdr", .passes = 1});
       scenarios.push_back({.id = "doc-updates" + suffix, .page = 3, .action = "updates-complete",
                            .language = language, .doc_role = "updates"});
@@ -431,7 +536,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                   "Rename is an inline editor and delete uses an inline consent checkbox; neither is a modal in the production UI.",
                                   "Snapshot scenarios do not execute file rename/delete, preset apply, or custom-slot writes.",
                                   "Reset confirmations are production modals; the report description wizard remains inline.",
-                                  "Report collection, screenshot capture, attachments, ZIP saving, upload and browser submission are not executed or captured."}}};
+                                  "Dedicated report cases collect and pack only isolated synthetic fixture text; the browser, clipboard, screenshot and platform attachment are not executed."}}};
   for (const auto& scenario : scenarios) {
     if (filters.empty() || std::ranges::any_of(filters, [&](const auto& filter) {
       return filter == scenario.id || filter == pages[scenario.page];
@@ -440,6 +545,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
   check(!registry["expected"].empty(), "UI snapshot selection is empty");
   runtime::ui_classic_layout = false;
   ui::expand_all_sections = false;
+  // The loader regression that precedes capture applied a different synthetic preset.
+  manager::undo.clear();
+  manager::notice.clear();
+  manager::active_name.clear();
+  manager::active_settings = Json::object();
   runtime::hook_point = runtime::kHookPresent;
   runtime::stack_passes = 4;
   runtime::pass_follow[0] = false;
@@ -501,6 +611,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     if (std::find(registry["expected"].begin(), registry["expected"].end(), scenario.id)
         == registry["expected"].end()) continue;
     const bool round_seven = scenario.action.starts_with("r7-");
+    const bool scene_quality = scenario.id == "r7-quality-expanded" || scenario.id == "quality-expanded";
+    const bool scene_general = scenario.id.starts_with("scene-general-expanded");
+    const bool scene_overview = scenario.action == "scene-overview";
+    const bool scene_upscale = scenario.action == "scene-upscaling";
     const bool sr_snapshot = scenario.action == "r7-dlss-sr";
     const bool video_sr_snapshot = scenario.action == "r7-video-sr";
     const bool hdr_snapshot = scenario.action == "r7-sdr-hdr";
@@ -513,6 +627,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto saved_vulkan_ready = runtime::temporal_vulkan_present_ready.load();
     const bool edit_reuse_snapshot = scenario.action == "edit-reuse-enabled";
     const bool updates_snapshot = scenario.action.starts_with("updates-");
+    const bool rules_snapshot = scenario.action == "scene-rules";
+    const bool report_snapshot = scenario.action == "compatibility-report";
     const bool carrier_snapshot = scenario.action == "carrier-controls";
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
     const bool fg_mfg_frayxel_snapshot = scenario.action == "frame-generation-frayxel";
@@ -525,7 +641,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     namespace temporal_client = renodx::addons::dlss5::temporal_backend::client;
     std::shared_ptr<temporal_client::Module> saved_amd_flow_module;
     std::function<void()> restore_hotkey_fixture;
+    std::function<void()> restore_floating_fixture;
     update::Snapshot update_evidence;
+    const auto sample_highlights = update::internal::ParseHighlights(
+        R"({"schema":1,"version":"9.8.7","locales":{"en":["Synthetic first highlight.","Synthetic second highlight.","Synthetic third highlight."],"zh-Hans":["合成第一项速览。","合成第二项速览。","合成第三项速览。"]}})", "9.8.7");
     std::optional<ui::driver_settings::State> saved_carrier_state;
     if (carrier_snapshot) {
       auto& control = ui::driver_settings::state;
@@ -561,7 +680,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (scenario.language == 1) {
         carrier_sr_fixture = {.state = video::State::ACTIVE, .input_width = 1920, .input_height = 1080,
             .output_width = 3840, .output_height = 2160, .before = 1, .accepted = 16,
-            .sr_motion = "nvof", .sr_depth = "current_or_plane", .reason = "active"};
+            .sr_motion = "nvof", .sr_depth = "current_or_plane", .reason = "active",
+            .carrier = {42, 2, 3, 16}, .accepted_ns = 500};
       }
     }
     if (updates_snapshot) {
@@ -574,8 +694,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         update_evidence.check_state = update::CheckState::FAILED;
         update_evidence.check_error = {.code = update::Error::NETWORK, .os_code = 12007};
       } else {
-        update_evidence.release = UpdateUiRelease();
-        update_evidence.check_state = update::CheckState::UPDATE_AVAILABLE;
+        auto release = UpdateUiRelease();
+        if (scenario.action == "updates-current-highlights") {
+          release->version = NR_NEXUS_VERSION;
+          update_highlights_fixture = &sample_highlights;
+        } else if (scenario.action == "updates-available-highlights") {
+          release->version = "65535.0.0";
+          release->highlights = sample_highlights;
+        }
+        update_evidence.release = release;
+        update_evidence.check_state = (scenario.action == "updates-current-highlights"
+            ? update::CheckState::UP_TO_DATE : update::CheckState::UPDATE_AVAILABLE);
         update_evidence.settings.download_directory = LR"(C:\Downloads\NR Nexus)";
         if (scenario.action == "updates-downloading") {
           update_evidence.download_state = update::DownloadState::DOWNLOADING;
@@ -615,6 +744,28 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
     }
     const auto profile_state_before = profile::state;
+    const auto saved_dx11_route = runtime::dx11_route.load();
+    const bool saved_dx11_swapchain = runtime::d3d11_swapchain_seen.load();
+    const bool saved_dx12_swapchain = runtime::d3d12_swapchain_seen.load();
+    const bool saved_dx12_present = runtime::d3d12_present_seen.load();
+    if (scene_quality || scene_general || scene_overview || scene_upscale) {
+      // Keep the DX12 receipt scenarios separate. These two Quality views show a native DX11 session.
+      runtime::dx11_route = runtime::kDx11RouteNative;
+      runtime::d3d11_swapchain_seen = true;
+      runtime::d3d12_present_seen = false;
+      runtime::d3d12_swapchain_seen = false;
+      if (!round_seven) {
+        for (const auto* setting : {&runtime::kSetUnifiedDlssSr, &runtime::kSetDlssSrMode, &runtime::kSetSceneFeed,
+                                    &runtime::kSetDlssSrUnifiedRatio, &runtime::kSetDlssSrGlobalRatio}) {
+          round_seven_restore.emplace_back(setting, setting->Get());
+        }
+      }
+      runtime::kSetUnifiedDlssSr.Store(1.f);
+      runtime::kSetDlssSrUnifiedRatio.Store(1.f);
+      runtime::kSetDlssSrGlobalRatio.Store(0.f);
+      runtime::kSetDlssSrMode.Store(scenario.language == 14 ? 6.f : 0.f);
+      runtime::kSetSceneFeed.Store(1.f);
+    }
     monitor_fixture = nullptr;
     synthetic_monitor_standalone = false;
     synthetic_monitor_independent = false;
@@ -622,6 +773,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     hud_fixture = false;
     independent_hud_fixture = false;
     runtime::monitor_requested = false;
+    runtime::ui_monitor_edit_requested = false;
     // Reopening the host menu restores this preference even if the window is currently hidden.
     runtime::monitor_visible_preference = false;
     runtime::monitor_snapshot = {};
@@ -641,7 +793,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     runtime::ui_theme_choice = scenario.theme;
     runtime::ui_language_choice = scenario.language;
     runtime::RefreshUiLanguage();
-    runtime::ui_menu_page = (fg_panel_snapshot ? static_cast<int>(fg_panel::Page::QUALITY) : scenario.page);
+    const auto production_page = [&] {
+      using Page = ui::menu_navigation::Page;
+      if (scenario.action == "six-page" || scenario.action == "floating-host" || scenario.action == "gamepad-host"
+          || scenario.action == "concept-glass" || scenario.action == "overview-gauge"
+          || scenario.action == "overview-window-hint" || scenario.action.starts_with("overview-community")
+          || scenario.action == "welcome"
+          || scenario.action == "scene-summary"
+          || scenario.action == "tab-motion") return static_cast<Page>(scenario.page);
+      if (scene_overview) return Page::OVERVIEW;
+      if (scene_upscale) return Page::UPSCALING;
+      if (sr_snapshot || video_sr_snapshot) return Page::UPSCALING;
+      if (carrier_snapshot) return Page::GENERAL;
+      if (scenario.action.starts_with("updates-")) return Page::DIAGNOSTICS;
+      if (scenario.action.starts_with("profile") || scenario.action.starts_with("preset")
+          || scenario.action.starts_with("slot-") || scenario.action.starts_with("auxiliary-")
+          || scenario.action == "official-context" || scenario.action == "custom-slot-create"
+          || scenario.action == "restore-confirmation" || scenario.action == "status-details" || scenario.action == "monitor-diy-edit"
+          || scenario.id.find("presets") != std::string::npos) return Page::OVERVIEW;
+      if (scenario.page == 0 || scenario.page == 1) return Page::NEURAL_RENDERING;
+      return static_cast<Page>(scenario.page);
+    }();
+    runtime::ui_menu_page = static_cast<int>(fg_panel_snapshot ? ui::menu_navigation::Page::OVERVIEW : production_page);
+    runtime::ui_return_page.reset();
+    runtime::ui_open_motion_settings = false;
+    runtime::ui_open_driver_settings = false;
     struct UnboundDxgiChain final : IDXGISwapChain {
       unsigned live_rate_reads = 0;
       std::optional<renodx::addons::dlss5::temporal_backend::dlss_mfg::LiveRateStatus> rate;
@@ -694,7 +870,77 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT*) override { return E_NOTIMPL; }
     };
     std::optional<UnboundDxgiChain> fg_native;
+    std::unique_ptr<OutputRuntimeFixture> sr_runtime;
     std::optional<OutputRuntimeFixture> fg_runtime;
+    namespace report_feed = renodx::addons::dlss5::scene_feed;
+    namespace report_db = report_feed::database;
+    namespace report_ui = runtime::compatibility_report;
+    std::unique_ptr<OutputRuntimeFixture> report_output;
+    const report_db::ViewProvider* previous_provider = nullptr;
+    bool previous_feed = false;
+    if (rules_snapshot || report_snapshot) {
+      check(runtime::issue_report::step.load() == report_ui::Step::kClosed && !runtime::issue_report::worker_active.load(),
+            "the isolated report panel starts without an active report");
+      if (rules_snapshot) {
+        static const report_db::ViewProvider provider{.share = [] {
+          static const auto view = std::make_shared<const report_db::View>(report_db::View{
+              .game_id = "sample-game", .api = "dx12", .route = "carrier",
+              .fields = {{.field = "depth", .method = "depth.copy", .state = "confirmed", .source = "shared",
+                          .score = 98, .route = "bridge", .layout = "1122334455667788"},
+                         {.field = "motion", .method = "motion.decode", .state = "learning", .source = "local",
+                          .score = 74, .en = "Check whether TAA is enabled in the game.", .zh = "请检查游戏中是否已开启 TAA。",
+                          .missing = true, .route = "carrier", .layout = "aabbccddeeff0011"}},
+              .data_version = 12, .pending_version = 13});
+          return view;
+        }};
+        previous_feed = report_feed::enabled.exchange(true);
+        previous_provider = report_db::view_provider.exchange(&provider);
+        report_output = std::make_unique<OutputRuntimeFixture>();
+        check(static_cast<bool>(report_output->output), "the rule panel has an isolated mock output");
+      } else {
+        // Seed only the in-memory editor. Collection, file and Shell actions
+        // stay untouched, including when the dashboard runs without a GPU.
+        runtime::issue_report::step = report_ui::Step::kCompatibility;
+        auto& editor = report_ui::editor;
+        editor = {};
+        editor.manual = true; // The retained v1 editor has its own published preview.
+        auto& input = editor.report;
+        input.id = "community-2026-01-02-sample";
+        input.date = "2026-01-02";
+        input.game_id = "sample-game";
+        input.api = "dx12";
+        input.route = "carrier";
+        input.gpu = "Sample GPU";
+        input.driver = "1.0";
+        input.scene_feed = input.nr_requested = true;
+        input.results[0] = {.status = report_ui::submission::Status::PASSED, .motion = "nvof", .depth = "discovered"};
+        input.rules = Json::parse(R"([{
+          "rule_id":"sample-motion","revision":1,"game_id":"sample-game","game_build":null,"engine":"Sample",
+          "api":"dx12","route":"carrier","layout":"aabbccddeeff0011","match":{},"settings":[],"sources":[],"history":[],
+          "fields":[{"field":"motion","method":"motion.decode","format":34,"value":"plain/uv/x-/y-","words":[],
+                     "confidence":{"score":0,"state":"learning","source":"local","evidence_ids":[],
+                                   "verified_sessions":0,"layout":"aabbccddeeff0011","last_verified_at":null,"contradictions":0}}]
+        }])");
+        input.notes = scenario.language == 14 ? "DemoPlayer 在关闭 TAA 后使用运动估算。" : "DemoPlayer used motion estimation with TAA off.";
+        std::memcpy(editor.game_id, input.game_id.c_str(), input.game_id.size() + 1);
+        std::memcpy(editor.notes, input.notes.c_str(), input.notes.size() + 1);
+      }
+      draw_scene_report = [&] {
+        if (report_output) {
+          const auto output = report_output->output;
+          const auto now = runtime::SteadyNowNs();
+          const auto sequence = static_cast<uint64_t>(ImGui::GetFrameCount());
+          const report_feed::Frame base{.output = output, .source = {.source = 5, .generation = 1, .sequence = sequence},
+                                        .time = {.ticks = now, .clock = 1}, .region = {.width = 1920, .height = 1080}};
+          const auto plan = report_feed::Resolve(base, {.nr = true, .allow_estimation = true},
+              {.depth = true, .exact_view = true, .depth_source = report_feed::Source::DISCOVERED});
+          report_feed::Observe(base, output.generation, plan, now);
+          report_feed::Record(output, output.generation, sequence, report_feed::Consumer::NR,
+                              report_feed::Source::NVOF, report_feed::Source::DISCOVERED);
+        }
+        runtime::DrawIssueReport(report_output.get());
+      };
+    }
     fg_panel::Settings saved_fg_confirmation;
     decltype(runtime::independent_fg_saved.parameters) saved_fg_parameters;
     decltype(runtime::independent_fg_saved.expected) saved_fg_disk_expected;
@@ -732,7 +978,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     constexpr std::array fg_settings{&runtime::kSetIndependentFg, &runtime::kSetIndependentDxgiBackend,
                                      &runtime::kSetMotionEstimator, &runtime::kSetNvofInputWidth,
                                      &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
-                                     &runtime::kSetTemporalGuideEstimation,
+                                     &runtime::kSetSceneFeed,
                                      &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel, &runtime::kSetIndependentVfgInferenceBackend, &runtime::kSetIndependentVfgFlowShortSide,
                                      &runtime::kSetIndependentVfgDynamic, &runtime::kSetIndependentVfgDynamicMaximum,
                                      &runtime::kSetIndependentFgDynamicTarget,
@@ -898,7 +1144,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::profile_feedback_until_ns = 0;
       }
     }
-    runtime::ui_selected_pass = ((scenario.action == "pass-first" || scenario.action == "r2-pass1") ? 0 : 1);
+    // The former Quality and Multi-Pass scenarios now share one NR page. Only Pass 1 draws the base editor.
+    runtime::ui_selected_pass = (scenario.page == 1 && scenario.action != "pass-first" && scenario.action != "r2-pass1") ? 1 : 0;
     runtime::hook_point = runtime::kHookPresent;
     runtime::stack_passes = 4;
     runtime::preset = 0;
@@ -919,7 +1166,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::vulkan_present_seen = false;
       runtime::stage_source_rr = false;
     }
-    if (scenario.action == "gpu-pass-diagnostics" || scenario.action == "status-details") {
+    if (scenario.action == "gpu-pass-diagnostics" || scenario.action == "status-details" || scenario.action == "monitor-diy-edit") {
       namespace timers = renodx::addons::dlss5::gpu_timers;
       for (auto& timing : timers::stage_stats) timing = {};
       auto& sample = timers::stage_stats[1];
@@ -1126,11 +1373,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     ui::MonitorInputs window_evidence;
     const bool round_five_monitor = scenario.action.starts_with("r5-monitor");
     auto window_history = (round_five_monitor ? std::make_unique<ui::MonitorHistory>() : nullptr);
-    const bool synthetic_window = round_five_monitor || (scenario.action.starts_with("r3-")
+    const bool scene_summary_window = scenario.action == "scene-summary";
+    const bool synthetic_window = round_five_monitor || scene_summary_window || (scenario.action.starts_with("r3-")
         && scenario.action != "r3-hotkey" && scenario.action != "r3-fixed-scale" && scenario.action != "r3-custom-scale");
     if (synthetic_window) {
-      window_evidence.card = {.tone = ui::CardTone::kGood, .glyph = ui::CardGlyph::kCheck,
-                              .title = "Neural Rendering is on"};
+      window_evidence.card = {.id = ui::CardId::kActive, .tone = ui::CardTone::kGood,
+                              .glyph = ui::CardGlyph::kCheck, .title = "Neural Rendering is on"};
       window_evidence.current_conclusion = "Synthetic clean window";
       window_evidence.recent = {.available = true, .ready = true, .eligible = 120, .injected = 120,
                                 .last_sample_ns = 1'000'000'000LL};
@@ -1138,6 +1386,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       window_evidence.pass_count = (scenario.action == "r3-pass1" ? 1u : (scenario.action == "r3-pass4" ? 4u : 2u));
       if (round_five_monitor) {
         window_evidence.pass_count = scenario.monitor_passes;
+        window_evidence.super_resolution = "Synthetic SR 67%";
+        // Controlled UI states for showing both the normal and mixed
+        // minimalist status icons; not a physical game receipt.
+        if (scenario.monitor_minimal) {
+          const bool mixed = scenario.id.ends_with("-zh");
+          window_evidence.sr_state = mixed ? ui::MonitorFeatureState::PENDING : ui::MonitorFeatureState::ACTIVE;
+          window_evidence.fg_state = mixed ? ui::MonitorFeatureState::WARNING : ui::MonitorFeatureState::ACTIVE;
+        }
       }
       runtime::hook_point = runtime::kHookRender;
       runtime::stack_passes = window_evidence.pass_count;
@@ -1200,7 +1456,29 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       // Match the independent window used by the runtime monitor. The older
       // r3 fixtures still exercise the inline monitor and its disclosure.
       synthetic_monitor_independent = round_five_monitor;
-      synthetic_monitor_state.open = true;
+      synthetic_monitor_state.open = !scene_summary_window;
+      if (scene_summary_window) {
+        namespace feed = renodx::addons::dlss5::scene_feed;
+        feed::Snapshot source;
+        source.frame.output = {.swapchain = 123, .generation = 1};
+        source.frame.source.sequence = 9;
+        source.observed_ns = 44;
+        source.plan.demand = {.nr = true, .sr = true, .fg = true};
+        source.plan.availability = feed::Availability::LOST;
+        source.UpdateReaders(source.plan.demand, 9);
+        source.bases[9 % source.bases.size()] = {9, 44, 1920, 1080};
+        source.consumers[static_cast<size_t>(feed::Consumer::NR)] = {9, 1, feed::Source::RECONSTRUCTED, feed::Source::DISCOVERED};
+        source.consumers[static_cast<size_t>(feed::Consumer::SR)] = {9, 1, feed::Source::RECONSTRUCTED, feed::Source::DISCOVERED};
+        source.consumers[static_cast<size_t>(feed::Consumer::FG)] = {9, 1, feed::Source::NVOF, feed::Source::PLANE};
+        window_evidence.scene = runtime::SceneUsage(source, 44, &window_evidence.scene_summary);
+        check(std::count(window_evidence.scene.begin(), window_evidence.scene.end(), '\n') == 3
+                  && window_evidence.scene_summary.find('\n') == std::string::npos
+                  && window_evidence.scene_summary.find("NR/SR: ") != std::string::npos
+                  && window_evidence.scene_summary.find("FG: ") != std::string::npos
+                  && window_evidence.scene_summary.starts_with(ui::Tr("Input lost")),
+              "the actual scene summary groups shared reader sources, preserves loss and retains complete details");
+        runtime::hook_point = runtime::kHookPresent;
+      }
       if (round_five_monitor) {
         window_evidence.hotkey = runtime::VirtualKeyName(static_cast<unsigned>(runtime::kSetMonitorKey.fallback));
         window_evidence.current_conclusion = (scenario.action == "r5-monitor-long"
@@ -1238,6 +1516,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           window_evidence.summary.base.clear();
           window_evidence.summary.p95.clear();
           window_evidence.summary.gpu = "8.8ms";
+        }
+        {
+          namespace instrument=ui::instruments;
+          namespace pm=renodx::addons::dlss5::presentmon;
+          pm::Metrics measurement{.attributed=true,.fresh=true,.hardware_only=true};
+          measurement.fps=scenario.missing_metrics?0.0:scenario.action=="r5-monitor-centered"?116.0:120.0;
+          if (!scenario.missing_metrics) {
+            measurement.latest_complete_multiplier=3;
+            measurement.pcl_ms=scenario.action=="r5-monitor-centered"?45.6:70.4;
+            measurement.one_percent_low=scenario.action=="r5-monitor-centered"?107.:100.;
+            measurement.interval_p99_ms=scenario.action=="r5-monitor-centered"?9.1:10.8;
+          }
+          const pm::hardware::Sample power{.revision=1,.luid=1,.qpc=100,.begin_qpc=10,
+              .milliwatts=scenario.missing_metrics?0u:315000u,.state=pm::hardware::State::CURRENT,
+              .provider=pm::hardware::Provider::NVML,.scope=pm::hardware::Scope::BOARD};
+          window_evidence.instruments.Update(measurement,power);
         }
         for (unsigned metric = 0; metric < static_cast<unsigned>(ui::MonitorMetric::COUNT); ++metric) {
           auto& series = window_history->series[metric];
@@ -1291,9 +1585,29 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     for (auto& scope : ui::fold_scopes) scope = {};
     settle();
     drain_workers();
+    std::optional<profile::UndoState> quality_undo;
+    if (scenario.doc_role == "quality") {
+      // Use the first-install switch path without saving an association to the fixture's profile library.
+      check(profile::loaded && !profile::applying && profile::pending_action == profile::Action::NONE,
+            "the profile library is ready for the Balanced example");
+      quality_undo.emplace(std::move(profile::undo));
+      profile::state = profile::data::EmptyState(profile::state.owner);
+      profile::pending_action = profile::Action::SWITCH;
+      profile::pending_index = 1;
+      profile::ExecuteAction(false);
+      settle();
+      check(profile::active == 1 && profile::SlotLabel(1) == ui::Tr("Balanced")
+                && runtime::enabled.load() && runtime::preset.load() == 2 && runtime::stack_passes.load() == 1
+                && runtime::hook_point.load() == runtime::kHookPresent && !runtime::edit_reuse_enabled.load()
+                && runtime::nr_resolution_scale.load() == profile::data::kBalancedResolutionScale
+                && runtime::kSetUnifiedDlssSr.Get() && runtime::kSetSceneFeed.Get(),
+            "the Quality guide shows the unmodified Balanced profile on a fresh synthetic game");
+    }
     if (scenario.action != "doc-default" && scenario.action != "r7-common"
-        && !edit_reuse_snapshot && !synthetic_window && !updates_snapshot && !carrier_snapshot && !fg_runtime) {
-      // The manager inherits the page's fold scope; keep its custom tools folded until explicitly clicked.
+        && runtime::ui_menu_page != static_cast<int>(ui::menu_navigation::Page::OVERVIEW)
+        && !hdr_snapshot && !edit_reuse_snapshot && !synthetic_window && !updates_snapshot && !carrier_snapshot
+        && !draw_scene_report && !fg_runtime) {
+      // Settings pages expose the fold toolbar; Overview deliberately has none.
       click(find(collapsed ? "collapse_all" : "expand_all"));
     }
     settle();
@@ -1312,16 +1626,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "resolution editor preserves Stage and Model selection");
     }
     std::array<ImGuiID, 5> spatial_slider_ids{};
-    if (scenario.action == "adaptive-resolution") {
-      check(items.contains(find("##adaptive_minimum").id), "adaptive minimum control is drawn when enabled");
+    const auto exercise_adaptive_controls = [&](ImGuiWindow* foveated_window) {
+      const auto minimum = find("##adaptive_minimum");
+      check(runtime::ui_selected_pass == 0 && minimum.window == foveated_window
+                && foveated_window->InnerClipRect.Contains(minimum.rect.GetCenter()) && !minimum.disabled,
+            "Pass 1 shows the editable adaptive minimum in the NR settings child");
       check(runtime::nr_adaptive_target_fps.load() == 120.f && runtime::nr_adaptive_min_scale.load() == .67f,
             "drawing adaptive controls preserves the target and relative minimum");
-      const auto& windows = ImGui::GetCurrentContext()->Windows;
-      const auto quality_window = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
-        return window->Active && std::strstr(window->Name, "/##nr_settings_") != nullptr;
-      });
-      check(quality_window != windows.end(), "foveated control uses the production quality settings child");
-      auto* const foveated_window = *quality_window;
       const auto table_scope = ImHashStr("##quality_columns", 0, foveated_window->ID);
       const auto foveated_scope = ImHashStr(runtime::kSetFoveatedEnabled.key, 0, table_scope);
       const auto foveated_switch = ImHashStr("##value", 0, foveated_scope);
@@ -1407,24 +1718,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::nr_adaptive_selected_levels.load() == 6
                 && runtime::nr_adaptive_target_fps.load() == 120.f,
             "changing the selected count preserves the independent FPS target");
-      click(find(ui::Tr("On-demand (experimental)")));
+      const auto choose_adaptive = [&](const runtime::Setting& setting, const char* label) {
+        const auto group = ImHashStr("##value", 0, ImHashStr(setting.key, 0, table_scope));
+        if (items.contains(group)) {
+          click(items.at(group));
+          click(find(ui::Tr(label)));
+        } else {
+          const auto option = ImHashStr(ui::Tr(label), 0, group);
+          check(items.contains(option) && !items.at(option).disabled, "the requested adaptive option is available");
+          click(items.at(option));
+        }
+      };
+      choose_adaptive(runtime::kSetAdaptiveLimitedResidency, "On-demand (experimental)");
       check(runtime::nr_adaptive_limited_residency.load() && runtime::nr_adaptive_selected_levels.load() == 6
                 && runtime::nr_adaptive_target_fps.load() == 120.f,
             "the real preparation-mode choice preserves the six logical levels and target in both snapshot languages");
-      const auto* strategy_name = ui::Tr("Upper capacity on demand");
-      if (std::ranges::none_of(items, [&](const auto& entry) { return entry.second.label == strategy_name; })) {
-        const auto& windows = ImGui::GetCurrentContext()->Windows;
-        const auto quality_window = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
-              return window->Active && std::strstr(window->Name, "/##nr_settings_") != nullptr;
-            });
-        check(quality_window != windows.end(), "adaptive strategy snapshot uses the production settings child");
-        const auto scope = ImHashStr(runtime::kSetAdaptiveResourceStrategy.key, 0,
-            ImHashStr("##quality_columns", 0, (*quality_window)->ID));
-        const auto combo_id = ImHashStr("##value", 0, scope);
-        check(items.contains(combo_id), "adaptive resource strategy dropdown is drawn");
-        click(items.at(combo_id));
-      }
-      click(find(strategy_name));
+      choose_adaptive(runtime::kSetAdaptiveResourceStrategy, "Upper capacity on demand");
       uint32_t persisted_strategy = 0;
       reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetAdaptiveResourceStrategy.key, persisted_strategy);
       check(runtime::adaptive_feature_mode.load() == runtime::AdaptiveFeatureMode::UPPER_CAPACITY_ON_DEMAND
@@ -1433,17 +1742,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       click(items.at(foveated_switch));
       check(runtime::nr_foveated_enabled.load() && items.contains(spatial_slider_ids[0]),
             "the combined settings preview shows the spatial controls");
-    }
+    };
     ImGuiID edit_reuse_toggle_id = 0;
     if (edit_reuse_snapshot) {
-      ImGuiWindow* quality_window = nullptr;
-      for (auto* window : ImGui::GetCurrentContext()->Windows) {
-        if (window->Active && std::strstr(window->Name, "/##nr_settings_") != nullptr
-            && std::strstr(window->Name, "/gpu_comparison_") == nullptr) {
-          quality_window = window;
-        }
-      }
-      check(quality_window != nullptr, "x2 snapshot requires the production settings child");
+      auto* const quality_window = menu_settings_window();
       const auto scope = ImHashStr("NREditReuse", 0, ImHashStr("##quality_columns", 0, quality_window->ID));
       edit_reuse_toggle_id = ImHashStr("##value", 0, scope);
       check(items.contains(edit_reuse_toggle_id), "snapshot requires the production x2 request switch");
@@ -1482,22 +1784,27 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(fitted && settings->Scroll.y <= 1.f, "full-height snapshot did not settle without scrolling");
       check(settings->DC.CursorMaxPos.y <= settings->InnerRect.Max.y + 1.f, "snapshot bottom controls are clipped");
     };
+    if (scene_overview || scene_upscale) fit_settings_page();
     if (long_page && !fg_motion_snapshot && !amd_flow_snapshot) {
       fit_settings_page();
+      if (scenario.action == "adaptive-resolution") {
+        exercise_adaptive_controls(settings);
+        fit_settings_page();
+      }
       unsigned fold_count = 0;
       for (const auto& [id, item] : items) {
         if ((item.status & ImGuiItemStatusFlags_Openable) == 0) continue;
         // This technical disclosure intentionally does not follow parameter folds.
         if (item.label == "##Recorded working sizes") continue;
         ++fold_count;
-        if (scenario.action != "doc-default" && scenario.action != "r7-common" && !edit_reuse_snapshot) {
+        if (scenario.action != "doc-default" && scenario.action != "r7-common" && !hdr_snapshot && !edit_reuse_snapshot) {
           check(((item.status & ImGuiItemStatusFlags_Opened) != 0) == !collapsed,
                 "snapshot tree/header disagrees with real expand/collapse command");
         }
       }
-      const int scope = scenario.page * 8 + (scenario.page == 0 ? static_cast<int>(runtime::hook_point.load())
-                                           : scenario.page == 1 ? runtime::ui_selected_pass : 0);
-      if (scenario.action != "doc-default" && scenario.action != "r7-common" && !edit_reuse_snapshot) {
+      const int scope = static_cast<int>(production_page) * 8
+          + (production_page == ui::menu_navigation::Page::NEURAL_RENDERING ? runtime::ui_selected_pass : 0);
+      if (scenario.action != "doc-default" && scenario.action != "r7-common" && !hdr_snapshot && !edit_reuse_snapshot) {
         check(ui::fold_scopes[scope].target == !collapsed, "snapshot fold scope target mismatch");
       }
       std::printf("snapshot %s height=%.0f fold_nodes=%u\n", scenario.id.c_str(), panel_height, fold_count);
@@ -1516,13 +1823,30 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "the Chinese Quality page labels the neural rendering switch in Chinese");
       }
     }
-    std::string interaction = (scenario.action == "doc-default" ? "production default folds" : "real expand_all/collapse_all button");
+    std::string interaction = (scenario.action == "doc-default" || production_page == ui::menu_navigation::Page::OVERVIEW ? "production default folds" : "real expand_all/collapse_all button");
     const auto restart_line = std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG algorithm");
     const auto shows_temporal_text = [&](const std::string& phrase) {
       return std::ranges::any_of(rendered_text, [&](const auto& text) { return text.text == phrase; });
     };
+    const auto reveal_motion_controls = [&]() {
+      fit_settings_page();
+      const Item section = items.at(ImHashStr("scene_data", 0, settings->ID));
+      if (!(section.status & ImGuiItemStatusFlags_Opened)) {
+        click(section);
+        fit_settings_page();
+      }
+      check_scene_data(settings);
+      check(shows_temporal_text(ui::Tr("Scene Feed")) && shows_temporal_text(ui::Tr("Motion estimator"))
+                && shows_temporal_text(ui::Tr("Picture motion layers")) && shows_temporal_text(ui::Tr("Detect stationary UI")),
+            "Scene data shows the discovery switch, optional refinements and estimator");
+    };
     const auto setting_value_id = [](const ImGuiWindow* window, const runtime::Setting& setting) {
       return ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID));
+    };
+    // The diagnostics disclosure also has a read-only "FG input" row.
+    const auto fg_input_visible = [&](const ImGuiWindow* window) {
+      const auto group = setting_value_id(window, runtime::kSetFgInput);
+      return items.contains(group) || items.contains(ImHashStr(ui::Tr("Nexus FG"), 0, group));
     };
     const auto popup_option = [&](const char* label) -> Item {
       const auto match = std::ranges::find_if(items, [&](const auto& entry) {
@@ -1566,6 +1890,1290 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!choice.disabled, "the production option is enabled");
       click(choice);
     };
+    if (scenario.action == "floating-host") {
+      using Page = ui::menu_navigation::Page;
+      using Surface = runtime::MenuHostState::Surface;
+      const auto saved_page = runtime::ui_menu_page;
+      const auto saved_overlay = runtime::hud_overlay_open.load();
+      const auto saved_key = runtime::floating_menu_key.load();
+      const auto saved_monitor = runtime::monitor_requested.load();
+      const auto original_display = io.DisplaySize;
+      const auto width = panel_width;
+      const auto height = panel_height;
+      runtime::monitor_requested = false;
+      runtime::floating_menu_key = ui::hotkey::Chord(VK_F12, ui::hotkey::kCtrl);
+      runtime::floating_menu_open = false;
+      runtime::hud_overlay_open = true;
+      runtime::menu_host = {};
+      runtime::ui_menu_page = static_cast<int>(Page::GENERAL);
+      floating_menu_fixture = true;
+      panel_width = 380.f;
+      panel_height = 760.f;
+      io.DisplaySize = ImVec2(1280.f, 800.f);
+      frame(); frame();
+      const auto* embedded = menu_settings_window();
+      const auto scene_id = ImHashStr("scene_data", 0, embedded->ID);
+      check(items.contains(scene_id), "the actual narrow General page has Scene data");
+      if (!(items.at(scene_id).status & ImGuiItemStatusFlags_Opened)) click(items.at(scene_id));
+      check(items.at(scene_id).status & ImGuiItemStatusFlags_Opened, "embedded host opens the real Scene data group");
+      const auto before = profile::Snapshot();
+      const auto press_window = [&](bool overlay) {
+        runtime::floating_menu_key_edge = {};
+        for (bool down : {false, false, true, true, false}) {
+          runtime::PollBoundHotkeys([&](uint32_t vk) { return down && (vk == VK_CONTROL || vk == VK_F12); },
+              true, overlay, false);
+        }
+      };
+      press_window(true);
+      check(runtime::floating_menu_open, "Ctrl+F12 edge opens independent host once");
+      settle();
+      check(runtime::menu_host.drawn == Surface::FLOATING && runtime::ui_menu_page == static_cast<int>(Page::GENERAL)
+                && std::string_view(menu_settings_window()->Name).find("nr_nexus_floating") != std::string_view::npos,
+            "one actual floating body keeps the General page, the inactive embedded host has a transfer action");
+      const auto* floating = menu_settings_window();
+      const auto floating_scene = ImHashStr("scene_data", 0, floating->ID);
+      check(items.contains(floating_scene) && (items.at(floating_scene).status & ImGuiItemStatusFlags_Opened),
+            "the floating host retains the actual open Scene data disclosure");
+      check(profile::Snapshot() == before, "host navigation alone leaves player configuration untouched");
+      const auto* floating_window = ImGui::FindWindowByName(NR_NEXUS_ADDON_NAME "###nr_nexus_floating");
+      check(floating_window && floating_window->Active && floating_window->Size.x > 700.f,
+            "the real independent window uses wide geometry");
+      click(find(ui::Tr("Neural Rendering")));
+      settle();
+      check(runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING), "floating host uses real shared navigation");
+      const auto transfer = find("take_nexus_menu");
+      click(transfer);
+      settle();
+      check(runtime::menu_host.drawn == Surface::EMBEDDED && runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING)
+                && std::string_view(menu_settings_window()->Name).find("NR Nexus menu fixture") != std::string_view::npos,
+            "transfer uses the same settings and navigation, not a second body");
+      runtime::hud_overlay_open = false;
+      embedded_menu_fixture = false;
+      settle();
+      check(runtime::menu_host.drawn == Surface::FLOATING && runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING),
+            "floating surface continues when ReShade overlay closes");
+      click(find(ui::Tr("Overview")));
+      settle();
+      if (runtime::ui_menu_page != static_cast<int>(Page::OVERVIEW)) {
+        const auto* hovered = ImGui::GetCurrentContext()->HoveredWindow;
+        std::printf("standalone tab actual=%d hovered=%s\n", runtime::ui_menu_page, hovered ? hovered->Name : "none");
+      }
+      check(runtime::ui_menu_page == static_cast<int>(Page::OVERVIEW),
+            "standalone Overview uses the shared navigation on reclaim");
+      if (profile::Snapshot() != before) {
+        std::printf("navigation configuration changes: %s\n", profile::Json::diff(before, profile::Snapshot()).dump().c_str());
+      }
+      check(profile::Snapshot() == before, "standalone navigation leaves profile settings untouched");
+      interaction = "production independent ImGui floating host; transfer and navigation exercised without game";
+      press_window(true);
+      settle();
+      check(!runtime::floating_menu_open && !runtime::MenuOpen(), "toggle closes the last menu surface");
+      check(!floating_window->Active && !runtime::menu_host.floating_seen, "closed floating menu does not render a settings body");
+      // Reopen from the gameplay reader for the actual standalone screenshot.
+      press_window(false);
+      settle();
+      check(runtime::floating_menu_open && runtime::menu_host.drawn == Surface::FLOATING,
+            "standalone hotkey reopens the same production surface");
+      check((floating_window->Flags & ImGuiWindowFlags_NoTitleBar) != 0,
+            "the standalone host uses the actual branded title instead of a duplicate ImGui title");
+      const auto root_before_drag = floating_window->Pos;
+      const auto root_size = floating_window->Size;
+      const auto drag = find("##nexus_title_drag").rect.GetCenter();
+      io.AddMousePosEvent(drag.x, drag.y); frame();
+      io.AddMouseButtonEvent(0, true); frame();
+      io.AddMousePosEvent(drag.x + 35.f, drag.y + 24.f); frame(); frame();
+      io.AddMouseButtonEvent(0, false); frame(); frame();
+      check(std::abs(floating_window->Pos.x - root_before_drag.x - 35.f) <= 1.f
+                && std::abs(floating_window->Pos.y - root_before_drag.y - 24.f) <= 1.f
+                && floating_window->Size.x == root_size.x && floating_window->Size.y == root_size.y,
+            "dragging the actual brand row moves the standalone window without resizing it");
+      const auto saved_position = floating_window->Pos;
+      click(find("##nexus_title_close")); settle();
+      check(!runtime::floating_menu_open && !runtime::menu_host.floating_seen,
+            "the custom close action closes the same native window and releases its menu lifecycle");
+      press_window(false); settle();
+      check(runtime::floating_menu_open && floating_window->Pos.x == saved_position.x
+                && floating_window->Pos.y == saved_position.y,
+            "the native saved window identity preserves the actual dragged position on reopen");
+      panel_width = 1280.f;
+      panel_height = 800.f;
+      settle();
+      restore_floating_fixture = [&, saved_overlay, saved_key, saved_monitor, width, height, original_display, saved_page] {
+        runtime::floating_menu_open = false;
+        runtime::CloseFloatingMenu();
+        floating_menu_fixture = false;
+        embedded_menu_fixture = true;
+        runtime::hud_overlay_open = saved_overlay;
+        runtime::floating_menu_key = saved_key;
+        runtime::monitor_requested = saved_monitor;
+        panel_width = width;
+        panel_height = height;
+        io.DisplaySize = original_display;
+        runtime::ui_menu_page = saved_page;
+        runtime::menu_host = {};
+      };
+    }
+    if (scenario.action == "gamepad-host") {
+      namespace pad = ui::controller;
+      using Page = ui::menu_navigation::Page;
+      const auto old_overlay = runtime::hud_overlay_open.load();
+      const auto old_monitor = runtime::monitor_requested.load();
+      const auto old_chord = pad::menu_chord.load();
+      const auto old_icons = pad::icon_style.load();
+      const float old_width = panel_width, old_height = panel_height;
+      const auto old_display = io.DisplaySize;
+      const bool embedded = scenario.id.starts_with("gamepad-embedded");
+      runtime::hud_overlay_open = embedded;
+      runtime::floating_menu_open = false;
+      runtime::monitor_requested = false;
+      runtime::menu_host = {};
+      pad::state = {};
+      pad::focus = {};
+      pad::menu_chord = pad::kDefaultChord;
+      pad::icon_style = scenario.language == 14 ? 2u : 1u;
+      pad::gamepad_mode = false;
+      const auto baseline = profile::Snapshot();
+      floating_menu_fixture = !embedded;
+      embedded_menu_fixture = embedded;
+      panel_width = embedded ? 450.f : 1280.f;
+      panel_height = 800.f;
+      io.DisplaySize = ImVec2(panel_width, panel_height);
+      // The real product consumes a physical input sample. This fixture feeds
+      // that same entry without taking the user's controller or installing hooks.
+      controller_fixture = pad::Sample{.connected = true};
+      const auto press = [&](uint32_t buttons) {
+        controller_fixture->buttons = buttons;
+        frame(); frame();
+        controller_fixture->buttons = 0;
+        frame(); frame();
+      };
+      if (embedded) {
+        // The ReShade host supplies its initially focused Add-ons surface.
+        ImGui::SetNextWindowFocus();
+        frame(); frame();
+        check(runtime::menu_host.drawn == runtime::MenuHostState::Surface::EMBEDDED
+                  && runtime::menu_host.focused && !runtime::floating_menu_open,
+              "the real narrow embedded surface has control before controller navigation");
+      } else {
+        frame(); frame();
+        constexpr auto trigger_chord = pad::kLeftTrigger | pad::kRightTrigger;
+        check(runtime::kSetControllerChord.AcceptsValue(static_cast<float>(trigger_chord))
+                  && runtime::kSetControllerChord.AcceptsValue(static_cast<float>(pad::kLeftTrigger | XINPUT_GAMEPAD_A))
+                  && !runtime::kSetControllerChord.AcceptsValue(static_cast<float>(pad::kLeftTrigger))
+                  && pad::ChordName(trigger_chord, 1) == "LT + RT" && pad::ChordName(trigger_chord, 2) == "L2 + R2"
+                  && pad::ChordName(trigger_chord, 3) == "ZL + ZR",
+              "analog chord has real runtime validation and controller-style labels");
+        check(runtime::kSetControllerGlyphTheme.AcceptsValue(0.f)&&runtime::kSetControllerGlyphTheme.AcceptsValue(1.f)
+                  &&!runtime::kSetControllerGlyphTheme.AcceptsValue(2.f)
+                  &&runtime::kSetControllerIcons.AcceptsValue(5.f)
+                  &&runtime::kSetControllerIcons.AcceptsValue(6.f)&&!runtime::kSetControllerIcons.AcceptsValue(7.f)
+                  &&pad::ButtonName(pad::kGamepadC,6)=="C"&&pad::ButtonName(pad::kPaddleLeft1,6)=="GL"
+                  &&pad::ButtonName(pad::kPaddleRight1,6)=="GR"&&std::size(pad::kenney::controllers)==10
+                  &&pad::ButtonName(XINPUT_GAMEPAD_BACK,5)=="Share"&&pad::ButtonName(XINPUT_GAMEPAD_BACK,2)=="Create"
+                  &&pad::KenneyButton(XINPUT_GAMEPAD_BACK,5)->points!=pad::KenneyButton(XINPUT_GAMEPAD_BACK,2)->points,
+              "original Kenney and Nexus hand-drawn themes share physical inputs with distinct PS4 and PS5 utility glyphs");
+        pad::FocusTooltipDwell dwell;
+        auto tooltip_context=ImGui::GetCurrentContext();
+        check(!dwell.Update(tooltip_context,1,0,0.,false)
+                  && !dwell.Update(tooltip_context,1,1,.59,false)
+                  && dwell.Update(tooltip_context,1,2,.61,false)
+                  && !dwell.Update(tooltip_context,1,3,.62,true)
+                  && !dwell.Update(tooltip_context,1,4,1.20,false)
+                  && dwell.Update(tooltip_context,1,5,1.24,false)
+                  && !dwell.Update(tooltip_context,2,6,1.25,false)
+                  && !dwell.Update(tooltip_context,2,9,2.00,false),
+              "controller tooltip requires stationary visible focus dwell; navigation, adjustment and interruption restart it");
+        check(ui::ControllerHoldGain(.20)==1&&ui::ControllerHoldGain(.60)==2
+                  &&ui::ControllerHoldGain(1.10)==3&&ui::ControllerHoldGain(1.60)==4
+                  &&ui::ControllerHeldValue(100.f,101.f,0.f,200.f,.20)==101.f
+                  &&ui::ControllerHeldValue(100.f,101.f,0.f,200.f,1.60)==104.f
+                  &&ui::ControllerHeldValue(198.f,199.f,0.f,200.f,1.60)==200.f
+                  &&ui::ControllerHeldValue(2.f,1.f,0.f,200.f,1.60)==0.f,
+              "controller hold keeps the native short step, accelerates repeat deltas and clamps actual bounds");
+        auto& nr_chord = *runtime::kControllerShortcutSettings[0];
+        check(nr_chord.AcceptsValue(static_cast<float>(trigger_chord))
+                  && !nr_chord.AcceptsValue(static_cast<float>(pad::kLeftTrigger)),
+              "each action uses actual runtime controller validation");
+        const auto previous_recent = pad::recent_gamepad.exchange(true);
+        pad::feature_chords[0] = trigger_chord;
+        check(runtime::DisplayShortcut(pad::ShortcutAction::NR).chord == trigger_chord,
+              "latest controller input displays the configured physical combo");
+        pad::recent_gamepad = false;
+        check(runtime::DisplayShortcut(pad::ShortcutAction::NR).chord == 0,
+              "keyboard input selects the unchanged valid keyboard shortcut");
+        pad::feature_chords[0] = 0;
+        pad::recent_gamepad = true;
+        check(runtime::DisplayShortcut(pad::ShortcutAction::NR).chord == 0,
+              "unbound controller action retains available keyboard shortcut");
+        pad::recent_gamepad = previous_recent;
+        pad::menu_chord = trigger_chord;
+        frame(); frame();
+        controller_fixture->lt = controller_fixture->rt = .8f;
+        frame(); frame();
+        check(runtime::floating_menu_open, "two analog triggers open the actual floating menu");
+        controller_fixture->lt = .45f;
+        frame(); frame();
+        check(runtime::floating_menu_open, "analog travel inside hysteresis keeps the actual menu open");
+        controller_fixture->lt = controller_fixture->rt = 0.f;
+        frame(); frame();
+        controller_fixture->lt = controller_fixture->rt = .8f;
+        frame(); frame();
+        check(!runtime::floating_menu_open, "fresh analog trigger chord closes the actual menu");
+        controller_fixture->lt = controller_fixture->rt = 0.f;
+        frame(); frame();
+        pad::menu_chord = pad::kDefaultChord;
+        frame(); frame();
+        press(pad::kDefaultChord);
+        check(runtime::floating_menu_open && pad::gamepad_mode
+                  && runtime::menu_host.drawn == runtime::MenuHostState::Surface::FLOATING,
+              "real gamepad chord opens floating Nexus without the ReShade overlay");
+        auto* window = ImGui::FindWindowByName(NR_NEXUS_ADDON_NAME "###nr_nexus_floating");
+        for (unsigned size : {2u, 3u}) {
+          runtime::menu_host.resize_request = size;
+          frame(); frame();
+          const auto center = ImVec2(window->Pos.x + window->Size.x * .5f, window->Pos.y + window->Size.y * .5f);
+          check(std::abs(center.x - io.DisplaySize.x * .5f) <= 1.f
+                    && std::abs(center.y - io.DisplaySize.y * .5f) <= 1.f,
+                "controller's explicit larger sizes are centered, not expanded from the previous top-left");
+        }
+        runtime::menu_host.resize_request = 2;
+        frame(); frame();
+      }
+      press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      if (runtime::ui_menu_page != static_cast<int>(Page::NEURAL_RENDERING)) {
+        std::printf("controller page=%d mode=%d focused=%d nav=%08x\n", runtime::ui_menu_page,
+                    pad::gamepad_mode, runtime::menu_host.focused, ImGui::GetCurrentContext()->NavId);
+      }
+      check(runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING), "RB reaches the next actual page");
+      press(XINPUT_GAMEPAD_LEFT_SHOULDER);
+      check(runtime::ui_menu_page == static_cast<int>(Page::OVERVIEW), "LB returns to the previous actual page");
+      press(XINPUT_GAMEPAD_LEFT_SHOULDER);
+      check(runtime::ui_menu_page == static_cast<int>(Page::DIAGNOSTICS), "six primary pages wrap around");
+      press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      check(runtime::ui_menu_page == static_cast<int>(Page::NEURAL_RENDERING), "two RB edges advance two pages, not four");
+      auto* const nav_context = ImGui::GetCurrentContext();
+      const auto nr_switch = find("##nr_enable").id;
+      check(items.contains(nr_switch), "the real NR enable switch is present");
+      for (int n = 0; n < 12 && nav_context->NavId != nr_switch; ++n) {
+        press(n < 6 ? XINPUT_GAMEPAD_DPAD_UP : XINPUT_GAMEPAD_DPAD_DOWN);
+      }
+      if (nav_context->NavId != nr_switch) {
+        std::printf("controller focus actual=%08x requested=%08x window=%s mode=%d focused=%d flags=%x backend=%x\n",
+            nav_context->NavId, nr_switch, nav_context->NavWindow ? nav_context->NavWindow->Name : "none",
+            pad::gamepad_mode, runtime::menu_host.focused, io.ConfigFlags, io.BackendFlags);
+        for (const auto& candidate : pad::focus.candidates) {
+          if (candidate.visible) std::printf("visible candidate=%08x\n", candidate.id);
+        }
+      }
+      check(nav_context->NavId == nr_switch, "native controller focus reaches the real NR enable switch");
+      const auto expand = find("expand_all").id;
+      const auto collapse = find("collapse_all").id;
+      const auto reset = find("reset_page").id;
+      const auto toolbar = [&] { return nav_context->NavId == expand || nav_context->NavId == collapse
+          || nav_context->NavId == reset; };
+      for (int n = 0; n < 8 && !toolbar(); ++n) press(XINPUT_GAMEPAD_DPAD_UP);
+      check(toolbar(), "D-pad reaches the actual page tools from the settings child without A activation");
+      for (int n = 0; n < 8 && nav_context->NavId != nr_switch; ++n) press(XINPUT_GAMEPAD_DPAD_DOWN);
+      check(nav_context->NavId == nr_switch, "D-pad returns from page tools into the actual settings without A activation");
+      io.AddMousePosEvent(160.f, 160.f); frame(); frame();
+      check(!pad::gamepad_mode, "mouse movement switches the real menu away from controller navigation");
+      io.AddMousePosEvent(161.f, 161.f); frame(); frame();
+      press(XINPUT_GAMEPAD_DPAD_DOWN);
+      check(pad::gamepad_mode, "controller direction resumes the same native menu navigation after mouse use");
+      for (int n = 0; n < 8 && nav_context->NavId != nr_switch; ++n) press(XINPUT_GAMEPAD_DPAD_UP);
+      check(nav_context->NavId == nr_switch, "input mode changes leave the actual settings reachable");
+      const auto* guide_child=menu_settings_window();
+      check(guide_child&&guide_child->ParentWindow
+          &&guide_child->ParentWindow->InnerRect.Max.y-(guide_child->Pos.y+guide_child->Size.y)>=ui::SmallFontSize()-1.f,
+          "controller action footer occupies fixed parent space below the actual scrolling child");
+      const bool requested = runtime::enabled.load();
+      press(XINPUT_GAMEPAD_A);
+      check(runtime::enabled.load() != requested, "A activates the real NR setting");
+      press(XINPUT_GAMEPAD_A);
+      check(runtime::enabled.load() == requested, "A restores the real NR setting");
+      pad::swap_confirm_back = true;
+      press(XINPUT_GAMEPAD_B);
+      check(runtime::enabled.load() != requested, "swapped physical right button confirms the same NR setting");
+      press(XINPUT_GAMEPAD_B);
+      check(runtime::enabled.load() == requested, "swapped confirmation restores the real setting");
+      pad::swap_confirm_back = false;
+      for (int n = 0; n < 4; ++n) press(XINPUT_GAMEPAD_DPAD_DOWN);
+      check(nav_context->NavId != 0, "native ImGui gamepad navigation focuses real controls");
+      auto* content = menu_settings_window();
+      const float scroll_before = content->Scroll.y;
+      controller_fixture->ry = -1.f;
+      for (int n = 0; n < 24; ++n) frame();
+      controller_fixture->ry = 0.f;
+      frame(); frame();
+      check(content->Scroll.y >= scroll_before && content->Scroll.y <= content->ScrollMax.y
+                && (content->ScrollMax.y <= scroll_before + 1.f || content->Scroll.y > scroll_before),
+            "the right stick actually moves scrollable content without leaving its bounds");
+      if (nav_context->NavWindow == content && content->Scroll.y > scroll_before) {
+        // NavRectRel is ImGui's private navigation scoring cache and can retain
+        // pre-scroll coordinates. The public item receipt matches the focus
+        // outline actually rendered in the current native child.
+        const auto active = items.find(nav_context->NavId);
+        check(active != items.end(), "right-stick scroll keeps a real focused control");
+        const auto& rect = active->second.rect;
+        if (rect.Min.y < content->InnerClipRect.Min.y - 1.f
+            || rect.Max.y > content->InnerClipRect.Max.y + 1.f) {
+          std::printf("scroll focused=%08x item=[%.1f,%.1f] clip=[%.1f,%.1f] scroll=%.1f\n",
+              nav_context->NavId, rect.Min.y, rect.Max.y,
+              content->InnerClipRect.Min.y, content->InnerClipRect.Max.y, content->Scroll.y);
+        }
+        check(rect.Min.y >= content->InnerClipRect.Min.y - 1.f
+                  && rect.Max.y <= content->InnerClipRect.Max.y + 1.f,
+              "right-stick scrolling retains a visible actual focus target");
+      }
+      const float remembered_scroll=content->Scroll.y;
+      const ImGuiID remembered_focus=nav_context->NavId;
+      std::vector<std::string> scroll_trace;
+      const auto trace_scroll = [&](const char* label) {
+        const auto* window = menu_settings_window();
+        const auto item = items.find(remembered_focus);
+        const auto rect = (item != items.end() ? item->second.rect : ImRect{});
+        char record[1024]{};
+        std::snprintf(record, sizeof(record),
+            "%s page=%d appearing=%d scroll=%.1f target=%.1f saved=%.1f clip=%.1f..%.1f item=%.1f..%.1f nav=%08x win=%s nav_move=%d flags=%x scroll_flags=%x result=%08x request=%zu selected=%zu",
+            label, runtime::ui_menu_page, window->Appearing, window->Scroll.y, window->ScrollTarget.y,
+            runtime::menu_host.scroll[runtime::ui_menu_page], window->InnerClipRect.Min.y, window->InnerClipRect.Max.y,
+            rect.Min.y, rect.Max.y, nav_context->NavId, nav_context->NavWindow ? nav_context->NavWindow->Name : "-",
+            nav_context->NavMoveSubmitted, unsigned(nav_context->NavMoveFlags), unsigned(nav_context->NavMoveScrollFlags),
+            nav_context->NavMoveResultLocal.ID,
+            ui::controller::focus.requested ? ui::controller::focus.requested->key : size_t{},
+            ui::controller::focus.selected ? ui::controller::focus.selected->key : size_t{});
+        scroll_trace.emplace_back(record);
+      };
+      trace_scroll("before");
+      const auto page_press = [&](uint32_t buttons) {
+        controller_fixture->buttons = buttons;
+        frame(); trace_scroll("pressed1");
+        frame(); trace_scroll("pressed2");
+        controller_fixture->buttons = 0;
+        frame(); trace_scroll("released1");
+        frame(); trace_scroll("released2");
+      };
+      page_press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      page_press(XINPUT_GAMEPAD_LEFT_SHOULDER);
+      frame(); trace_scroll("after1");
+      frame(); trace_scroll("after2");
+      content=menu_settings_window();
+      if (std::abs(content->Scroll.y-remembered_scroll)>1.f) {
+        for (const auto& record : scroll_trace) std::puts(record.c_str());
+      }
+      check(std::abs(content->Scroll.y-remembered_scroll)<=1.f,
+            "LB/RB restores the same page scroll position shared with mouse input");
+      check(nav_context->NavId==remembered_focus,
+            "returning to an unchanged page restores the last actual focus without pressing A");
+      if (!embedded) {
+        pad::swap_confirm_back = true;
+        press(XINPUT_GAMEPAD_A);
+        check(!runtime::floating_menu_open, "swapped physical bottom button closes the last focused menu surface");
+        press(pad::kDefaultChord);
+        check(runtime::floating_menu_open, "physical menu shortcut remains unchanged under swapped navigation");
+        frame();frame();
+        check(std::abs(menu_settings_window()->Scroll.y-remembered_scroll)<=1.f&&nav_context->NavId==remembered_focus,
+              "reopening the same menu restores its scroll and last valid actual focus");
+        pad::swap_confirm_back = false;
+        press(XINPUT_GAMEPAD_B);
+        check(!runtime::floating_menu_open, "B closes the last focused menu surface");
+        press(pad::kDefaultChord);
+        check(runtime::floating_menu_open, "controller chord reopens without a mouse");
+      }
+      const auto navigate = [&](Page page) {
+        const auto current = static_cast<Page>(runtime::ui_menu_page);
+        const int steps = (ui::menu_navigation::PagePosition(page) - ui::menu_navigation::PagePosition(current) + 6) % 6;
+        for (int step = 0; step < steps; ++step) press(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+      };
+      navigate(Page::OVERVIEW);
+      check(profile::Snapshot() == baseline, "navigation and scrolling do not rewrite player settings");
+      // Position focus on the real visible control for this targeted fixture;
+      // activation, text entry, apply and cancellation all use physical sample A/B.
+      const auto focus_item = [&](Item item) {
+        pad::focus.requested.reset();
+        ImGui::FocusWindow(item.window);
+        ImGui::SetFocusID(item.id, item.window);
+        frame(); frame();
+        if (nav_context->NavId != item.id) {
+          std::printf("text focus actual=%08x expected=%08x label=%s mode=%d focused=%d\n",
+                      nav_context->NavId, item.id, item.label.c_str(), pad::gamepad_mode, runtime::menu_host.focused);
+        }
+        check(nav_context->NavId == item.id, "controller fixture focuses the selected real widget");
+      };
+      // Focus a known actual official button, then drive the same physical
+      // D-pad samples used by the player. The relocated monitor shortcut
+      // remains above the presets; official to custom navigation is unchanged.
+      const auto official = find(ui::Tr("Max"));
+      const auto custom = custom_slot_button(5);
+      const auto monitor = find("status_details");
+      focus_item(official);
+      press(XINPUT_GAMEPAD_DPAD_DOWN);
+      if (nav_context->NavId != custom.id) {
+        std::printf("overview after Max: actual=%08x custom=%08x monitor=%08x\n",
+                    nav_context->NavId, custom.id, monitor.id);
+      }
+      check(nav_context->NavId == custom.id, "Down from the official Max preset reaches the actual Custom 3 slot");
+      check(monitor.rect.Max.y <= official.rect.Min.y + 1.f,
+            "the actual monitor link is in the heading guide, before the preset controls");
+      focus_item(monitor);
+      press(XINPUT_GAMEPAD_DPAD_DOWN);
+      const auto heading_destination=items.find(nav_context->NavId);
+      check(heading_destination!=items.end()&&heading_destination->second.rect.Min.y>=monitor.rect.Max.y-1.f
+                 &&heading_destination->second.rect.Min.y<=custom.rect.Max.y+1.f,
+            "physical D-pad Down leaves the heading link for the real preset controls");
+      focus_item(find("status_details"));
+      const bool monitor_before=runtime::monitor_requested.load();
+      press(XINPUT_GAMEPAD_A);
+      check(runtime::monitor_requested.load()!=monitor_before, "A activates the actual heading monitor link");
+      focus_item(find("status_details"));
+      press(XINPUT_GAMEPAD_A);
+      check(runtime::monitor_requested.load()==monitor_before, "A closes the same monitor without leaving the Overview");
+      focus_item(find("status_details"));
+      const auto shows_monitor_tip=[&]{
+        const std::string hint=ui::Tr("Open the movable runtime monitor. Diagnostics remain available separately.");
+        return std::ranges::any_of(tooltip_text,[&](const auto& line){return line.find(hint)!=std::string::npos;});
+      };
+      check(!shows_monitor_tip(),"actual controller focus does not show monitor tooltip immediately");
+      for(int tick=0;tick<40;++tick)frame();
+      check(shows_monitor_tip(),"actual controller focus shows monitor tooltip after 0.6 seconds stationary");
+      check(std::ranges::any_of(tooltip_text,[](const auto& line){return line.find(ui::Tr(ui::kFrameReceiptHelp))!=std::string::npos;})
+                &&std::ranges::any_of(tooltip_text,[](const auto& line){return line.find(ui::Tr(ui::kPclReceiptHelp))!=std::string::npos;}),
+            "existing monitor focus explains actual FPS and PCL receipts without adding a navigation stop");
+      controller_fixture->buttons=XINPUT_GAMEPAD_DPAD_RIGHT;
+      frame();  // Host's real order: draw, then receive the new controller sample.
+      check(pad::tooltip_navigation_input,"same physical sample marks ongoing controller navigation");
+      frame();  // First actual menu draw consuming that sample.
+      check(!shows_monitor_tip(),"actual ongoing controller navigation hides monitor tooltip at its next draw");
+      frame();
+      check(!shows_monitor_tip(),"held direction does not start or re-show help");
+      controller_fixture->buttons=0;
+      frame();
+      focus_item(find("open_presets"));
+      press(XINPUT_GAMEPAD_A);
+      check(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel),
+            "A opens the actual preset library");
+      manager::Navigate(1);
+      frame(); frame();
+      const auto field_label = std::string("##") + ui::Tr("Preset name");
+      const auto field = find(field_label.c_str());
+      const auto assisted_id = ImHashStr("###assisted_input", 0, field.id);
+      auto original_name = std::string(manager::name);
+      focus_item(items.at(assisted_id));
+      press(XINPUT_GAMEPAD_A);
+      check(ui::text_input::controller_text.field == field.id && !renodx::addons::dlss5::unicode_input::Busy(),
+            "A opens the same-host gamepad editor instead of spawning a native keyboard dialog");
+      // Default focus is a real key. D-pad selects and A edits the draft.
+      press(XINPUT_GAMEPAD_DPAD_RIGHT);
+      const auto previous_size = ui::text_input::controller_text.editor.draft.size();
+      press(XINPUT_GAMEPAD_A);
+      check(ui::text_input::controller_text.editor.draft.size() == previous_size + 1
+                && std::string(manager::name) == original_name,
+            "D-pad and A type one character into the private draft without writing original settings");
+      focus_item(find("controller_text_apply"));
+      press(XINPUT_GAMEPAD_A);
+      check(ui::text_input::controller_text.field == 0 && std::string(manager::name).size() == original_name.size() + 1,
+            "A applies gamepad text through the actual preset name field");
+      const auto applied_name = std::string(manager::name);
+      {
+        ui::text_input::ControllerEditor editor;
+        check(editor.Start("中文😀", 18, false), "existing Unicode text opens without loss");
+        editor.Backspace();
+        std::string unicode;
+        check(renodx::addons::dlss5::unicode_input::internal::WideToUtf8(editor.draft, &unicode)
+                  && unicode == "中文", "backspace removes an entire UTF-16 surrogate pair");
+        editor.scalar = true;
+        editor.hex = "1F600";
+        check(editor.InsertScalar() && renodx::addons::dlss5::unicode_input::internal::WideToUtf8(editor.draft, &unicode)
+                  && unicode == "中文😀", "Unicode scalar keys can insert characters outside basic keyboard pages");
+        editor.scalar = true;
+        editor.hex = "D800";
+        check(!editor.InsertScalar(), "invalid UTF-16 surrogate scalar is rejected");
+        check(!editor.Insert(L"12345678"), "UTF-8 byte capacity is checked before changing the draft");
+      }
+      focus_item(items.at(assisted_id));
+      press(XINPUT_GAMEPAD_A);
+      check(ui::text_input::controller_text.field == field.id, "same field reopens");
+      press(XINPUT_GAMEPAD_DPAD_RIGHT);
+      press(XINPUT_GAMEPAD_A);
+      press(XINPUT_GAMEPAD_B);
+      check(ui::text_input::controller_text.field == 0 && std::string(manager::name) == applied_name,
+            "B cancels private editing and preserves the original name");
+      std::memcpy(manager::name, original_name.c_str(), original_name.size() + 1);
+      manager::Navigate(0);
+      ImGui::ClosePopupToLevel(0, true);
+      frame(); frame();
+      // Capture the actual active controller state (including fixed footer
+      // and source-vector LB/RB), not the final keyboard test state.
+      press(XINPUT_GAMEPAD_DPAD_DOWN);
+      frame();frame();
+      interaction = "native ImGui gamepad events through the production controller adapter (synthetic physical samples), including same-host preset text Apply/Cancel";
+      restore_floating_fixture = [&, old_overlay, old_monitor, old_chord, old_icons, old_width, old_height, old_display] {
+        runtime::floating_menu_open = false;
+        runtime::CloseFloatingMenu();
+        pad::state.ReleaseNavigation(io);
+        pad::state = {};
+        pad::gamepad_mode = false;
+        pad::right_stick_y = 0.f;
+        pad::focus = {};
+        pad::menu_chord = old_chord;
+        pad::icon_style = old_icons;
+        controller_fixture.reset();
+        floating_menu_fixture = false;
+        embedded_menu_fixture = true;
+        runtime::hud_overlay_open = old_overlay;
+        runtime::monitor_requested = old_monitor;
+        runtime::menu_host = {};
+        panel_width = old_width;
+        panel_height = old_height;
+        io.DisplaySize = old_display;
+      };
+    }
+    if (scenario.action == "layer-view") {
+      namespace lv = ui::layer_view;
+      const auto previous = lv::GetRequest();
+      const auto detail_previous = lv::DetailsWanted();
+      lv::SetRequest({.consumer=lv::Reader::NR,.mode=lv::Mode::OFF});
+      settle();
+      const auto select = [&](const char* id, const char* option) {
+        const auto combo = ImHashStr(id, 0, menu_settings_window()->ID);
+        const auto button = ImHashStr(ui::Tr(option), 0, combo);
+        if (items.contains(button)) {
+          click(items.at(button));
+        } else {
+          check(items.contains(combo), "layer view exposes the actual choice control");
+          click(items.at(combo));
+          click(find(ui::Tr(option)));
+        }
+        settle();
+      };
+      check(!lv::Wanted(lv::Reader::NR) && !lv::Wanted(lv::Reader::FG), "default layer view is truly Off");
+      select("##layer_consumer", "FG");
+      select("##layer_view_mode", "Depth");
+      check(lv::Wanted(lv::Reader::FG) && !lv::Wanted(lv::Reader::NR),
+            "the live layer view is requested only for the selected consumer");
+      select("##layer_view_mode", "All");
+      check(lv::GetRequest().mode == lv::Mode::ALL, "the combined view has its own mode");
+      const auto detail = find("Actual input details");
+      if (!(detail.status & ImGuiItemStatusFlags_Opened)) click(detail);
+      check(lv::DetailsWanted(), "the actual metadata sampler follows its advanced disclosure");
+      lv::PublishDetails(lv::Details{.api=lv::Api::DX12,.consumer=lv::Reader::FG,
+          .motion={.resource=1,.format=DXGI_FORMAT_R16G16_FLOAT,
+              .region={.width=1280,.height=720},.origin=lv::Origin::NVOF},
+          .depth={.resource=2,.format=DXGI_FORMAT_R32_FLOAT,
+              .region={.width=1280,.height=720},.origin=lv::Origin::PLANE},
+          .motion_scale_x=1280.f,.motion_scale_y=720.f,.jitter_known=true,
+          .depth_direction_known=true,.depth_near_one=true,.render_width=1280,.render_height=720,
+          .output_width=1920,.output_height=1080});
+      settle();
+      check(shows_temporal_text(std::string(ui::Tr("Motion")) + ": " + ui::Tr("NVIDIA Optical Flow"))
+                && shows_temporal_text(std::string(ui::Tr("Depth")) + ": " + ui::Tr("Depth plane")),
+            "the diagnostics readout reflects the actual reported source tags, not the selected label");
+      check(shows_temporal_text(ui::Tr("Latest accepted input (all outputs)")),
+            "unassociated metadata is explicitly a session-wide receipt");
+      // The exact GPU preview lease would carry its own Details even when
+      // another output has published a newer session-wide observation.
+      {
+        auto original_request = lv::GetRequest();
+        auto selected = std::make_shared<lv::Preview>();
+        selected->request = original_request;
+        selected->details = {.consumer=lv::Reader::FG, .context=11, .frame_serial=73};
+        // Final-output association now inspects the actual runtime's API and
+        // window. Reuse real interface fixtures instead of opaque sentinel addresses.
+        OutputRuntimeFixture owner_runtime, another_runtime;
+        owner_runtime.device.api = another_runtime.device.api = reshade::api::device_api::vulkan;
+        auto* owner = &owner_runtime;
+        auto* another = &another_runtime;
+        {
+          std::lock_guard lock(lv::gui_mutex);
+          auto& surface = lv::gui_surfaces[owner];
+          surface.current = selected.get();
+          surface.reads.push_back({.preview=selected});
+        }
+        const auto bound = lv::CurrentGuiInput(owner, original_request);
+        check(bound && bound->context == 11 && bound->frame_serial == 73
+                  && !lv::CurrentGuiInput(another, original_request),
+              "shown preview readout retains exact output lease rather than global metadata");
+        ++original_request.generation;
+        check(!lv::CurrentGuiInput(owner, original_request), "request change invalidates the old preview readout");
+        {
+          std::lock_guard lock(lv::gui_mutex);
+          lv::gui_surfaces.erase(owner);
+        }
+      }
+      select("##layer_consumer", "NR");
+      lv::PublishDetails(lv::Details{.consumer=lv::Reader::NR,.nr_pass=1});
+      settle();
+      check(shows_temporal_text(std::string("NR · ") + ui::Tr("Pass") + " 1"),
+            "NR image and receipt identify the first logical pass consistently");
+      select("##layer_consumer", "FG");
+      select("##layer_view_mode", "Off");
+      check(!lv::Wanted(lv::Reader::FG), "Off stops the extra GPU view request even when details remain open");
+      click(find("Actual input details"));
+      check(!lv::DetailsWanted(), "collapsing the details stops their metadata demand");
+      // The evidence image deliberately shows the genuine unavailable state:
+      // no game resources or rendered diagnostics image are fabricated.
+      select("##layer_view_mode", "All");
+      interaction = "production Diagnostics controls, synthetic metadata receipt only; no GPU layer capture";
+      restore_floating_fixture = [previous, detail_previous] {
+        lv::SetRequest(previous);
+        lv::SetDetailsWanted(detail_previous);
+        lv::ForgetConsumed(0);
+      };
+    }
+    if (scenario.action == "tab-motion") {
+      const bool old_motion = runtime::ui_animations.exchange(true);
+      const bool old_system_motion = runtime::ui_system_animations.exchange(true);
+      ui::SetInteractionMotionAllowed(true);
+      ui::ResetInteractionMotion();
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW);
+      frame(); frame();
+      click(find(ui::Tr("Upscaling")));
+      check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::UPSCALING)
+                && ui::tab_motion.selection == 2 && ui::tab_motion.animating,
+            "actual tab click changes the page immediately while its underline is still moving");
+      if (scenario.id == "tab-motion-end") {
+        for (int tick = 0; tick < 12; ++tick) frame();
+        check(!ui::tab_motion.animating, "the actual production underline settles after elapsed time");
+      }
+      interaction = scenario.id == "tab-motion-mid"
+          ? "real tab click, selected page active immediately; transient underline"
+          : "same real tab click, steady selected page after the short transition";
+      restore_floating_fixture = [old_motion, old_system_motion] {
+        runtime::ui_animations = old_motion;
+        runtime::ui_system_animations = old_system_motion;
+        ui::SetInteractionMotionAllowed(old_motion && old_system_motion);
+        ui::ResetInteractionMotion();
+      };
+    }
+    if (scenario.action == "welcome") {
+      using Page = ui::menu_navigation::Page;
+      const auto welcome_root = std::filesystem::current_path() / std::filesystem::path(scenario.id);
+      check(SetEnvironmentVariableW(L"LOCALAPPDATA", welcome_root.c_str()) != 0,
+            "isolate shared welcome state in the current D-drive fixture");
+      const auto old_welcome = runtime::ui_welcomed.load();
+      const auto old_checked = runtime::ui_welcome_open_checked;
+      const auto old_revisit = runtime::ui_revisit_welcome;
+      bool old_ini = false;
+      const bool had_ini = renodx::addons::dlss5::configuration::Get(nullptr, runtime::kConfigSection, "UiWelcomed", old_ini);
+      runtime::ui_welcomed = false;
+      runtime::ui_welcome_open_checked = false;
+      runtime::ui_revisit_welcome = false;
+      const auto nr = runtime::enabled.load(), sr = renodx::addons::dlss5::sr::enabled.load();
+      const auto hdr = renodx::addons::dlss5::hdr::backend.load();
+      frame(); frame();
+      check(find("welcome_done").id != 0 && !runtime::ReadWelcomeCompletion(),
+            "the first visible Overview shows the full welcome without completing it");
+      const auto has_welcome_text = [&](const char* key) {
+        return std::ranges::any_of(rendered_text, [&](const auto& item) { return item.text == ui::Tr(key); });
+      };
+      for (const char* feature : ui::text::kWelcomeFeatures) {
+        check(has_welcome_text(feature), "the welcome submits each of the seven approved feature descriptions");
+      }
+      check(has_welcome_text(ui::text::kWelcomeStart), "the welcome includes the Balanced recommendation and User Guide");
+      const auto reveal_welcome_action = [&](const char* key) {
+        auto item = find(key);
+        auto* scroller = menu_settings_window();
+        const auto visible = [&] {
+          const auto center = item.rect.GetCenter();
+          return scroller->InnerClipRect.Contains(center) && item.window->InnerClipRect.Contains(center);
+        };
+        // The card is auto-height and belongs to the surrounding settings
+        // scroller. At large font sizes its link/button starts below the
+        // viewport; scrolling the card itself cannot reveal them.
+        if (!visible()) {
+          const auto center = item.rect.GetCenter();
+          ImGui::SetScrollY(scroller, scroller->Scroll.y + center.y - scroller->InnerClipRect.GetCenter().y);
+          frame(); frame();
+          item = find(key);
+        }
+        check(visible(), "the real welcome action can be revealed in its settings scroller");
+        return item;
+      };
+      // The real link dispatches the official Wiki URL off the render thread.
+      // Replace the existing shell endpoint, never open a browser from a test.
+      namespace dialogs = renodx::addons::dlss5::presets::dialogs;
+      static std::atomic_int guide_open{0};
+      guide_open = 0;
+      const auto previous_shell = dialogs::internal::shell_execute;
+      dialogs::internal::shell_execute = +[](HWND, LPCWSTR verb, LPCWSTR target, LPCWSTR, LPCWSTR, INT) -> HINSTANCE {
+        guide_open = verb && std::wstring_view(verb) == L"open" && target
+                && std::wstring_view(target) == L"https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide" ? 1 : -1;
+        return reinterpret_cast<HINSTANCE>(33);
+      };
+      click(reveal_welcome_action("welcome_user_guide"));
+      const auto guide_deadline = GetTickCount64() + 5000;
+      while (guide_open.load() == 0 && GetTickCount64() < guide_deadline) Sleep(1);
+      dialogs::internal::shell_execute = previous_shell;
+      check(guide_open.load() == 1 && !runtime::ReadWelcomeCompletion(),
+            "actual User Guide link opens the official Wiki without dismissing the welcome");
+      click(reveal_welcome_action("welcome_done"));
+      frame(); frame();
+      check(runtime::ui_welcomed.load() && runtime::ReadWelcomeCompletion(),
+            "the actual Start playing button completes the shared user guide");
+      const auto directory = runtime::WelcomeCompletionPath().parent_path();
+      check(!runtime::ClaimVersionHighlightsAt(directory, NR_NEXUS_VERSION, true, true),
+            "first installation already recorded the installed version: no second automatic guide");
+      check(runtime::ClaimVersionHighlightsAt(directory, "9.8.7", true, true)
+                && !runtime::ClaimVersionHighlightsAt(directory, "9.8.7", true, true),
+            "an available version highlights card is claimed only once across games");
+      check(!runtime::ClaimVersionHighlightsAt(directory, "9.8.8", true, false)
+                && !runtime::ClaimVersionHighlightsAt(directory, "9.8.8", true, true)
+                && !runtime::ClaimVersionHighlightsAt(directory, "9.8.7", true, true),
+            "silent updates and rollback do not cause later duplicate prompts");
+      check(!runtime::ClaimVersionHighlightsAt(directory, "9.8.9", false, true)
+                && !runtime::ClaimVersionHighlightsAt(directory, "9.8.9", true, true),
+            "a version without a summary does not generate an automatic card");
+
+      check(runtime::enabled.load() == nr && renodx::addons::dlss5::sr::enabled.load() == sr
+                && renodx::addons::dlss5::hdr::backend.load() == hdr,
+            "welcome dismissal never changes rendering settings");
+      const bool card_visible = std::ranges::any_of(rendered_text, [&](const auto& item) {
+        return item.text == ui::Tr(ui::text::kWelcomeTitle);
+      });
+      check(!card_visible, "dismissed guide does not occupy the normal Overview");
+      runtime::ui_menu_page = static_cast<int>(Page::GENERAL);
+      frame(); frame();
+      click(find("quick_start"));
+      frame(); frame();
+      check(runtime::ui_menu_page == static_cast<int>(Page::OVERVIEW) && runtime::ui_revisit_welcome
+                && find("welcome_done").id != 0 && runtime::ReadWelcomeCompletion(),
+            "General Quick start reopens the same welcome without erasing shared completion");
+      restore_floating_fixture = [&, old_welcome, old_checked, old_revisit, old_ini, had_ini] {
+        runtime::ui_welcomed = old_welcome;
+        runtime::ui_welcome_open_checked = old_checked;
+        runtime::ui_revisit_welcome = old_revisit;
+        runtime::ui_return_page.reset();
+        SetEnvironmentVariableW(L"LOCALAPPDATA", profile_fixture_root.c_str());
+        if (had_ini) renodx::addons::dlss5::configuration::Set(nullptr, runtime::kConfigSection, "UiWelcomed", old_ini);
+        else WritePrivateProfileStringA(runtime::kConfigSection, "UiWelcomed", nullptr, ".\\ReShade.ini");
+      };
+      interaction = "first-run guide, actual dismissal and reopened guide; shared completion and settings preserved";
+    }
+    if (scenario.action.starts_with("overview-community")) {
+      const bool known = scenario.action == "overview-community-known";
+      const auto* previous = report_db::view_provider.load();
+      if (known) {
+        static const report_db::ViewProvider provider{
+            .export_rules = [] { return Json::array(); },
+            .share = [] {
+              static const auto view = std::make_shared<const report_db::View>(report_db::View{
+                  .game_id = "sample-game", .api = "dx11", .route = "native",
+                  .game_name_en = "Synthetic game", .game_name_zh = "示例游戏"});
+              return view;
+            }};
+        report_db::view_provider = &provider;
+      }
+      // Drive the real report editor with an isolated user store. Only the HTTP
+      // receiver is replaced; storage, batching and acknowledgement stay real.
+      static std::filesystem::path contribution_test_root;
+      static unsigned contribution_posts = 0;
+      namespace delivery = report_ui::community;
+      contribution_test_root = profile_fixture_root / L"cc" / delivery::RandomId().substr(0, 8);
+      contribution_posts = 0;
+      const auto previous_root = report_ui::contribution_root;
+      const auto previous_send = report_ui::private_send;
+      report_ui::contribution_root = +[] { return contribution_test_root; };
+      report_ui::private_send = +[](std::string_view wire) {
+        const auto payload = Json::parse(wire);
+        ++contribution_posts;
+        Json records = Json::array();
+        for (const auto& record : payload.at("records")) records.push_back({
+            {"record_id", record.at("record_id")}, {"digest", record.at("digest")}, {"status", "accepted"}});
+        const Json receipt{{"intake_schema", 1}, {"dataset", "scene-feed"}, {"batch_id", payload.at("batch_id")},
+            {"digest", payload.at("digest")}, {"receipt_id", delivery::RandomId()}, {"status", "received"}, {"records", records}};
+        return delivery::Response{.code = 202, .body = delivery::Canonical(receipt)};
+      };
+      if (known) {
+        for (const char* game : {"sample-game", "previous-game"}) {
+          report_ui::submission::Report sample;
+          sample.game_id = game;
+          sample.api = "dx11";
+          sample.route = "native";
+          sample.sr_requested = true;
+          sample.results[1] = {.status = report_ui::submission::Status::PASSED, .motion = "native", .depth = "discovered"};
+          const Json source{{"executable", std::string(game) + ".exe"}, {"source_api", "dx11"}};
+          const Json evidence = Json::array({{{"consumer", "sr"}, {"field", "motion"}, {"requested", true},
+              {"actual", true}, {"source", "native"}, {"status", "consumed"}}});
+          check(delivery::Persist(contribution_test_root, {{"report", report_ui::submission::ObservedReport(sample)},
+                    {"identity", source}, {"observations", evidence}, {"rules", Json::array()}}),
+                "real observation serializer persists the two synthetic game identities");
+        }
+      }
+      frame(); frame();
+      check(runtime::issue_report::step.load() == report_ui::Step::kClosed
+                && !runtime::issue_report::worker_active.load(),
+            "the Overview contribution link does not collect or open a report before a click");
+      const auto link = find("overview_community");
+      check(runtime::hook_point.load() == runtime::kHookPresent
+                && std::ranges::none_of(items, [](const auto& entry) {
+                     return entry.second.label == std::string("###") + ui::Tr(ui::text::kOpenPresentSettings);
+                   }), "the Overview keeps contribution without an unrelated Present settings shortcut");
+      check(link.rect.Max.x <= link.window->InnerClipRect.Max.x + 1.f,
+            "the Overview contribution link fits the current host width");
+      if (scenario.action == "overview-community-open" || known) {
+        click(link);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (runtime::issue_report::worker_active.load() && std::chrono::steady_clock::now() < deadline) {
+          frame();
+          Sleep(1);
+        }
+        frame(); frame();
+        check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS)
+                  && runtime::issue_report::step.load() == report_ui::Step::kCompatibility
+                  && !runtime::issue_report::worker_active.load() && !report_ui::editor.saved,
+              "one actual Overview click opens the existing editable contribution flow without saving or submitting");
+        check(std::ranges::any_of(items, [](const auto& entry) {
+                return entry.second.label == std::string("###") + ui::Tr(ui::text::kOpenPresentSettings);
+              }), "the Present settings action remains in Diagnostics");
+        const auto contribution = find("community_send_all");
+        check(contribution.window->InnerClipRect.Contains(contribution.rect.GetCenter())
+                  && std::ranges::none_of(items, [](const auto& entry) {
+                       return entry.second.label.find("compatibility_game") != std::string::npos;
+                     }) && contribution_posts == 0,
+              "the default private contribution is a single explicit action without form fields");
+        if (known) {
+          check(!contribution.disabled && report_ui::editor.inventory.games == 2 && report_ui::editor.inventory.records == 2,
+                "the currently selected game does not restrict historical results");
+          click(find("community_details")); frame(); frame();
+          check(std::ranges::any_of(rendered_text, [](const auto& entry) {
+                  return entry.text.find("previous-game") != std::string::npos; }), "expanded details show the previous game");
+          click(contribution);
+          const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+          while (runtime::issue_report::worker_active.load() && std::chrono::steady_clock::now() < until) { frame(); Sleep(1); }
+          frame(); frame();
+          check(!runtime::issue_report::worker_active.load() && contribution_posts == 1
+                && report_ui::editor.inventory.received == 2 && report_ui::editor.inventory.records == 0
+                && find("community_send_all").disabled, "one real click sends both games and verifies the matching receipt");
+        } else {
+          check(contribution.disabled && report_ui::editor.inventory.records == 0, "no results means no upload");
+        }
+        restore_floating_fixture = [previous, previous_root, previous_send] {
+          report_ui::contribution_root = previous_root;
+          report_ui::private_send = previous_send;
+          runtime::issue_report::step = report_ui::Step::kClosed;
+          report_ui::editor = {};
+          runtime::ui_open_community_report = false;
+          report_db::view_provider = previous;
+        };
+        interaction = "explicit Overview link opens the same compatibility editor; no upload or export";
+      } else {
+        report_ui::contribution_root = previous_root;
+        report_ui::private_send = previous_send;
+        interaction = "passive narrow community entry, no report collection before the explicit click";
+      }
+    }
+    if (scenario.action == "overview-window-hint") {
+      namespace pad = ui::controller;
+      const auto old_key = runtime::floating_menu_key.exchange(
+          static_cast<uint32_t>(runtime::kSetFloatingMenuKey.fallback));
+      const auto old_chord = pad::menu_chord.exchange(pad::kDefaultChord);
+      const auto old_icon = pad::icon_style.exchange(1u);
+      const auto old_overlay = runtime::hud_overlay_open.load();
+      const auto old_floating = runtime::floating_menu_open.load();
+      const auto old_monitor = runtime::monitor_requested.load();
+      constexpr size_t monitor_index=static_cast<size_t>(pad::ShortcutAction::MONITOR);
+      const auto old_monitor_key=runtime::monitor_hotkey.exchange(VK_F10);
+      const auto old_monitor_chord=pad::feature_chords[monitor_index].exchange(XINPUT_GAMEPAD_BACK|XINPUT_GAMEPAD_DPAD_UP);
+      const auto old_recent=pad::recent_gamepad.exchange(false);
+      runtime::hud_overlay_open = true;
+      runtime::floating_menu_open = false;
+      runtime::monitor_requested = false;
+      runtime::menu_host = {};
+      embedded_menu_fixture = true;
+      floating_menu_fixture = false;
+      const auto expected_hint = [&] {
+        const auto binding = runtime::floating_menu_key.load();
+        const auto key = (binding ? runtime::VirtualKeyName(binding) : std::string{});
+        const std::string chord=pad::menu_chord.load()?ui::kShortcutGlyphMarker:"";
+        char text[512]{};
+        if (!key.empty() && !chord.empty()) {
+          std::snprintf(text, sizeof(text), ui::Tr("Press %s or %s to open the Nexus window."), key.c_str(), chord.c_str());
+        } else if (!key.empty() || !chord.empty()) {
+          std::snprintf(text, sizeof(text), ui::Tr("Press %s to open the Nexus window."),
+                        (key.empty() ? chord : key).c_str());
+        } else {
+          std::snprintf(text, sizeof(text), "%s", ui::Tr("Set a shortcut in General to open the Nexus window."));
+        }
+        return std::string(text);
+      };
+      const auto check_guidance = [&] {
+        frame(); frame();
+        const auto expected = expected_hint();
+        const auto* body = menu_settings_window();
+        const auto parts=ui::ShortcutSentenceParts(expected);
+        for(const auto& part:parts){
+          if(part.empty()) continue;
+          const auto actual=std::ranges::find_if(rendered_text,[&](const auto& item){return item.window==body&&item.text==part;});
+          check(actual!=rendered_text.end(),"embedded Overview shows current localized shortcut guidance");
+          check(actual->rect.Min.x>=body->InnerClipRect.Min.x-1.f&&actual->rect.Max.x<=body->InnerClipRect.Max.x+1.f
+              &&actual->rect.Max.y<=find("open_presets").rect.Min.y+1.f,
+              "actual text around the rendered vector guidance fits before profiles at narrow width");
+        }
+        check(std::ranges::none_of(items, [&](const auto& item) {
+          return item.second.label == expected || item.second.label.ends_with("###open_nexus_window");
+        }), "the guidance is not an interactive control and no direct-open button is created");
+      };
+      const auto check_monitor_guide = [&] {
+        frame(); frame();
+        const auto monitor=find("status_details");
+        const auto expected=runtime::BothShortcuts(pad::ShortcutAction::MONITOR);
+        const std::string caption=std::string(ui::Tr("Monitor"))+(expected.key.empty()?"":" · "+expected.key);
+        check(monitor.label.starts_with(caption), "the real monitor link uses its valid current keyboard binding");
+        check(monitor.rect.Max.x<=menu_settings_window()->InnerClipRect.Max.x+1.f
+                 &&monitor.rect.Max.y<=find("open_presets").rect.Min.y+1.f,
+              "monitor text link stays inside the heading guide at narrow width");
+        check(std::ranges::count_if(items,[](const auto& item){
+              return item.second.label.ends_with("###status_details");})==1,
+              "monitor has exactly one interactive action");
+        if (scenario.id == "overview-window-hint-wide-en") {
+          const auto statement=expected_hint();
+          const auto parts=ui::ShortcutSentenceParts(statement);
+          const auto first=parts[0];
+          const auto opening=std::ranges::find_if(rendered_text,[&](const auto& text){
+            return text.window==menu_settings_window()&&text.text==first;
+          });
+          check(opening!=rendered_text.end()&&std::abs(opening->rect.Min.y-monitor.rect.Min.y)<=3.f,
+                "the two actual shortcut hints share one row when both fit the embedded host");
+          const auto title=std::ranges::find_if(rendered_text,[&](const auto& text) {
+            return text.window==menu_settings_window()&&text.text==ui::Tr("Overview");
+          });
+          check(title!=rendered_text.end() && title->rect.Max.x<opening->rect.Min.x &&
+                title->rect.Min.y<monitor.rect.Max.y && monitor.rect.Min.y<title->rect.Max.y,
+              "the actual wide Overview places its title left and both shortcut guides on the same right-aligned row");
+          const auto tail=parts[1].empty()?first:parts[1];
+          const auto ending=std::ranges::find_if(rendered_text,[&](const auto& text){
+            return text.window==menu_settings_window()&&text.text==tail;
+          });
+          const auto separator=std::ranges::find_if(rendered_text,[&](const auto& text){
+            return text.window==menu_settings_window()&&text.text=="·"&&
+                std::abs(text.rect.Min.y-monitor.rect.Min.y)<=3.f;
+          });
+          check(ending!=rendered_text.end()&&separator!=rendered_text.end()&&
+                ending->rect.Max.x+1.f<=separator->rect.Min.x&&
+                separator->rect.Max.x+1.f<=monitor.rect.Min.x&&
+                monitor.rect.Max.x<=menu_settings_window()->InnerClipRect.Max.x,
+              "actual title guide fragments, separator and monitor link do not overlap or clip at the visible edge");
+        }
+        if(expected.chord){
+          check(monitor.label.starts_with(caption+(expected.key.empty()?" · ":" / ")),
+                "the actual handpad glyph accompanies the monitor link independently of input mode");
+          const auto ink=ui::ShortcutGlyphColors().ink;
+          check(std::ranges::count_if(monitor.window->DrawList->VtxBuffer,[&](const auto& v){
+                return v.col==ink && monitor.rect.Contains(v.pos);})>20,
+                "actual monitor link draws the vector button legend inside its focusable rectangle");
+          if (scenario.id == "overview-window-hint-wide-en") {
+            // The text item's bounds alone can hide clipped outline vertices.
+            const float right=monitor.window->InnerClipRect.Max.x;
+            check(std::ranges::none_of(monitor.window->DrawList->VtxBuffer,[&](const auto& v){
+                  return v.col==ink && v.pos.y>=monitor.rect.Min.y-1.f &&
+                      v.pos.y<=monitor.rect.Max.y+1.f && v.pos.x>right &&
+                      v.pos.x>=monitor.rect.Min.x;}),
+                  "all actual right-aligned monitor chord geometry stays inside the visible body");
+          }
+        } else {
+          check(monitor.label==caption+"###status_details","unbound controller adds no space or separator");
+        }
+      };
+      check_guidance();
+      check_monitor_guide();
+      if (scenario.language == 1 || scenario.language == ui::kLanguageCount - 1) {
+        pad::recent_gamepad=true;check_monitor_guide();
+        runtime::monitor_hotkey=0;check_monitor_guide();
+        pad::feature_chords[monitor_index]=0;check_monitor_guide();
+        runtime::monitor_hotkey=VK_F10;check_monitor_guide();
+        pad::feature_chords[monitor_index]=XINPUT_GAMEPAD_BACK|XINPUT_GAMEPAD_DPAD_UP;
+        pad::recent_gamepad=false;check_monitor_guide();
+        runtime::floating_menu_key = ui::hotkey::kCtrl | ui::hotkey::kAlt | VK_F12;
+        pad::menu_chord = pad::kLeftTrigger | pad::kRightTrigger;
+        pad::icon_style = 2u;
+        check_guidance();
+        pad::menu_chord = 0;
+        check_guidance();
+        runtime::floating_menu_key = 0;
+        check_guidance();
+        pad::menu_chord = pad::kDefaultChord;
+        check_guidance();
+        runtime::floating_menu_key = static_cast<uint32_t>(runtime::kSetFloatingMenuKey.fallback);
+        pad::icon_style = 1;
+        check_guidance();
+      }
+      interaction = "embedded production Overview read-only dynamic shortcut guidance; physical game not running";
+      restore_floating_fixture = [&, old_key, old_chord, old_icon, old_overlay, old_floating, old_monitor,
+                                  old_monitor_key, old_monitor_chord, old_recent] {
+        runtime::monitor_hotkey=old_monitor_key;
+        pad::feature_chords[monitor_index]=old_monitor_chord;
+        pad::recent_gamepad=old_recent;
+        runtime::floating_menu_key = old_key;
+        pad::menu_chord = old_chord;
+        pad::icon_style = old_icon;
+        runtime::hud_overlay_open = old_overlay;
+        runtime::floating_menu_open = old_floating;
+        runtime::monitor_requested = old_monitor;
+        runtime::menu_host = {};
+      };
+    }
+    if (scenario.action == "overview-gauge") {
+      const auto old_active = profile::active;
+      profile::active = 1;
+      // Use the existing production Overview with explicit deterministic
+      // receipt values. These are example inputs, not physical game data.
+      window_evidence.summary.fps_label = "OS FPS";
+      window_evidence.summary.fps = "116";
+      window_evidence.summary.base = "39";
+      window_evidence.summary.fg = "3x";
+      window_evidence.summary.pcl = "42.0ms";
+      overview_receipt_fixture = &window_evidence;
+      frame(); frame();
+      const auto metric = [&](std::string_view value) {
+        const auto item = std::ranges::find_if(rendered_text, [&](const auto& text) {
+          return text.window == menu_settings_window() && text.text == value;
+        });
+        check(item != rendered_text.end(), (std::string("actual gauge renders receipt text: ") + std::string(value)).c_str());
+        return item->rect;
+      };
+      const auto headline=metric(ui::Tr("FPS")), fg_label=metric(ui::Tr("FG multiplier")), pcl=metric(ui::Tr("Latency (PCL)"));
+      const auto fps=metric("116"), fg_number=metric("3"), fg_unit=metric("×"), latency=metric("42.0"), unit=metric("ms");
+      check(std::abs(fps.Max.y-fg_number.Max.y)<=2.f&&std::abs(fps.Max.y-latency.Max.y)<=2.f,
+            "actual metric values share a baseline at both viewport widths");
+      if (scenario.id=="overview-gauge-wide") {
+        const auto official=find(ui::Tr("Lite")).rect;
+        const auto custom=custom_slot_button(5).rect;
+        const float center=(official.Min.y+custom.Max.y)*.5f;
+        const float metric_top=(std::min)({headline.Min.y,fg_label.Min.y,pcl.Min.y});
+        const float metric_bottom=(std::max)({fps.Max.y,fg_number.Max.y,latency.Max.y});
+        check(std::abs((metric_top+metric_bottom)*.5f-center)<=3.f,
+              "wide instruments vertically center on the actual two rows of profile buttons, not their title");
+      }
+      check(std::abs(headline.GetCenter().x-fps.GetCenter().x)<=2.f
+                &&std::abs(fg_label.GetCenter().x-(fg_number.Min.x+fg_unit.Max.x)*.5f)<=2.f
+                &&std::abs(pcl.GetCenter().x-(latency.Min.x+unit.Max.x)*.5f)<=2.f,
+            "labels center on actual rate, delivered multiplier and latency units");
+      check(std::ranges::none_of(rendered_text,[&](const auto& text) {
+                return text.window==menu_settings_window() &&
+                    text.text.starts_with(std::string(ui::Tr("Requested")) + ": ");
+              }), "Overview switches no longer repeat their requested on/off state");
+      check(fps.GetHeight()>headline.GetHeight()*1.5f&&fps.GetHeight()>fg_number.GetHeight()
+                &&fps.GetHeight()>latency.GetHeight()&&latency.GetHeight()>unit.GetHeight()*1.35f,
+            "actual display rate is the main instrument; multiplier and latency remain readable");
+      check(std::ranges::none_of(rendered_text,[&](const auto& text){
+        return text.window==menu_settings_window()&&text.text=="39";}),
+            "Overview no longer exposes base FPS, while the monitor contract still retains it");
+      window_evidence.summary.fg="4x";frame();frame();metric("4");
+      window_evidence.summary.fg=ui::Tr("Not enabled");frame();frame();metric(ui::Tr("Off"));
+      window_evidence.summary.fg=ui::Tr("Pending confirmation");frame();frame();metric(ui::Tr("Pending"));
+      window_evidence.summary.fg="3x";frame();frame();
+      check(find("status_details").rect.Max.y <= find("open_presets").rect.Min.y+1.f,
+            "the unique monitor link precedes the performance and preset instruments");
+      window_evidence.summary.pcl.clear(); frame(); frame();
+      metric("—");
+      check(std::ranges::none_of(rendered_text, [&](const auto& text) {
+        return text.window == menu_settings_window() && text.text == "ms";
+      }), "unknown latency shows a dash without a fabricated unit");
+      window_evidence.summary.pcl = "42.0ms"; frame(); frame();
+      check(std::ranges::none_of(items,[](const auto& item){return item.second.label.ends_with("###status_warnings");}),
+            "no warning action without actual warning count");
+      window_evidence.recent.partial=true; frame(); frame();
+      const auto monitor_before=runtime::monitor_requested.load();
+      const auto monitor_action=find("status_details");
+      const auto warning_action=find("status_warnings");
+      const auto features_title=metric(ui::Tr("Core features"));
+      check(warning_action.rect.Min.y>=monitor_action.rect.Max.y&&warning_action.id!=monitor_action.id &&
+              warning_action.rect.Min.x>=features_title.Max.x &&
+              warning_action.rect.Min.y<features_title.Max.y &&
+              features_title.Min.y<warning_action.rect.Max.y &&
+              warning_action.rect.Max.x<=menu_settings_window()->InnerClipRect.Max.x,
+            "compact actual warning shares the Core features title row, separate from the monitor");
+      click(warning_action);frame();frame();
+      check(runtime::ui_menu_page==static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS)
+                &&runtime::monitor_requested.load()==monitor_before,
+            "warning opens diagnostics, not the monitor");
+      click(find("return_to_page"));frame();frame();
+      check(runtime::ui_menu_page==static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+            "diagnostics returns to the actual Overview");
+      window_evidence.recent.partial=true;frame();frame();
+      interaction = "actual production Overview gauge and warning badge; controlled synthetic OS 116 / observed FG 3x / PCL 42.0ms inputs, not a game measurement";
+      restore_floating_fixture = [&, old_active] {
+        overview_receipt_fixture = nullptr;
+        profile::active = old_active;
+      };
+    }
+    if (scenario.action == "concept-glass") {
+      const bool wide = scenario.id.ends_with("-wide");
+      const auto display = io.DisplaySize;
+      const auto old_overlay = runtime::hud_overlay_open.load();
+      const auto old_hdr = runtime::kSetHdrBackend.Get();
+      const auto old_active = profile::active;
+      const auto old_monitor = runtime::monitor_requested.load();
+      runtime::monitor_requested = false;
+      runtime::menu_host = {};
+      runtime::floating_menu_open = wide;
+      runtime::hud_overlay_open = !wide;
+      floating_menu_fixture = wide;
+      embedded_menu_fixture = !wide;
+      concept_background_fixture = true;
+      panel_width = wide ? 1280.f : 450.f;
+      panel_height = 760.f;
+      io.DisplaySize = ImVec2(wide ? 1280.f : 450.f, 800.f);
+      if (wide) runtime::menu_host.resize_request = 3;
+      profile::active = 1;  // visual fixture: show the selected slot without applying a game configuration
+      frame(); frame(); frame();
+      const auto* body = menu_settings_window();
+      const auto monitor = find("status_details");
+      const auto custom = find("##custom_slot");
+      check(monitor.rect.GetWidth() < menu_settings_window()->InnerRect.GetWidth() * .75f,
+            "the Overview monitor action is a compact text link, not a full-width bar");
+      check(std::ranges::none_of(items, [](const auto& entry) {
+        return entry.second.label.ends_with("###open_nexus_window");
+      }), "the floating-window action is no longer duplicated in Overview");
+      check(monitor.rect.Max.y <= custom.rect.Min.y, "monitor link precedes the custom slot row in both hosts");
+      check(monitor.rect.Max.x<=body->InnerClipRect.Max.x+1.f,
+            "monitor guide remains inside the real host content width");
+      check(items.contains(setting_value_id(body, runtime::kSetHdrBackend)),
+            "Overview draws the production HDR quick switch");
+      if (wide && scenario.theme == ui::ThemeId::NEON_VIOLET) {
+        runtime::kSetHdrBackend.Store(2.f);
+        frame(); frame();
+        click(items.at(setting_value_id(menu_settings_window(), runtime::kSetHdrBackend)));
+        check(runtime::kSetHdrBackend.Get() == 0.f, "Overview switch disables the actual configured HDR converter");
+        click(items.at(setting_value_id(menu_settings_window(), runtime::kSetHdrBackend)));
+        check(runtime::kSetHdrBackend.Get() == 2.f, "Overview switch restores the last selected HAnS converter");
+        runtime::kSetHdrBackend.Commit(old_hdr);
+        frame(); frame();
+      }
+      if (wide) {
+        char guidance[512]{};
+        std::snprintf(guidance, sizeof(guidance), ui::Tr("Press %s or %s to open the Nexus window."),
+                      runtime::VirtualKeyName(runtime::floating_menu_key.load()).c_str(),
+                      ui::kShortcutGlyphMarker);
+        const std::string hint(guidance);
+        const auto parts=ui::ShortcutSentenceParts(hint);
+        check(!shows_temporal_text(std::string(parts[0])), "the independent floating window does not present its own opening instructions");
+        const auto* window = ImGui::FindWindowByName(NR_NEXUS_ADDON_NAME "###nr_nexus_floating");
+        const auto background = ui::ToU32(ui::CurrentTheme().PanelBackground());
+        check(window && std::ranges::any_of(window->DrawList->VtxBuffer, [&](const auto& vertex) {
+                return vertex.col == background;
+              }), "actual independent window submits the single translucent backdrop");
+      }
+      interaction = "native production Overview on controlled bright/dark synthetic background; embedded parent remains the host's window";
+      restore_floating_fixture = [&, display, old_overlay, old_hdr, old_active, old_monitor] {
+        runtime::floating_menu_open = false;
+        runtime::CloseFloatingMenu();
+        runtime::hud_overlay_open = old_overlay;
+        runtime::monitor_requested = old_monitor;
+        runtime::kSetHdrBackend.Commit(old_hdr);
+        profile::active = old_active;
+        floating_menu_fixture = false;
+        embedded_menu_fixture = true;
+        concept_background_fixture = false;
+        io.DisplaySize = display;
+        runtime::menu_host = {};
+      };
+    }
+    if (scenario.action == "six-page") {
+      using Page = ui::menu_navigation::Page;
+      const auto baseline = profile::Snapshot();
+      const auto target = production_page;
+      auto visit = [&](Page page) {
+        click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
+        fit_settings_page();
+        check(runtime::ui_menu_page == static_cast<int>(page), "the actual six-page navigation reaches its owner");
+      };
+      visit(target == Page::OVERVIEW ? Page::NEURAL_RENDERING : Page::OVERVIEW);
+      visit(target);
+      check(profile::Snapshot() == baseline, "reorganizing navigation does not edit settings");
+      const auto* title = ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(target)]);
+      check(std::ranges::any_of(rendered_text, [&](const auto& text) {
+        return text.window == menu_settings_window() && text.text == title;
+      }), "all six actual pages draw a consistent page caption");
+      const auto contains = [&](const runtime::Setting& setting) {
+        return items.contains(setting_value_id(settings, setting));
+      };
+      if (target == Page::OVERVIEW) {
+        check(find("open_presets").id != 0 && find("##nr_enable").id != 0
+                  && contains(runtime::kSetUnifiedDlssSr) && contains(runtime::kSetIndependentFg)
+                  && contains(runtime::kSetSceneFeed) && contains(runtime::kSetHdrBackend),
+              "Overview uses real quick actions and one six-slot profile manager");
+        check(shows_temporal_text(NR_NEXUS_ADDON_NAME) && find("status_details").id != 0,
+              "Overview exposes the real brand, three receipt metrics, and runtime monitor entry");
+
+      } else if (target == Page::NEURAL_RENDERING) {
+        check(std::ranges::any_of(items, [](const auto& entry) {
+          return entry.second.label.ends_with("###chain_pass");
+        }), "NR contains one pass chain and the selected phase editor");
+        check(!contains(runtime::kSetUnifiedDlssSr) && !contains(runtime::kSetHdrBackend),
+              "NR no longer repeats the SR or HDR converter editor");
+        check(find("##present_restore_scope").id != 0 && contains(runtime::kSetPresentSdrRestorePolicy),
+              "NR owns the actual versioned Present scope and SDR restore control");
+      } else if (target == Page::UPSCALING) {
+        check(contains(runtime::kSetUnifiedDlssSr) && shows_temporal_text(ui::Tr("NVIDIA RTX VSR"))
+                  && !shows_temporal_text(ui::Tr("Fullscreen mode")), "Upscaling owns DLSS SR and VSR only");
+      } else if (target == Page::FRAME_GENERATION) {
+        check(contains(runtime::kSetIndependentFg) && find("open_driver_settings").id != 0
+                  && !fg_input_visible(settings) && !items.contains(ImHashStr("fg_input_protocol", 0, settings->ID)),
+              "FG shows its actual enable control and driver shortcut without manual input selection");
+        click(find("open_driver_settings")); fit_settings_page();
+        check(runtime::ui_menu_page == static_cast<int>(Page::GENERAL) && find("return_to_page").id != 0,
+              "driver shortcut opens General and remembers its source");
+        click(find("return_to_page")); fit_settings_page();
+        check(runtime::ui_menu_page == static_cast<int>(Page::FRAME_GENERATION),
+              "return restores the source FG page");
+      } else if (target == Page::GENERAL) {
+        if (scenario.id.starts_with("controller-artwork-switch2-")) {
+          namespace pad=ui::controller;
+          const auto old_style=pad::icon_style.exchange(6);
+          const auto old_identity=pad::devices::active;
+          pad::devices::active={};  // controlled virtual/unknown controller; explicit player layout
+          const auto has_switch2_choice=[&]{
+            const auto group=setting_value_id(menu_settings_window(),runtime::kSetControllerIcons);
+            return items.contains(group)||items.contains(ImHashStr(ui::Tr("Switch 2 Pro"),0,group));
+          };
+          fit_settings_page();
+          if(!has_switch2_choice()){
+            click(find("Controller"));fit_settings_page();
+          }
+          check(has_switch2_choice(),
+                "existing production Controller section shows independent Switch 2 Pro choice in combo or segment");
+          auto body=ui::CurrentTheme().text_secondary;body.w*=.46f;
+          const auto ink=ui::ToU32(body);
+          const size_t expected=pad::kenney::controllers[9].icon.count/3*4;
+          const auto* content=menu_settings_window();
+          check(std::ranges::count_if(content->DrawList->VtxBuffer,[&](const auto& v){return v.col==ink;})>=expected,
+                "actual General/controller source submits the selected original Switch 2 controller silhouette");
+          restore_floating_fixture=[&,old_style,old_identity]{
+            pad::icon_style=old_style;pad::devices::active=old_identity;
+          };
+        }
+        check(shows_temporal_text(ui::Tr("Fullscreen mode")) && shows_temporal_text(ui::Tr("SDR to HDR"))
+                  && !contains(runtime::kSetUnifiedDlssSr), "General owns display and HDR, not SR");
+        if (runtime::menu_host.drawn == runtime::MenuHostState::Surface::EMBEDDED) {
+          if (std::ranges::none_of(items, [](const auto& entry) {
+                return entry.second.label.ends_with("###UiFloatingMenuKey");
+              })) {
+            click(find(ui::text::kHotkeys));
+            fit_settings_page();
+          }
+          check(find("UiFloatingMenuKey").id != 0
+                    && std::ranges::none_of(items, [](const auto& entry) {
+                      return entry.second.label.ends_with("###open_nexus_window");
+                    }), "General Hotkeys retains keyboard binding configuration, not a duplicate direct-open action");
+        }
+      } else {
+        check(shows_temporal_text(ui::Tr(ui::text::kAbout)), "Diagnostics owns the version/about section");
+        const auto input_fold = ImHashStr("fg_input_protocol", 0, settings->ID);
+        check(items.contains(input_fold), "Diagnostics owns the advanced override disclosure");
+        if (!fg_input_visible(settings)) {
+          click(items.at(input_fold));
+          fit_settings_page();
+        }
+        check(fg_input_visible(settings), "the real override is available only after opening the Diagnostics disclosure");
+        check(!contains(runtime::kSetPresentSdrRestorePolicy) && std::ranges::none_of(items, [](const auto& entry) {
+          return entry.second.label.ends_with("##present_restore_scope") || entry.second.label.ends_with("##present_hdr_pedestal");
+        }), "Diagnostics retains receipts and capture tools without editing formal Present policy");
+      }
+      check(profile::Snapshot() == baseline, "page navigation and driver return preserve profile settings");
+      interaction = "real six-page navigation, current control ownership and configuration preservation; synthetic ImGui fixture";
+    }
     if (sr_snapshot) {
       namespace sr = renodx::addons::dlss5::sr;
       const auto& toggle = runtime::kSetUnifiedDlssSr;
@@ -1573,36 +3181,165 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto& quality = runtime::kSetDlssSrQuality;
       const auto initial = profile::Snapshot();
       const auto toggle_id = ImHashStr("##value", 0, ImHashStr(toggle.key, 0, settings->ID));
-      check(items.contains(toggle_id) && !items.at(toggle_id).disabled, "the SR switch is available on Quality");
+      check(items.contains(toggle_id) && !items.at(toggle_id).disabled, "the SR switch is available on Upscaling");
       click(items.at(toggle_id));
       fit_settings_page();
       check(sr::enabled.load() && shows_temporal_text(ui::Tr("Waiting for a successful DLSS SR call."))
                 && !shows_temporal_text(ui::Tr("DLSS SR version"))
                 && !shows_temporal_text(ui::Tr("NGX preset report")),
             "an SR request alone does not claim a successful evaluation");
-      choose_setting(settings, preset, "K");
-      choose_setting(settings, quality, "Balanced");
-      const auto& per_mode = runtime::kSetDlssSrRatios[static_cast<size_t>(sr::GameMode::BALANCED)];
-      choose_setting(settings, per_mode, "66.67%");
-      check(sr::ReadSettings() == sr::Settings{.enabled = true, .preset = 11}
-                && runtime::ReadPresentRestoreRaw(toggle.key) == "1" && runtime::ReadPresentRestoreRaw(preset.key) == "11"
-                && runtime::ReadPresentRestoreRaw(quality.key) == "2" && profile::Snapshot() == initial
-                && runtime::ReadPresentRestoreRaw(per_mode.key) == "6667" && !sr::unified_ratio
-                && !sr::ResolveRatio(sr::GameMode::QUALITY).basis_points,
-            "the production ratio control changes Balanced without changing Quality or the model");
-      const auto scope_id = ImHashStr("##value", 0, ImHashStr(runtime::kSetDlssSrUnifiedRatio.key, 0, settings->ID));
-      click(items.at(scope_id));
-      fit_settings_page();
-      choose_setting(settings, runtime::kSetDlssSrGlobalRatio, "50.00%");
-      check(sr::unified_ratio && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 5000
+      const auto& target = runtime::kSetDlssSrMode;
+      check(target.Get() == 0.f && shows_temporal_text(ui::Tr("Actual render ratio"))
+                && !items.contains(setting_value_id(settings, target))
+                && !shows_temporal_text(ui::Tr("Target quality"))
                 && !shows_temporal_text(ui::Tr("Game mode to edit"))
-                && shows_temporal_text(ui::Tr("Global render ratio")) && per_mode.Get() == 6667.f,
-            "the explicit global control replaces the editor and keeps per-mode settings");
-      click(items.at(scope_id));
+                && !shows_temporal_text(ui::Tr("Global render ratio")),
+            "without a scoped query the game size is read-only, with no duplicate controls");
+      choose_setting(settings, preset, "Recommended");
+      check(preset.Get() == sr::RECOMMENDED_PRESET, "Recommended is distinct from the game model");
+      choose_setting(settings, preset, "Auto");
+      check(preset.Get() == 0.f && runtime::ReadPresentRestoreRaw(preset.key) == "0",
+            "Auto preserves the game's model selection");
+      choose_setting(settings, preset, "K");
+      const auto& per_mode = runtime::kSetDlssSrRatios[static_cast<size_t>(sr::GameMode::BALANCED)];
+      per_mode.Commit(6667.f);
+      std::string error;
+      check(!runtime::CommitSrResolution(3, 5000, &error)
+                && !runtime::CommitSrResolution(0, 10001, &error)
+                && !runtime::CommitSrResolution(sr::GAME_MODE_COUNT + 1, 0, &error)
+                && !target.Get() && !runtime::kSetDlssSrGlobalRatio.Get(),
+            "a single request cannot contain two targets or an invalid mode or percentage");
+      check(runtime::CommitSrResolution(6, 0, &error) && target.Get() == 6.f
+                && runtime::ReadPresentRestoreRaw(target.key) == "6" && quality.Get() == 0.f,
+            "the real size editor commits DLAA without changing the legacy per-mode page selection");
+      check(runtime::CommitSrResolution(0, 5000, &error) && !target.Get() && sr::unified_ratio
+                && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 5000
+                && runtime::ReadPresentRestoreRaw(target.key) == "0"
+                && runtime::ReadPresentRestoreRaw(runtime::kSetDlssSrGlobalRatio.key) == "5000"
+                && per_mode.Get() == 6667.f,
+            "a precise percentage replaces the mode and retains dormant per-mode requests");
+      check(runtime::CommitSrResolution(3, 0, &error)
+                && sr::ReadSettings() == sr::Settings{.enabled = true, .preset = 11}
+                && runtime::ReadPresentRestoreRaw(toggle.key) == "1" && runtime::ReadPresentRestoreRaw(preset.key) == "11"
+                && runtime::ReadPresentRestoreRaw(target.key) == "3"
+                && sr::unified_ratio && !sr::global_ratio && profile::Snapshot() != initial
+                && runtime::ReadPresentRestoreRaw(per_mode.key) == "6667",
+            "switching to Quality replaces the custom ratio and is recorded in the shared Slot");
+      fit_settings_page();
+      check(shows_temporal_text(ui::Tr("Manual override"))
+                && !items.contains(setting_value_id(settings, target)),
+            "a pending manual request remains visible without a live size controller");
+      check(runtime::CommitSrResolution(0, 0, &error) && !target.Get() && !sr::global_ratio
+                && sr::unified_ratio && per_mode.Get() == 6667.f,
+            "following the game releases the size override without discarding the legacy ratios");
+      if (scenario.doc_role.empty()) {
+        // Use the same two-axis bounds as sr_query_size_capability_cases.hpp.
+        constexpr auto index = static_cast<size_t>(sr::GameMode::QUALITY);
+        const sr::QueryStatus query{
+            .size_queries = 1, .size_mode = 2,
+            .output = {sr_resolution_size.output_width, sr_resolution_size.output_height},
+            .original = {sr_resolution_size.render_width, sr_resolution_size.render_height},
+            .minimum = {1919, 1180}, .maximum = {2510, 1577}};
+        sr::SizeCapability live{.mode = sr::GameMode::QUALITY, .modes = 1u << index, .query = query, .accepted = true};
+        live.ranges[index] = sr::ProjectQueryRatioRange(sr::Source::NATIVE, query, query.output, true);
+        const sr::SizeCapability read_only{};
+        const auto epoch = runtime::profile_commit_epoch.load();
+        sr_resolution_fixture = &live;
+        settle();
+        const auto* host = ImGui::FindWindowByName("NR Nexus menu fixture");
+        const auto combo = setting_value_id(host, target);
+        check(items.contains(combo) && combo_previews.at(combo) == ui::Tr("Follows the game"),
+              "a scoped query exposes a single size selector following the game");
+        const auto previous = sr::profile_mode.exchange(sr::GameMode::BALANCED);
+        sr::SizeCapability automatic{.query = query};
+        automatic.query.size_mode = -1;
+        automatic.query.native_default = true;
+        automatic.query.size_profile = sr::GameMode::BALANCED;
+        automatic.query.returned = {2227, 1253};
+        sr_resolution_fixture = &automatic;
+        settle();
+        check(combo_previews.at(combo) == ui::Tr("Auto"),
+              "a profile recommendation is not a confirmed input size");
+        automatic.accepted = true;
+        sr_resolution_output.size = {2227, 1253, 3840, 2160};
+        settle();
+        check(combo_previews.at(combo) == std::string(ui::Tr("Auto")) + " · " + ui::Tr("Balanced")
+                  && !target.Get() && runtime::profile_commit_epoch.load() == epoch,
+              "a confirmed automatic size names its quality without changing the request");
+        sr::profile_mode = previous;
+        sr_resolution_output.size = sr_resolution_size;
+        sr_resolution_fixture = &live;
+        settle();
+        choose_setting(host, target, "Quality");
+        check(target.Get() == 3.f && !sr::global_ratio && combo_previews.at(combo) == ui::Tr("Quality")
+                  && runtime::ReadPresentRestoreRaw(target.key) == "3" && runtime::profile_commit_epoch.load() == epoch + 1,
+              "selecting Quality commits one mode request without a percentage");
+
+        sr_resolution_fixture = &read_only;
+        settle();
+        check(!items.contains(combo) && shows_temporal_text(ui::Tr("Actual render ratio"))
+                  && shows_temporal_text(runtime::RenderRatioLabel(sr_resolution_size))
+                  && shows_temporal_text(ui::Tr("Manual override")) && shows_temporal_text(ui::Tr("Quality"))
+                  && runtime::profile_commit_epoch.load() == epoch + 1,
+              "losing size control distinguishes the measured ratio from the saved mode without a write");
+
+        sr_resolution_output.last_call = true;
+        settle();
+        check(!items.contains(combo) && shows_temporal_text(ui::Tr("Render ratio at last call"))
+                  && shows_temporal_text(runtime::RenderRatioLabel(sr_resolution_size))
+                  && !shows_temporal_text(ui::Tr("Actual render ratio"))
+                  && !shows_temporal_text(ui::Tr("Waiting for first valid frame"))
+                  && runtime::profile_commit_epoch.load() == epoch + 1,
+              "a successful unlinked call shows both measured axes without claiming this window or enabling size control");
+        sr_resolution_output.size = {};
+        settle();
+        check(!items.contains(combo) && shows_temporal_text(ui::Tr("Render size not reported"))
+                  && !shows_temporal_text(runtime::RenderRatioLabel(sr_resolution_size)),
+              "an unreported size never reuses the previous call or implies DLAA");
+        sr_resolution_output.last_call = false;
+        settle();
+        check(!items.contains(combo) && shows_temporal_text(ui::Tr("Waiting for first valid frame"))
+                  && runtime::profile_commit_epoch.load() == epoch + 1,
+              "no current or historical call retains the original waiting state without a config write");
+        sr_resolution_output.size = sr_resolution_size;
+        sr_resolution_fixture = &live;
+        settle();
+        click(items.at(combo));
+        const auto slider = popup_option("##percent");
+        const auto center = slider.rect.GetCenter();
+        io.AddMousePosEvent(center.x, center.y);
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        io.AddMousePosEvent(slider.rect.Max.x - 2.f, center.y);
+        frame();
+        check(ImGui::GetCurrentContext()->ActiveId == slider.id && target.Get() == 3.f && !sr::global_ratio
+                  && runtime::profile_commit_epoch.load() == epoch + 1,
+              "dragging previews a percentage without replacing the saved mode");
+        io.AddMouseButtonEvent(0, false);
+        settle();
+        check(!target.Get() && sr::unified_ratio && sr::global_ratio == 6537
+                  && combo_previews.at(combo) == runtime::FormatDlssSrPercent(6537)
+                  && runtime::ReadPresentRestoreRaw(target.key) == "0"
+                  && runtime::ReadPresentRestoreRaw(runtime::kSetDlssSrGlobalRatio.key) == "6537"
+                  && runtime::profile_commit_epoch.load() == epoch + 2,
+              "releasing at the query limit commits 65.37 percent once and clears Quality");
+
+        if (ImGui::GetCurrentContext()->OpenPopupStack.Size == 0) click(items.at(combo));
+        click(popup_option("Follows the game"));
+        check(!target.Get() && !sr::global_ratio && sr::unified_ratio && per_mode.Get() == 6667.f
+                  && combo_previews.at(combo) == ui::Tr("Follows the game")
+                  && runtime::ReadPresentRestoreRaw(runtime::kSetDlssSrGlobalRatio.key) == "0"
+                  && runtime::profile_commit_epoch.load() == epoch + 3,
+              "following the game commits once and keeps legacy ratios dormant");
+        sr_resolution_fixture = nullptr;
+        settle();
+      }
+      runtime::kSetDlssSrUnifiedRatio.Commit(0.f);
       fit_settings_page();
       check(!sr::unified_ratio && sr::ResolveRatio(sr::GameMode::BALANCED).basis_points == 6667
-                && shows_temporal_text(ui::Tr("Render ratio (Balanced)")) && !shows_temporal_text(ui::Tr("Global render ratio")),
-            "turning off unified ratio restores the per-mode controls");
+                && shows_temporal_text(ui::Tr("Saved per-mode ratios")) && !shows_temporal_text(ui::Tr("Global render ratio")),
+            "a restored legacy request remains effective and is identified without reviving the old editor");
       const bool fsr = scenario.doc_role.empty() && scenario.language == 14;
       sr::Binding binding{.token = 1, .source = (fsr ? sr::Source::FFX : sr::Source::XESS),
                           .requested = sr::ReadSettings(), .create_preset = 11,
@@ -1613,7 +3350,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         renodx::addons::dlss5::bridge::OwnedParameters input;
         input.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, width);
         input.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, height);
-        sr::ObserveEvaluation(binding, &input, NVSDK_NGX_Result_Success);
+        sr::ObserveEvaluation(binding, &input, NVSDK_NGX_Result_Success, runtime::SteadyNowNs());
       };
       binding.runtime = {.major = 310, .minor = 9, .patch = 16};
       const auto report_row = [&](const char* label, const std::string& value) {
@@ -1667,14 +3404,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     ? "DX12 · FSR -> DLSS SR · 1920x1080 -> 3840x2160"
                     : "DX12 · XeSS -> DLSS SR · 1920x1080 -> 3840x2160"),
             "a different target never replaces the actual render size or asserts why it differs");
-      check(fsr ? !shows_temporal_text(ui::Tr("Last size query"))
-                : report_row("Last size query", "1920x1080 -> 2560x1440"),
-            "only a known game mode can associate a mismatched input with a size recommendation");
+      check(!shows_temporal_text(ui::Tr("Last size query")) && !items.contains(setting_value_id(settings, target)),
+            "an unrelated process-level query cannot authorize controls on this output");
       check(report_row("NGX preset report", "K")
                 && shows_temporal_text(ui::Tr("NGX and the driver reported different presets."))
                 && report_row("Driver report", std::string(ui::Tr("DLSS SR preset")) + " M")
                 && report_row("Driver override", std::string(ui::Tr("DLSS SR mode")) + " " + ui::Tr("Quality")),
             "a quality override neither hides the reported preset nor marks it as overridden");
+      check(runtime::CommitSrResolution(0, 0, &error) && sr::unified_ratio && per_mode.Get() == 6667.f,
+            "the final size example follows the game without deleting the tested legacy ratio");
       ++binding.token;
       binding.ngx_preset = 13;
       binding.ngx_preset_override = true;
@@ -1684,6 +3422,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       evaluate(2560, 1440);
       check(cache.Begin(cache.next_query_ms), "the driver feedback can refresh");
       cache.Publish({.available = true, .evaluated = scenario.language != 14, .preset_overridden = true, .preset = 13});
+      // Link only the final evaluation to this synthetic window. Earlier calls deliberately lack an output.
+      sr_runtime = std::make_unique<OutputRuntimeFixture>();
+      overlay_runtime_fixture = sr_runtime.get();
+      const auto evaluated = sr::Snapshot();
+      check(sr_runtime->output && evaluated.render_confirmed, "the final SR example has an output and an evaluated subrect");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        const auto [entry, inserted] = runtime::present_streams.try_emplace(
+            reinterpret_cast<const void*>(sr_runtime->output.swapchain));
+        check(inserted, "the SR example owns its output stream");
+        auto& stream = entry->second;
+        stream.application_output = sr_runtime->output;
+        stream.application_sequence = 1;
+        stream.application_time_ns = evaluated.evaluated_ns;
+        stream.present_sr_activity.observation = {
+            .owner = sr_runtime->output, .configuration = runtime::configuration_generation.load(),
+            .returned_ns = evaluated.evaluated_ns,
+            .size = {evaluated.render_width, evaluated.render_height, evaluated.output_width, evaluated.output_height},
+            .source = evaluated.source, .exact_output = true, .sr_token = evaluated.token};
+      }
       fit_settings_page();
       check(shows_temporal_text(fsr
                 ? "DX12 · FSR -> DLSS SR · 2560x1440 -> 3840x2160"
@@ -1699,7 +3457,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && (fsr ? !shows_temporal_text(ui::Tr("Game mode in use"))
                         : report_row("Game mode in use", ui::Tr("Balanced"))),
             "the application mode, translated DLSS mode and driver preset have independent evidence");
-      interaction = "real SR switch, preset and mode controls with a synthetic driver override";
+      interaction = "real SR switch and model controls, size transactions and a synthetic driver override";
     }
     const bool deblur = video_sr_snapshot && scenario.doc_role.empty() && scenario.language == 14;
     const auto* video_sr_receipt = (deblur ? "1920x1080 -> 1920x1080 · NR x1 -> VSR -> NR x1"
@@ -1782,7 +3540,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto hans_visible = [&] {
         return items.contains(setting_value_id(settings, runtime::kSetHdrHansStrength));
       };
-      check(no_manual_format() && !hans_visible(), "quality has no HDR format or HAnS advanced strength setting");
+      check(no_manual_format() && !hans_visible(), "the HDR page has no manual format or inactive HAnS control");
       choose_setting(settings, runtime::kSetHdrBackend, "RenoFX");
       fit_settings_page();
       check(shows_temporal_text(ui::Tr("Restart the game to enable HDR conversion.")) && no_delivered_format()
@@ -1847,11 +3605,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                .peak_source = hdr::PeakSource::DISPLAY, .internal_encoding = (show_truehdr ? 1u : 2u)});
       if (scenario.doc_role.empty()) {
         const auto quality_status = hdr::Snapshot();
-        const auto visit = [&](fg_panel::Page page) {
+        const auto visit = [&](ui::menu_navigation::Page page) {
           if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
             click(find("##nr_pages"));
           }
-          click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+          click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
           fit_settings_page();
           check(runtime::ui_menu_page == static_cast<int>(page), "HDR diagnostics use the real page tab");
         };
@@ -1865,7 +3623,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         sample.output = 1;
         sample.output_format = DXGI_FORMAT_R10G10B10A2_UNORM;
         publish(sample);
-        visit(fg_panel::Page::DIAGNOSTICS);
+        visit(ui::menu_navigation::Page::DIAGNOSTICS);
         const auto input = std::string(ui::Tr("Input")) + ": SDR · RGBA8 UNORM";
         const auto working = std::string(ui::Tr("Working image")) + ": scRGB · RGBA16F";
         const auto pq = std::string(ui::Tr("Output")) + ": HDR10 (PQ) · RGB10A2 UNORM";
@@ -1883,7 +3641,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(!shows_temporal_text(pq) && shows_temporal_text(std::string(ui::Tr("Output")) + ": " + ui::Tr("Unconfirmed")),
               "a requested target is not shown as a delivered color signal");
         publish(quality_status);
-        visit(fg_panel::Page::QUALITY);
+        visit(ui::menu_navigation::Page::NEURAL_RENDERING);
+        check(!items.contains(setting_value_id(settings, runtime::kSetHdrBackend))
+                  && !hans_visible(), "NR Quality no longer repeats HDR conversion settings");
+        visit(ui::menu_navigation::Page::GENERAL);
       }
       // The mode selector shares the player-owned peak setting, but uses an
       // independent ImGui scope so the manual slider can appear underneath.
@@ -1899,29 +3660,23 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows_temporal_text(hdr_receipt)
                 && no_manual_format(),
             "the current HDR format, backend and target use the accepted output receipt");
-      check(!hans_visible() && !shows_temporal_text(ui::Tr("HAnS strength")),
-            "HAnS strength is not repeated in the quality page");
+      check(hans_visible() == !show_truehdr,
+            "HAnS strength is visible beside the current HDR backend only when applicable");
       interaction = "real HDR controls with synthetic unconfirmed, native, external, fallback, off and physically received outputs";
       if (hans_advanced) {
         if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
           click(find("##nr_pages"));
         }
-        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(fg_panel::Page::ADVANCED)])));
+        click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(ui::menu_navigation::Page::GENERAL)])));
         fit_settings_page();
-        check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::ADVANCED), "HAnS uses the actual advanced page");
-        const auto section = ImHashStr("###SDR to HDR", 0, settings->ID);
-        check(items.contains(section), "the HAnS-only section exists in Advanced");
-        if (!hans_visible()) {
-          click(items.at(section));
-          fit_settings_page();
-        }
+        check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::GENERAL), "HAnS uses the actual General page");
         const auto strength_id = [&] { return setting_value_id(settings, runtime::kSetHdrHansStrength); };
         const auto one_label = [&] {
           return std::ranges::count_if(rendered_text, [&](const auto& item) {
             return item.window == settings && item.text == ui::Tr("HAnS strength");
           }) == 1;
         };
-        check(hans_visible() && one_label(), "exactly one labeled HAnS control is shown in Advanced");
+        check(hans_visible() && one_label(), "exactly one labeled HAnS control is shown in General");
         runtime::kSetHdrHansStrength.Commit(0.f);
         fit_settings_page();
         check(hdr::ReadSettings().hans_strength == 0u && runtime::ReadPresentRestoreRaw("NRHdrHansStrength") == "0",
@@ -1940,18 +3695,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         for (unsigned backend : {0u, 1u, 3u}) {
           runtime::kSetHdrBackend.Commit(static_cast<float>(backend));
           fit_settings_page();
-          check(!hans_visible() && !items.contains(section), "the advanced HAnS section is absent for other backends");
+          check(!hans_visible(), "the HAnS control is absent for other backends");
         }
         runtime::kSetHdrBackend.Commit(2.f);
         runtime::kSetHdrHansStrength.Commit(50.f);
         fit_settings_page();
-        if (!hans_visible()) {
-          click(items.at(section));
-          fit_settings_page();
-        }
         check(hans_visible() && one_label() && profile::Snapshot() == initial,
-              "returning to HAnS preserves one visible advanced control without changing NR profiles");
-        interaction = "real Advanced HAnS only control, persisted zero/midpoint/default and actual per-row reset";
+              "returning to HAnS preserves one visible General control without changing NR profiles");
+        interaction = "real General HAnS control, persisted zero/midpoint/default and actual per-row reset";
       }
     }
     ImGuiID fg_switch_id = 0;
@@ -2006,6 +3757,38 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       complete_driver_worker(draw_page);
       if (draw_page) { fit_settings_page(); }
     };
+    const auto open_driver_profile = [&]() {
+      using Page = ui::menu_navigation::Page;
+      // Restoring a native input or window receipt can move the shortcut before the next frame.
+      fit_settings_page();
+      const Item shortcut = find("open_driver_settings");
+      const auto center = shortcut.rect.GetCenter();
+      check(runtime::ui_menu_page == static_cast<int>(Page::FRAME_GENERATION) && !shortcut.disabled
+                && shortcut.window->InnerClipRect.Contains(center), "Frame Gen shows a clickable driver profile shortcut");
+      click(shortcut);
+      wait_for_driver();
+      if (runtime::ui_menu_page != static_cast<int>(Page::GENERAL)) {
+        std::fprintf(stderr, "%s driver shortcut at %.0f,%.0f hovered=%08x expected=%08x page=%d\n",
+                     scenario.id.c_str(), center.x, center.y, ImGui::GetCurrentContext()->HoveredId, shortcut.id, runtime::ui_menu_page);
+      }
+      check(runtime::ui_menu_page == static_cast<int>(Page::GENERAL), "the driver profile shortcut opens General");
+      check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID)), "General shows driver V-Sync");
+      check(items.contains(ImHashStr("##driver_gsync", 0, settings->ID)), "General shows driver G-SYNC");
+      check(!find("driver_refresh").disabled, "Refresh is available after the driver read completes");
+      check(!find("return_to_page").disabled, "Back is available in the linked driver profile");
+    };
+    const auto return_to_fg = [&]() {
+      click(find("return_to_page"));
+      wait_for_driver();
+      check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION)
+                && !find("open_driver_settings").disabled, "Back returns to the FG controls");
+    };
+    const auto refresh_driver_profile = [&]() {
+      open_driver_profile();
+      click(find("driver_refresh"));
+      wait_for_driver();
+      return_to_fg();
+    };
     const auto toggle_window_details = [&](bool opening) {
       fit_settings_page();
       check(shows_temporal_text(ui::Tr("Current owner")) != opening, "FG window details start in the expected state");
@@ -2019,20 +3802,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       for (const auto& [message, expected] : warnings) {
         check(!shows_temporal_text(ui::Tr(message)), "the FG controls do not repeat volatile Streamline warnings");
       }
-      const auto visit = [&](fg_panel::Page page) {
+      const auto visit = [&](ui::menu_navigation::Page page) {
         if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
           click(find("##nr_pages"));
         }
-        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+        click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
         frame();
         check(runtime::ui_menu_page == static_cast<int>(page), "the real top-level tab selects the requested page");
       };
-      visit(fg_panel::Page::DIAGNOSTICS);
+      visit(ui::menu_navigation::Page::DIAGNOSTICS);
       for (const auto& [message, expected] : warnings) {
         if (shows_temporal_text(ui::Tr(message)) != expected) std::fprintf(stderr, "top Diagnostics expected=%d: %s\n", expected, message);
         check(shows_temporal_text(ui::Tr(message)) == expected, "top-level Diagnostics follows this window's actual Streamline warning");
       }
-      visit(fg_panel::Page::FRAME_GENERATION);
+      visit(ui::menu_navigation::Page::FRAME_GENERATION);
       wait_for_driver();
     };
     if (fg_vfg_snapshot || fg_dlss_mfg_snapshot) {
@@ -2042,12 +3825,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       ui::driver_settings::state.management.status = renodx::addons::dlss5::streamline_driver_takeover::Status::DISABLED;
       toggle_window_details(true);
       wait_for_driver();
-      check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID))
-                && items.contains(ImHashStr("##driver_fps", 0, settings->ID))
-                && items.contains(ImHashStr("##driver_gsync", 0, settings->ID)),
-            "every FG backend exposes all three per-game driver controls");
+      const bool reflex_cap = fg_dlss_mfg_snapshot && runtime::kSetStreamlineLimiter.Get() == 0.f;
+      check(items.contains(ImHashStr("##driver_fps", 0, settings->ID)) == reflex_cap,
+            "only the Reflex cap is edited directly on Frame Gen");
       check(shows_temporal_text(ui::Tr("NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.")) == fg_dlss_mfg_snapshot,
             "only Streamline shows permanent Reflex cap guidance beneath its FPS limit");
+      open_driver_profile();
+      check(items.contains(ImHashStr("##driver_fps", 0, settings->ID)) != reflex_cap,
+            "the driver FPS editor is in General when Reflex does not own the cap");
       if (fg_dlss_mfg_snapshot && !fg_mfg_vfg_snapshot) {
         const auto original_cap = runtime::kSetIndependentFgOutputFps.Get();
         const auto original_xefg_cap = runtime::kSetIndependentXeFGTargetLimit.Get();
@@ -2071,12 +3856,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "the production V-Sync combo explicitly forces on and reads back the game profile");
         check(runtime::kSetStreamlineLimiter.Get() == 0.f && runtime::kSetStreamlineLimitFps.Get() == 0.f,
               "Streamline defaults to Reflex with no additional cap");
+        return_to_fg();
         select_driver("##driver_fps", "116 FPS (120 Hz)");
         check(runtime::kSetStreamlineLimitFps.Get() == 116.f && driver_fixture.fps.inherited
                   && driver_fixture_writes == prior_writes + 3,
               "the Reflex VRR preset changes only the Nexus limit");
         choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA driver");
         wait_for_driver();
+        open_driver_profile();
         select_driver("##driver_fps", "116 FPS (120 Hz)");
         check(driver_fixture.fps.value == 116 && !driver_fixture.fps.inherited,
               "the production FPS combo writes the 120 Hz VRR cap and reads it back");
@@ -2113,6 +3900,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         wait_for_driver();
         check(driver_fixture_writes == prior_writes + 5 && !ui::driver_settings::state.limit.editing,
               "reselecting the saved custom value does not open the editor or rewrite the profile");
+        return_to_fg();
         choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA Reflex");
         wait_for_driver();
         reject_driver_reset = true;
@@ -2130,6 +3918,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && runtime::ReadPresentRestoreRaw(runtime::kSetStreamlineLimiter.key) == "1",
               "Global changes and saves the owner without drawing the FG page");
         fit_settings_page();
+        open_driver_profile();
         select_driver("##driver_vsync", "Global");
         check(driver_fixture.vsync.inherited && driver_fixture.fps.inherited && driver_fixture.gsync.inherited
                   && driver_fixture_writes == prior_writes + 7
@@ -2137,6 +3926,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && runtime::kSetIndependentXeFGTargetLimit.Get() == original_xefg_cap
                   && runtime::kSetIndependentVfgTargetLimit.Get() == original_vfg_cap,
               "Global restores inheritance without modifying the independent FG limit or target linkage");
+        return_to_fg();
         choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA Reflex");
         wait_for_driver();
         check(runtime::kSetStreamlineLimitFps.Get() == 116.f && driver_fixture_writes == prior_writes + 7
@@ -2154,6 +3944,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "Enter commits a custom Reflex cap without touching the driver or retaining its restart prompt");
         select_driver("##driver_fps", "116 FPS (120 Hz)");
         driver_fixture.fps.value = 97;
+        open_driver_profile();
         click(find("driver_refresh"));
         wait_for_driver();
         check(driver::saved_limit.load() == 97 && runtime::kSetStreamlineLimitFps.Get() == 116.f,
@@ -2173,10 +3964,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "restoring Global preserves the inherited application-controlled mode");
         const auto before_external_edits = driver_fixture_writes;
         driver_fixture.fps = {.value = 111, .inherited = false, .status = 0};
+        return_to_fg();
         select_driver("##driver_fps", "Global");
         check(runtime::kSetStreamlineLimiter.Get() == 1.f && driver_fixture.fps.inherited
                   && driver_fixture_writes == before_external_edits + 1,
               "Global rechecks a cached inherited setting before switching away from Reflex");
+        open_driver_profile();
         select_driver("##driver_fps", "116 FPS (120 Hz)");
         const auto before_reselect = driver_fixture_writes;
         driver_fixture.fps.value = 111;
@@ -2198,8 +3991,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         select_driver("##driver_fps", "Global");
         check(driver_fixture.fps.inherited && driver_fixture_writes == before_reselect_global + 1,
               "reselecting the displayed Global clears an unseen external override in driver mode");
+        return_to_fg();
         choose_setting(settings, runtime::kSetStreamlineLimiter, "NVIDIA Reflex");
         wait_for_driver();
+      } else {
+        return_to_fg();
       }
     }
 
@@ -2210,18 +4006,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto* vfg_guidance = ui::Tr(
           "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
           "instead of limiting FPS in the graphics driver or RTSS.");
-      const auto select_page = [&](fg_panel::Page page) {
-        const bool dropdown = std::ranges::any_of(items, [](const auto& item) { return item.second.label == "##nr_pages"; });
-        if (dropdown) click(find("##nr_pages"));
-        std::optional<float> previous_position;
-        for (const char* name : {"Quality", "Multi-Pass", "Frame generation", "Diagnostics", "Advanced"}) {
-          const Item item = find(ui::Tr(name));
-          const float position = dropdown ? item.rect.Min.y : item.rect.Min.x;
-          check(!item.disabled && (!previous_position || *previous_position < position),
-                "production navigation shows all five pages in order");
-          previous_position = position;
+      const auto select_page = [&](ui::menu_navigation::Page page) {
+        std::optional<ImRect> previous;
+        for (const char* name : ui::menu_navigation::kPageNames) {
+          const Item tab = find(ui::Tr(name));
+          check(!tab.disabled && (!previous || tab.rect.Min.y >= previous->Max.y
+                    || (std::abs(tab.rect.Min.y - previous->Min.y) < 1.f && tab.rect.Min.x >= previous->Max.x)),
+                "the six production tabs follow reading order across one or two rows");
+          previous = tab.rect;
         }
-        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+        click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
         settle();
         check(runtime::ui_menu_page == static_cast<int>(page), "FG snapshot navigation uses stable production page IDs");
       };
@@ -2239,16 +4033,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "actual engine control persists through the isolated ReShade.ini writer");
         check(shows(engine_line(fg_panel::kAlgorithmLabels[static_cast<size_t>(fg_panel::PlayerAlgorithm(static_cast<uint32_t>(engine), 1u))])), "saved engine and current-window engine are rendered separately");
       };
-      const ImVec2 quality_switch_size = find("##nr_enable").rect.GetSize();
+      const ImVec2 overview_switch_size = find("##nr_enable").rect.GetSize();
       const auto toggle_fg = [&](bool enabled) {
         const auto& setting = runtime::kSetIndependentFg;
         const auto* window = find("open_fg_diagnostics").window;
         fg_switch_id = ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID));
         check(items.contains(fg_switch_id) && !items.at(fg_switch_id).disabled, "the actual FG switch is available");
         const Item toggle = items.at(fg_switch_id);
-        check(std::abs(toggle.rect.GetWidth() - quality_switch_size.x) <= 1.f
-                  && std::abs(toggle.rect.GetHeight() - quality_switch_size.y) <= 1.f,
-              "the FG control has the same switch shape as the Quality toggle");
+        check(std::abs(toggle.rect.GetWidth() - overview_switch_size.x) <= 1.f
+                  && std::abs(toggle.rect.GetHeight() - overview_switch_size.y) <= 1.f,
+              "the FG control has the same switch shape as the Overview NR toggle");
         const bool nr_enabled = runtime::enabled.load();
         const float engine = runtime::kSetIndependentDxgiBackend.Get();
         click(toggle);
@@ -2258,14 +4052,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "clicking the FG switch saves NRIndependentFG without changing NR or the selected engine");
       };
 
-      select_page(fg_panel::Page::FRAME_GENERATION);
-      check(shows(ui::Tr("Driver V-Sync")) && shows(ui::Tr("Driver FPS limit")) && shows(ui::Tr("Driver G-SYNC"))
+      select_page(ui::menu_navigation::Page::FRAME_GENERATION);
+      check(!shows(ui::Tr("Driver V-Sync")) && !shows(ui::Tr("Driver FPS limit")) && !shows(ui::Tr("Driver G-SYNC"))
                 && !shows(ui::Tr("NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.")),
-            "the initial AMD FSR page has all three driver controls without the DLSS recommendation");
+            "the initial AMD FSR page keeps driver controls in General and omits the DLSS recommendation");
+      open_driver_profile();
+      check(shows(ui::Tr("Driver V-Sync")) && shows(ui::Tr("Driver FPS limit")) && shows(ui::Tr("Driver G-SYNC")),
+            "the AMD FSR shortcut exposes all three per-game driver controls in General");
+      return_to_fg();
       check(wait_for_fg_disk(0u), "the worker has seen the initial AMD engine in the isolated INI");
       settle();
       if (scenario.language == 14) {
-        check(std::string_view(ui::Tr("Frame generation")) == "补帧", "the FG page uses its Simplified Chinese translation");
+        check(std::string_view(ui::Tr("Frame Gen")) == "帧生成" && std::string_view(ui::Tr("Frame generation")) == "补帧",
+              "the FG tab and feature use their Simplified Chinese translations");
         check(std::string_view(ui::Tr("Nexus pacing")) == "Nexus 排帧", "all XeFG multipliers use the same short Nexus label");
         check(std::string_view(cap_guidance)
                   == "建议在显卡驱动或 RTSS 中将帧率上限设为比显示器刷新率低 3–4 FPS，并开启垂直同步，以获得最佳体验",
@@ -2279,11 +4078,32 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto previous_hotkey = runtime::fg_toggle_hotkey.exchange(VK_F2);
       settle();
       const auto top_switch = ImHashStr("##value", 0, ImHashStr(runtime::kSetIndependentFg.key, 0, fg_window->ID));
-      const auto input_label = std::ranges::find_if(rendered_text, [&](const auto& item) {
-        return item.window == fg_window && item.text == ui::Tr("FG input");
-      });
-      check(input_label != rendered_text.end() && items.at(top_switch).rect.Min.y < input_label->rect.Min.y,
-            "FG switch precedes input");
+      check(items.contains(top_switch) && !items.contains(ImHashStr("fg_input_protocol", 0, fg_window->ID))
+                && !fg_input_visible(fg_window), "the main FG switch is independent of the advanced input override");
+      const auto visit_protocol_page = [&](ui::menu_navigation::Page page, bool wait_for_save = true) {
+        if (runtime::ui_menu_page != static_cast<int>(page)) {
+          const auto item = find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)]));
+          if (wait_for_save) click(item);
+          else click_in_overlay(item);
+          frame();
+        }
+        check(runtime::ui_menu_page == static_cast<int>(page), "the actual navigation reaches the requested owner page");
+        if (page == ui::menu_navigation::Page::DIAGNOSTICS) {
+          const auto* window = menu_settings_window();
+          if (!fg_input_visible(window)) {
+            const auto fold = ImHashStr("fg_input_protocol", 0, window->ID);
+            check(items.contains(fold), "diagnostics owns the advanced input disclosure");
+            if (wait_for_save) click(items.at(fold));
+            else click_in_overlay(items.at(fold));
+            frame();
+          }
+          check(fg_input_visible(window), "advanced input choices are rendered in Diagnostics");
+        }
+        if (wait_for_save) fit_settings_page();
+        return menu_settings_window();
+      };
+      visit_protocol_page(ui::menu_navigation::Page::DIAGNOSTICS);
+      visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
       check(shows(scenario.language == 14 ? "帧生成" : "Enable frame generation"),
             "the primary switch names the action rather than the underlying backend");
       const auto shortcut_shares_switch_row = [&](uint32_t key) {
@@ -2301,11 +4121,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         return ImHashStr("##value", 0, ImHashStr(setting.key, 0, fg_window->ID));
       };
       check(!items.at(toggle_id(runtime::kSetIndependentFg)).disabled
-                && shows(ui::Tr("Optical flow estimation"))
-                && !shows(ui::Tr("Depth estimator"))
-                && !shows(cap_guidance) && !shows(vfg_guidance)
-                && shows(ui::Tr("With estimation off, only frames with game motion and depth can generate extra frames.")),
-            "without estimation the player can explicitly request native-only FG");
+                && !items.contains(toggle_id(runtime::kSetSceneFeed))
+                && !items.contains(ImHashStr("##value", 0, ImHashStr("NRTemporalGuideEstimation", 0, fg_window->ID)))
+                && !shows(cap_guidance) && !shows(vfg_guidance),
+            "The FG switch is independent of the scene controls on General");
+      const auto* input_window = visit_protocol_page(ui::menu_navigation::Page::DIAGNOSTICS);
+      choose_setting(input_window, runtime::kSetFgInput, "Auto", "Nexus FG");
+      check(runtime::kSetFgInput.Get() == 5.f && runtime::ReadPresentRestoreRaw("NRFrameGenerationInput") == "5",
+            "The advanced FG input picker saves Auto independently of the available protocols");
       {
         namespace input = renodx::addons::dlss5::fg::input;
         const auto prior = input::available.load();
@@ -2314,25 +4137,43 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const bool sl = runtime::streamline_hooks_enabled.exchange(false);
         const bool automatic = runtime::streamline_escalation_allowed.exchange(true);
         settle();
-        check(runtime::AllowsFgInput(input::Source::DLSS_G) && !shows(ui::Tr("DLSS-G")),
+        // Segmented uses buttons or a combo. Neither is an ImGui::Text call.
+        const auto shows_dlss_g = [&] {
+          const auto group = setting_value_id(input_window, runtime::kSetFgInput);
+          const auto* label = ui::Tr("DLSS-G");
+          if (const auto combo = combo_previews.find(group); combo != combo_previews.end()) return combo->second == label;
+          return items.contains(ImHashStr(label, 0, group));
+        };
+        check(runtime::AllowsFgInput(input::Source::DLSS_G) && !shows_dlss_g(),
               "the AMD FSR engine does not expose a detected native input");
+        visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
         choose_engine(fg_panel::Engine::INTEL_XEFG);
+        visit_protocol_page(ui::menu_navigation::Page::DIAGNOSTICS);
         runtime::streamline_escalation_allowed = false;
         settle();
         check(!runtime::AllowsFgInput(input::Source::DLSS_G) && runtime::AllowsFgInput(input::Source::NEXUS)
-                  && !shows(ui::Tr("DLSS-G")),
+                  && !shows_dlss_g(),
               "explicit NGX-only mode does not offer DLSS-G conversion when its options are detectable");
         runtime::streamline_escalation_allowed = true;
         settle();
-        choose_setting(fg_window, runtime::kSetFgInput, "DLSS-G");
+        choose_setting(input_window, runtime::kSetFgInput, "DLSS-G");
         fit_settings_page();
         check(runtime::kSetFgInput.Get() == 1.f, "native input selection stores DLSS-G");
+        runtime::streamline_escalation_allowed = false;
+        settle();
+        check(!runtime::AllowsFgInput(input::Source::DLSS_G) && shows_dlss_g()
+                  && runtime::kSetFgInput.Displayed() == 1.f
+                  && runtime::ReadPresentRestoreRaw("NRFrameGenerationInput") == "1",
+              "A saved game protocol stays visible if its producer becomes unavailable");
+        runtime::streamline_escalation_allowed = true;
+        settle();
         check(runtime::kSetIndependentDxgiBackend.Get() == static_cast<float>(fg_panel::Engine::INTEL_XEFG),
               "choosing the native input preserves the selected XeSS-FG output method");
         check(shows(std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG input")),
               "changing the FG input marks the existing window as needing restart");
         check(input::route.Selected() == input::Source::NEXUS, "a native input request does not transfer the live swap chain");
         fit_settings_page();
+        visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
         const auto reflex_toggle = toggle_id(runtime::kSetNativeReflexToXeLL);
         check(runtime::kSetNativeReflexToXeLL.fallback == 0.f && runtime::kSetNativeReflexToXeLL.Get() == 0.f
                   && items.contains(reflex_toggle) && shows(ui::Tr("Use XeLL instead of Reflex (experimental)")),
@@ -2345,16 +4186,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         click(items.at(reflex_toggle));
         fit_settings_page();
         check(runtime::kSetNativeReflexToXeLL.Get() == 0.f, "the XeLL choice is reversible");
-        choose_setting(fg_window, runtime::kSetFgInput, "Nexus FG");
+        visit_protocol_page(ui::menu_navigation::Page::DIAGNOSTICS);
+        choose_setting(input_window, runtime::kSetFgInput, "Nexus FG");
+        visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
         input::available.store(prior);
         runtime::streamline_escalation_allowed = automatic;
         runtime::streamline_hooks_enabled = sl;
         runtime::hooks_enabled = hooks;
         settle();
-        check(runtime::kSetFgInput.Get() == 0.f && shows(ui::Tr("Optical flow estimation")) && !items.contains(reflex_toggle),
+        check(runtime::kSetFgInput.Get() == 0.f && !items.contains(toggle_id(runtime::kSetSceneFeed)) && !items.contains(reflex_toggle),
               "switching back to Nexus FG restores independent controls and hides native Reflex translation");
         choose_engine(fg_panel::Engine::AMD_FSR);
       }
+      visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
       const auto match_id = ImHashStr("##value", 0, ImHashStr("NRNativeGuideSingleView", 0, fg_window->ID));
       check(!items.contains(match_id) && !shows(ui::Tr("Match single-view guides")),
             "standalone FSR does not offer manual guide matching");
@@ -2373,11 +4217,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(shortcut_shares_switch_row(runtime::fg_toggle_hotkey.load()), "FG switch stays beside its shortcut when disabled");
         toggle_fg(true);
         choose_engine(fg_panel::Engine::AMD_FSR);
-        check(!runtime::RequestedIndependentFgEnabled(), "the VFG request does not opt into native-only AMD FG");
-        click(items.at(toggle_id(runtime::kSetIndependentFg)));
-        check(runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled()
-                  && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
-              "the FG switch requests game motion and depth without enabling estimation");
+        check(runtime::RequestedIndependentFgEnabled() && runtime::TemporalGuideEstimationEnabled()
+                  && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "1",
+              "Switching VFG to AMD preserves the enabled request and automatic guide selection");
         if (scenario.language == 1) {
           const auto old_binding = runtime::fg_toggle_hotkey.exchange(VK_F7);
           const auto visible_request = [&] {
@@ -2396,23 +4238,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             }
           };
           click_in_overlay(items.at(toggle_id(runtime::kSetIndependentFg)));
-          check(visible_request() == 0.f && runtime::kSetIndependentFg.Get() == 2.f,
-                "the native-only FG switch shows off before its worker receipt is consumed");
+          check(visible_request() == 0.f && runtime::kSetIndependentFg.Get() == 1.f,
+                "the FG switch shows off before its worker receipt is consumed");
           press_f7();
-          check(visible_request() == 2.f, "F7 immediately reverses the last mouse request");
+          check(visible_request() == 1.f, "F7 immediately reverses the last mouse request");
           press_f7();
           check(visible_request() == 0.f, "a second F7 reverses the first outstanding key request");
           press_f7();
           settle();
-          check(runtime::kSetIndependentFg.Get() == 2.f && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
-                "mouse and F7 preserve the last native-only request through disk confirmation");
+          check(runtime::kSetIndependentFg.Get() == 1.f && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "1",
+                "mouse and F7 preserve the last FG request through disk confirmation");
           runtime::fg_toggle_hotkey = old_binding;
         }
       }
-      click(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
       settle();
       check(runtime::EffectiveIndependentFgEnabled() && !items.at(toggle_id(runtime::kSetIndependentFg)).disabled,
-            "enabling estimation preserves the native-capable independent FG request");
+            "The selected AMD route retains its enabled state");
       check(shows(engine_line("AMD FSR FG")) && !shows(restart_line) && shows(ui::Tr("FG output FPS limit")),
             "the installed AMD engine shows the shared output cap");
       if (scenario.language == 1) {
@@ -2497,53 +4338,65 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(exact_line(failed_line) && !exact_line(saved_line) && !exact_line(pending_line),
               "a rejected write reports its failure rather than claiming the restored value was the requested save");
 
-        // Three real gestures before one host flush: guide estimation off, native-only FG on, then estimation back on.
-        // Read the add-on's generator and guide requests, independently of its rendered pending projection.
+        // Three real gestures before one host flush: Auto input, FG on, then explicit Nexus input.
+        const auto input_choice = [&](const char* label) {
+          const auto* window = visit_protocol_page(ui::menu_navigation::Page::DIAGNOSTICS, false);
+          const auto group = setting_value_id(window, runtime::kSetFgInput);
+          if (items.contains(group)) {
+            click_in_overlay(items.at(group));
+            return popup_option(label);
+          }
+          return items.at(ImHashStr(ui::Tr(label), 0, group));
+        };
         const auto burst = [&](bool flush) {
-          const auto old_guide = runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation");
-          check(old_guide == "1" && runtime::kSetIndependentFg.Get() == 0.f, "known starting state for burst");
+          const auto old_input = runtime::ReadPresentRestoreRaw("NRFrameGenerationInput");
+          check(old_input == "0" && runtime::kSetIndependentFg.Get() == 0.f, "known starting state for burst");
           {
             std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
             configuration_fixture::deferred_fg_switch.reset();
-            configuration_fixture::deferred_guide.reset();
+            configuration_fixture::deferred_input.reset();
             configuration_fixture::defer_fg_switch = true;
           }
           const auto begin = Clock::now();
-          const auto gesture = [&](const runtime::Setting& setting, const auto& reached) {
+          const auto gesture = [&](Item target, const char* name, const auto& reached) {
             const auto start = Clock::now();
-            click_in_overlay(items.at(toggle_id(setting)));
+            click_in_overlay(target);
             while (!reached() && Clock::now() - start < std::chrono::milliseconds(750)) {
               runtime::PumpFgConfiguration();
               std::this_thread::yield();
             }
             if (!reached() || !runtime::FgConfigurationPending())
-              std::fprintf(stderr, "burst key=%s reached=%d pending=%d FG=%g guides=%d\n", setting.key, reached(),
-                           runtime::FgConfigurationPending(), runtime::kSetIndependentFg.Get(), runtime::TemporalGuideEstimationEnabled());
+              std::fprintf(stderr, "burst key=%s reached=%d pending=%d FG=%g input=%g\n", name, reached(),
+                           runtime::FgConfigurationPending(), runtime::kSetIndependentFg.Get(), runtime::kSetFgInput.Get());
             check(reached() && runtime::FgConfigurationPending(), "each live request precedes the outstanding disk receipt");
             return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
           };
-          const double first = gesture(runtime::kSetTemporalGuideEstimation, [] { return !runtime::TemporalGuideEstimationEnabled(); });
-          const double second = gesture(runtime::kSetIndependentFg, [] { return runtime::RequestedIndependentFgEnabled(); });
-          const double third = gesture(runtime::kSetTemporalGuideEstimation, [] { return runtime::TemporalGuideEstimationEnabled(); });
+          const double first = gesture(input_choice("Auto"), "Auto", [] { return runtime::kSetFgInput.Get() == 5.f; });
+          visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION, false);
+          const double second = gesture(items.at(toggle_id(runtime::kSetIndependentFg)), "FG", [] {
+            return runtime::RequestedIndependentFgEnabled();
+          });
+          const double third = gesture(input_choice("Nexus FG"), "Nexus FG", [] { return runtime::kSetFgInput.Get() == 0.f; });
           namespace cfg = renodx::addons::dlss5::fg_route_config;
           const auto disk = cfg::ReadDisk(std::filesystem::current_path() / "ReShade.ini", runtime::kConfigSection);
           check(disk && cfg::Value(disk->raw, "NRIndependentFG") == "0"
-                    && cfg::Value(disk->raw, "NRTemporalGuideEstimation") == old_guide,
+                    && cfg::Value(disk->raw, "NRFrameGenerationInput") == old_input,
                 "original physical file unchanged through both distinct and repeated clicks");
           if (flush) std::this_thread::sleep_until(begin + std::chrono::milliseconds(1050));
           {
             std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
-            check(configuration_fixture::deferred_fg_switch == "2" && configuration_fixture::deferred_guide == "1",
+            check(configuration_fixture::deferred_fg_switch == "1" && configuration_fixture::deferred_input == "0",
                   "one host cache holds latest request for both controls");
-            if (flush) check(WritePrivateProfileStringA(runtime::kConfigSection, "NRIndependentFG", "2", ".\\ReShade.ini") != 0,
-                             "flush final native FG request; the guide value finished at its initial state");
+            if (flush) check(WritePrivateProfileStringA(runtime::kConfigSection, "NRIndependentFG", "1", ".\\ReShade.ini") != 0,
+                             "Flush the final FG request. The input returned to its original value.");
             configuration_fixture::defer_fg_switch = false;
             configuration_fixture::deferred_fg_switch.reset();
-            configuration_fixture::deferred_guide.reset();
+            configuration_fixture::deferred_input.reset();
           }
           settle();
-          check(runtime::kSetIndependentFg.Get() == (flush ? 2.f : 0.f) && runtime::TemporalGuideEstimationEnabled()
-                    && runtime::ReadPresentRestoreRaw("NRIndependentFG") == (flush ? "2" : "0"),
+          visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
+          check(runtime::kSetIndependentFg.Get() == (flush ? 1.f : 0.f) && runtime::kSetFgInput.Get() == 0.f
+                    && runtime::ReadPresentRestoreRaw("NRIndependentFG") == (flush ? "1" : "0"),
                 "successful burst retains final choices; rejected burst unwinds same-key and distinct changes");
           std::printf("FG burst %s: actual requests %.2f / %.2f / %.2f ms; final disk/result %.2f ms\n",
                       flush ? "saved" : "rejected", first, second, third,
@@ -2556,14 +4409,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           {
             std::unique_lock lock(mutex);
             configuration_fixture::defer_fg_switch = true;
-            configuration_fixture::dropped_key = "NRTemporalGuideEstimation";
+            configuration_fixture::dropped_key = "NRFrameGenerationInput";
             rejected = configuration_fixture::rejected_writes;
           }
           click_in_overlay(items.at(toggle_id(runtime::kSetIndependentFg)));
           const auto until = Clock::now() + std::chrono::milliseconds(750);
           while (!runtime::RequestedIndependentFgEnabled() && Clock::now() < until) runtime::PumpFgConfiguration();
           check(runtime::RequestedIndependentFgEnabled(), "first edit accepted before the unrelated refusal");
-          click_in_overlay(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
+          click_in_overlay(input_choice("Auto"));
           for (;;) {
             { std::unique_lock lock(mutex); if (configuration_fixture::rejected_writes > rejected) break; }
             if (Clock::now() >= until) { check(false, "host refused second control without waiting for the first to flush"); break; }
@@ -2579,8 +4432,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           }
           settle();
           { std::unique_lock lock(mutex); configuration_fixture::dropped_key.clear(); }
-          check(runtime::RequestedIndependentFgEnabled() && runtime::TemporalGuideEstimationEnabled(),
+          check(runtime::RequestedIndependentFgEnabled() && runtime::kSetFgInput.Get() == 0.f,
                 "host refusal of the later edit preserves the preceding accepted switch");
+          visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
           click(items.at(toggle_id(runtime::kSetIndependentFg)));
           settle();
         }
@@ -2615,14 +4469,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "selecting XeSS-FG shows its driver cap tip and the visible restart warning");
       click(find("open_motion_settings"));
       settle();
-      check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::QUALITY),
+      check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::GENERAL),
             "Frame generation links back to the common motion settings");
       check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
-            "the quality page also omits the retired controls");
+            "the General page also omits the retired controls");
       check(shows(ui::Tr("Motion vectors"))
                 && shows(std::string(ui::Tr("Frame generation")) + ": " + ui::Tr("Unconfirmed")),
             "the motion settings show their consumer separately without counting the selected estimator as use");
-      select_page(fg_panel::Page::FRAME_GENERATION);
+      select_page(ui::menu_navigation::Page::FRAME_GENERATION);
       check(shows(engine_line("XeSS-FG")) && shows(restart_line),
             "navigation retains the real saved value and its restart warning without changing the owner");
       choose_engine(fg_panel::Engine::AMD_FSR);
@@ -2887,7 +4741,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       select_route(fg_panel::Algorithm::VFG, "NVIDIA Streamline");
       fit_settings_page();
       check(wait_for_fg_disk(2u, &fg_panel::Settings::dlss_model)
-                && !runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()
+                && !runtime::kSetSceneFeed.Get() && runtime::RequestedIndependentFgEnabled()
                 && shows_temporal_text(ui::Tr("NVIDIA VFG model")) && shows_temporal_text(ui::Tr("VFG inference backend"))
                 && !shows_temporal_text(ui::Tr("Frame pacing"))
                 && !shows_temporal_text(ui::Tr("Maximum FG multiplier")) && !shows_temporal_text(ui::Tr("FG output FPS limit")),
@@ -2946,26 +4800,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           fg_native->rate->delivered = 1;
           fit_settings_page();
           check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", true}});
-          const float limit_y = find("driver_refresh").rect.Min.y;
+          const float limit_y = find("open_driver_settings").rect.Min.y;
           const float details_y = find("open_fg_diagnostics").rect.Min.y;
           for (int phase = 0; phase < 6; ++phase) {
             fg_native->rate->delivered = (phase % 2 == 0 ? 4u : 1u);
             settle();
-            check(std::abs(find("driver_refresh").rect.Min.y - limit_y) < 1.f
+            check(std::abs(find("open_driver_settings").rect.Min.y - limit_y) < 1.f
                       && std::abs(find("open_fg_diagnostics").rect.Min.y - details_y) < 1.f,
                   "dynamic VFG Streamline keeps settings fixed while cap evidence changes");
             check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", phase % 2 != 0}});
           }
           const auto previous_cap = driver_fixture.fps;
           driver_fixture.fps = {.value = 110, .inherited = false, .status = 0};
-          click(find("driver_refresh"));
-          wait_for_driver();
+          refresh_driver_profile();
           fg_native->rate->delivered = 3;
           fg_native->rate->reflex_limit_us = 0;
           fg_native->rate->native_vrr_fps = 116;
           fit_settings_page();
           const auto action = find("driver_limit_off");
-          const auto refresh = find("driver_refresh").rect.Min.y;
+          const auto profile_y = find("open_driver_settings").rect.Min.y;
           const auto diagnostics = find("open_fg_diagnostics").rect.Min.y;
           for (unsigned vrr : {0u, 116u, 0u, 116u}) {
             fg_native->rate->native_vrr_fps = vrr;
@@ -2973,15 +4826,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             settle();
             const auto off = find("driver_limit_off");
             check(!off.disabled && off.id == action.id && std::abs(off.rect.Min.y - action.rect.Min.y) < 1.f
-                      && std::abs(find("driver_refresh").rect.Min.y - refresh) < 1.f
+                      && std::abs(find("open_driver_settings").rect.Min.y - profile_y) < 1.f
                       && std::abs(find("open_fg_diagnostics").rect.Min.y - diagnostics) < 1.f,
                   "the saved 110 FPS cap action and lower controls stay fixed across 116/0 VRR and Reflex refusal");
             check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", vrr == 116},
                                           {"Reflex limit unavailable", vrr == 0}});
           }
           driver_fixture.fps = previous_cap;
-          click(find("driver_refresh"));
-          wait_for_driver();
+          refresh_driver_profile();
           runtime::streamline_startup_cap.store(saved_startup);
           runtime::kSetDlssMfgDynamic.Store(saved_dynamic);
           *fg_native->rate = saved_rate;
@@ -3002,11 +4854,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fg_native->rate = original_rate;
         fit_settings_page();
       }
-      // A color-only producer has no need to force the separate guide estimator on.
+      // A color-only producer has no need to force game discovery on.
       // Selecting it keeps the shared Streamline rate and the quality remains model-specific.
       select_route(fg_panel::Algorithm::FRAYXEL, "NVIDIA Streamline");
       check(wait_for_fg_disk(fg_panel::kDlssMfgFrayxelModel, &fg_panel::Settings::dlss_model)
-                && runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled()
+                && runtime::RequestedIndependentFgEnabled() && !runtime::kSetSceneFeed.Get()
                 && shows_temporal_text(ui::Tr("Frayxel-FG quality"))
                 && !shows_temporal_text(ui::Tr("NVIDIA VFG model"))
                 && runtime::kSetDlssMfgMultiplier.Get() == 4.f,
@@ -3026,7 +4878,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto action = ImHashStr("###restore_fg_output", 0, scope);
         check(items.contains(action) && !items.contains(scope), "documentation shows the always-visible FG output choice");
       }
-      interaction = "DLSS MFG VFG, estimation Off, High quality and 4x saved, synthetic Streamline group";
+      interaction = "DLSS MFG VFG, Scene Feed off, High quality and 4x saved, synthetic Streamline group";
       if (fg_mfg_frayxel_snapshot) {
         select_route(fg_panel::Algorithm::FRAYXEL, "NVIDIA Streamline");
         choose_setting(window, runtime::kSetFrayxelQuality, "Standard");
@@ -3050,7 +4902,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fg_native->rate->delivered = 4;
         fit_settings_page();
         check_streamline_diagnostics({{"Frayxel-FG · 4x · Streamline", true}});
-        interaction = "Frayxel-FG, estimation Off, Standard quality and 4x saved, synthetic Streamline group";
+        interaction = "Frayxel-FG, Scene Feed off, Standard quality and 4x saved, synthetic Streamline group";
       }
     } else if (fg_dlss_mfg_snapshot) {
       fit_settings_page();
@@ -3110,8 +4962,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto previous_fps = driver_fixture.fps;
       const auto before_off = driver_fixture_writes;
       driver_fixture.fps = {.value = 116, .inherited = false, .status = 0};
-      click(find("driver_refresh"));
-      wait_for_driver();
+      refresh_driver_profile();
       check_streamline_diagnostics({{"A lower FPS limit can keep Dynamic MFG at 1×.", true}});
       check(output_limit_is(ui::Tr("Automatic VRR limit")) && find("driver_limit_off").id,
             "the saved driver cap can be removed before it takes effect on restart");
@@ -3141,8 +4992,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!items.contains(off.id) && output_limit_is(startup_limit),
             "the saved change hides the action but keeps the loaded driver cap visible until restart");
       driver_fixture.fps = previous_fps;
-      click(find("driver_refresh"));
-      wait_for_driver();
+      refresh_driver_profile();
       runtime::streamline_startup_cap.store(previous_startup);
       fg_native->rate.reset();
 
@@ -3443,8 +5293,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       fit_settings_page();
       check(!items.contains(setting_value_id(settings, runtime::kSetStreamlineLimiter))
-                && !shows_temporal_text(ui::Tr("Streamline FPS limit")) && shows_temporal_text(ui::Tr("Driver FPS limit")),
-            "a disabled Streamline output leaves the ordinary driver limit available for FSR");
+                && !shows_temporal_text(ui::Tr("Streamline FPS limit")) && !shows_temporal_text(ui::Tr("Driver FPS limit")),
+            "disabling Streamline removes its limiter from Frame Gen");
+      open_driver_profile();
+      check(shows_temporal_text(ui::Tr("Driver FPS limit")) && items.contains(ImHashStr("##driver_fps", 0, settings->ID)),
+            "a disabled Streamline output leaves the ordinary driver limit available for FSR in General");
+      return_to_fg();
       select_route(fg_panel::Algorithm::DLSS, "NVIDIA Streamline");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
@@ -3499,9 +5353,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::kSetFgInput.Commit(1.f);
         settle();
         driver_fixture.fps = {.value = 116, .inherited = false, .status = 0};
-        click(find("driver_refresh"));
-        wait_for_driver();
-        constexpr std::array names{"restore", "tensor", "multiplier", "maximum", "limit", "refresh", "diagnostics"};
+        refresh_driver_profile();
+        constexpr std::array names{"restore", "tensor", "multiplier", "maximum", "limit", "driver shortcut", "diagnostics"};
         const auto rect_y = [&](ImGuiID id, const char* option = nullptr) {
           auto item = items.find(id);
           if (item == items.end() && option) item = items.find(ImHashStr(ui::Tr(option), 0, id));
@@ -3544,7 +5397,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   rect_y(setting_value_id(window, runtime::kSetDlssMfgMultiplier), "2x"),
                   rect_y(setting_value_id(window, runtime::kSetDlssMfgDynamicMaximum), "Auto"),
                   rect_y(setting_value_id(window, runtime::kSetStreamlineLimiter), "NVIDIA Reflex"),
-                  find("driver_refresh").rect.Min.y, find("open_fg_diagnostics").rect.Min.y};
+                  find("open_driver_settings").rect.Min.y, find("open_fg_diagnostics").rect.Min.y};
               if (std::string_view(sample.stage) == "complete") reference = coords;
               const char* first = "none";
               for (size_t i = 0; i < coords.size(); ++i) {
@@ -3555,7 +5408,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   break;
                 }
               }
-              std::printf("Native XeSS UI %s %s %s %s: restore=%.0f tensor=%.0f multiplier=%.0f maximum=%.0f limit=%.0f refresh=%.0f diagnostics=%.0f first_moved=%s\n",
+              std::printf("Native XeSS UI %s %s %s %s: restore=%.0f tensor=%.0f multiplier=%.0f maximum=%.0f limit=%.0f profile=%.0f diagnostics=%.0f first_moved=%s\n",
                           scenario.id.c_str(), details ? "diagnostics" : "settings", dynamic ? "dynamic" : "fixed", sample.stage, coords[0], coords[1],
                           coords[2], coords[3], coords[4], coords[5], coords[6], first);
               const std::string base_only = std::string("1x · ") + ui::Tr("Base frame only");
@@ -3575,8 +5428,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::streamline_startup_cap.store(prior_startup_cap);
         runtime::dlss_mfg_startup.store(prior_startup);
         driver_fixture.fps = prior_cap;
-        click(find("driver_refresh"));
-        wait_for_driver();
+        refresh_driver_profile();
         fit_settings_page();
         check(stable, "native DLSS-G to XeSS on Streamline: fixed and dynamic controls do not move across missing and returning SDK groups");
       }
@@ -3618,19 +5470,28 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fit_settings_page();
         check(fg_method_preview == "Intel SDK", "a stale 3/1 receipt belonging to a different writer does not select Streamline");
         const auto before_input = runtime::ReadFgRouteRaw();
+        click(find(ui::Tr("Diagnostics")));
+        fit_settings_page();
+        if (!fg_input_visible(settings)) {
+          click(items.at(ImHashStr("fg_input_protocol", 0, settings->ID)));
+          fit_settings_page();
+        }
         for (auto api : {reshade::api::device_api::d3d11, reshade::api::device_api::d3d12, reshade::api::device_api::vulkan}) {
           fg_runtime->device.api = api;
           fit_settings_page();
           const auto group = setting_value_id(settings, runtime::kSetFgInput);
-          check(items.contains(group) || items.contains(ImHashStr(ui::Tr("Nexus FG"), 0, group)),
-                "the production FG input field remains visible on DX11, DX12 and Vulkan when Nexus FG is selected");
+          check(fg_input_visible(settings) && (items.contains(group)
+                    || (items.contains(ImHashStr(ui::Tr("Auto"), 0, group)) && items.contains(ImHashStr(ui::Tr("Nexus FG"), 0, group)))),
+                "Auto and explicit Nexus input are available on DX11, DX12 and Vulkan");
           if (api != reshade::api::device_api::d3d12) {
             check(!items.contains(ImHashStr(ui::Tr("DLSS-G"), 0, group))
                       && !items.contains(ImHashStr(ui::Tr("FSR FG"), 0, group)),
                   "a single-source API does not offer game-native FG input buttons");
           }
         }
-        check(runtime::ReadFgRouteRaw() == before_input, "displaying the single input on each API does not rewrite the game configuration");
+        check(runtime::ReadFgRouteRaw() == before_input, "displaying the available inputs on each API does not rewrite the game configuration");
+        click(find(ui::Tr("Frame Gen")));
+        fit_settings_page();
         check(fg_method_preview.empty() && shows_temporal_text(ui::Tr("AMD FSR")),
               "Vulkan legacy B1 renders AMD FSR as its sole output method");
         fg_runtime->device.api = reshade::api::device_api::d3d12;
@@ -3664,14 +5525,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(wait_for_fg_disk(4u, &fg_panel::Settings::vfg_multiplier)
                 && wait_for_fg_disk(2u, &fg_panel::Settings::vfg_model)
                 && wait_for_fg_disk(1u, &fg_panel::Settings::vfg_inference_backend),
-            "the production controls save both VFG choices with estimation Off");
+            "the production controls save both VFG choices with Scene Feed off");
       settle();
       const auto setting_line = [](const char* requested, const char* current) {
         return std::string(ui::Tr("Requested")) + ": " + ui::Tr(requested)
             + " | " + ui::Tr("Saved") + ": " + ui::Tr(requested)
             + " | " + ui::Tr("This window") + ": " + ui::Tr(current);
       };
-      check(!shows(restart_line) && !runtime::TemporalGuideEstimationEnabled()
+      check(!shows(restart_line) && !runtime::kSetSceneFeed.Get()
                 && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_VFG)))
                 && shows(setting_line("4x", "2x")) && shows(setting_line("High", "Medium"))
                 && shows(setting_line("Optimized DirectML", "Original CUDA"))
@@ -3705,23 +5566,27 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 return item.window == window && item.text == ui::Tr("FG multiplier");
               }) == 1,
               "each selected backend renders exactly one shared multiplier row");
-        check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID))
-                  && items.contains(ImHashStr("##driver_fps", 0, settings->ID))
-                && items.contains(ImHashStr("##driver_gsync", 0, settings->ID)),
-              "switching engines retains all three per-game driver controls");
+        const bool reflex_cap = items.contains(ImHashStr("##driver_fps", 0, settings->ID));
+        open_driver_profile();
+        check(items.contains(ImHashStr("##driver_fps", 0, settings->ID)) != reflex_cap,
+              "switching engines keeps the FPS editor on the page that owns the limit");
+        return_to_fg();
       };
       select_engine(fg_panel::Engine::INTEL_XEFG);
       check(shows(restart_line) && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_VFG)))
                 && shows(ui::Tr("XeSS-FG display queue priority")) && !shows(ui::Tr("NVIDIA VFG model"))
                 && !items.contains(fsr_pacing_id),
             "VFG to Intel switches the editor immediately and preserves the actual VFG owner");
-      check(!runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kNvidiaVfgEngine)
+      check(runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kNvidiaVfgEngine)
                 && shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
-            "a dormant Intel request cannot stop the installed color-only window");
+            "The Intel request keeps the installed color-only window active");
       click(items.at(ImHashStr("##value", 0, ImHashStr(runtime::kSetIndependentFg.key, 0, window->ID))));
-      check(wait_for_fg_disk(fg_panel::kNativeFgRequest, &fg_panel::Settings::enabled)
-                && !runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled(),
-            "opting into native motion and depth survives the pending engine switch");
+      check(wait_for_fg_disk(0u, &fg_panel::Settings::enabled) && !runtime::RequestedIndependentFgEnabled(),
+            "The FG switch can disable the pending engine");
+      click(items.at(ImHashStr("##value", 0, ImHashStr(runtime::kSetIndependentFg.key, 0, window->ID))));
+      check(wait_for_fg_disk(1u, &fg_panel::Settings::enabled)
+                && !runtime::kSetSceneFeed.Get() && runtime::RequestedIndependentFgEnabled(),
+            "The pending engine can be re-enabled without turning on discovery");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
@@ -3803,7 +5668,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       // Alternate real group feedback while a nonzero external limit is active.
       // Keep the failure and base-only evidence; only its layout must stop moving.
       {
-        const float limit_y = find("driver_refresh").rect.Min.y;
+        const float limit_y = find("open_driver_settings").rect.Min.y;
         const float details_y = find("open_fg_diagnostics").rect.Min.y;
         for (int phase = 0; phase < 6; ++phase) {
           const bool confirmed = phase % 2 == 0;
@@ -3822,7 +5687,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             actual.generated_submitted = actual.generation_scheduled = actual.first_color_read_submitted = confirmed;
           }
           settle();
-          check(std::abs(find("driver_refresh").rect.Min.y - limit_y) < 1.f
+          check(std::abs(find("open_driver_settings").rect.Min.y - limit_y) < 1.f
                     && std::abs(find("open_fg_diagnostics").rect.Min.y - details_y) < 1.f,
                 "dynamic VFG Nexus keeps settings fixed while delivery evidence changes");
           check(shows(ui::Tr("Base frames only")) == !confirmed,
@@ -3853,6 +5718,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         dynamic.generation = 7;
         actual.vfg_applied_multiplier = 2;
         actual.generated_submitted = true;
+        check(!fg_panel::AcceptedVfgDiagnostic(actual, WindowResult::WARMING),
+              "a prior generated count does not override the dynamic writer's current refused state");
+        dynamic.delivery = VfgDynamicDeliveryState::CONFIRMED;
+        check(fg_panel::AcceptedVfgDiagnostic(actual, WindowResult::WARMING)
+                  == fg_panel::ProgressLabel(fg_panel::Progress::SUBMITTED)
+                  && !fg_panel::AcceptedVfgDiagnostic(actual, WindowResult::DISABLED)
+                  && !fg_panel::AcceptedVfgDiagnostic(actual, WindowResult::FAILED),
+              "accepted VFG output outranks application warmup without overriding off or failure");
+        auto warming = actual;
+        warming.generated_submitted = false;
+        check(!fg_panel::AcceptedVfgDiagnostic(warming, WindowResult::WARMING),
+              "no generated submission is inferred from VFG's requested or installed multiplier");
         dynamic.applied = dynamic.last_confirmed = 2;
         dynamic.group_accepted_mask = 3;
         dynamic.delivery = VfgDynamicDeliveryState::CONFIRMED;
@@ -3895,6 +5772,40 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     } else if (fg_motion_snapshot) {
       using Size = renodx::addons::dlss5::temporal_backend::NvofAnalysisSize;
       const auto& estimator = runtime::kSetMotionEstimator;
+      const auto& discovery = runtime::kSetSceneFeed;
+      const auto previous_source = discovery.Get();
+      const auto saved_source = runtime::ReadPresentRestoreRaw(discovery.key);
+      discovery.Store(discovery.fallback);
+      check(WritePrivateProfileStringA(runtime::kConfigSection, discovery.key, nullptr, ".\\ReShade.ini")
+                && !runtime::ReadPresentRestoreRaw(discovery.key),
+            "the synthetic game starts with no source override");
+      reveal_motion_controls();
+      const auto scene_toggle = setting_value_id(settings, discovery);
+      check(discovery.Get() == 1.f && items.contains(scene_toggle), "Scene Feed defaults on");
+      click(items.at(scene_toggle));
+      check(discovery.Get() == 0.f && runtime::ReadPresentRestoreRaw(discovery.key) == "0"
+                && runtime::TemporalGuideEstimationEnabled() && shows_temporal_text(ui::Tr("Motion estimator")),
+            "Scene Feed can be disabled without hiding or disabling optical flow");
+      const auto legacy = runtime::ReadPresentRestoreRaw("NRPresentGuides");
+      check(WritePrivateProfileStringA(runtime::kConfigSection, "NRPresentGuides", "2", ".\\ReShade.ini")
+                && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2",
+            "seed an existing game with an explicit legacy value");
+      const auto legacy_writes = legacy_guide_writes.load();
+      const auto route = runtime::ReadFgRouteRaw();
+      auto expected = profile::Snapshot();
+      expected[discovery.key] = true;
+      click(items.at(scene_toggle));
+      check(discovery.Get() == 1.f && runtime::TemporalGuideEstimationEnabled()
+                && runtime::ReadPresentRestoreRaw(discovery.key) == "1"
+                && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes
+                && profile::Snapshot() == expected && runtime::ReadFgRouteRaw() == route,
+            "restoring Scene Feed changes only that profile field and preserves legacy guide data and the FG route");
+      check(WritePrivateProfileStringA(runtime::kConfigSection, "NRPresentGuides", legacy ? legacy->c_str() : nullptr,
+                                       ".\\ReShade.ini") != FALSE, "restore legacy data in the synthetic game");
+      discovery.Store(previous_source);
+      check(WritePrivateProfileStringA(runtime::kConfigSection, discovery.key,
+                                       saved_source ? saved_source->c_str() : nullptr, ".\\ReShade.ini") != FALSE,
+            "restore the synthetic game's source preference");
       const auto expect_estimator = [&](uint32_t stored, const char* active_key) {
         check(estimator.Get() == static_cast<float>(stored)
                   && runtime::ReadPresentRestoreRaw(estimator.key) == std::to_string(stored) && shows_temporal_text(ui::Tr(active_key)),
@@ -4007,7 +5918,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       using Fallback = temporal::AmdFlowFallback;
       using WriteStatus = temporal::AmdFlowWriteStatus;
       using Completion = temporal::AmdFlowCompletionState;
-      fit_settings_page();
+      reveal_motion_controls();
       choose_setting(settings, runtime::kSetAmdFlowRefinement, "High quality");
       io.AddMousePosEvent(-100.f, -100.f);
 
@@ -4115,14 +6026,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::present_streams.at(stream_key).temporal_fg_motion = {};
       }
 
-      runtime::ui_menu_page = static_cast<int>(fg_panel::Page::DIAGNOSTICS);
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS);
       fit_settings_page();
       check(shows_visible_row(size_reason), "Diagnostics lists the AMD analysis grid fallback reason");
       check(shows_visible_row(std::string(ui::Tr("Guide samples reserved / requested")) + ": 128 / 190"),
             "Diagnostics shows reserved and requested guide sample counts");
       check(shows_visible_row(std::string(ui::Tr("Guide revisits executed / requested")) + ": 11 / 29"),
             "Diagnostics shows executed and requested guide revisit counts");
-      runtime::ui_menu_page = scenario.page;
+      runtime::ui_menu_page = static_cast<int>(production_page);
       check_feedback({.actual = Refinement::HIGH, .write_status = WriteStatus::WRITTEN, .product_id = limited_product},
                      "High quality active", "高质量已生效");
       interaction = "production Quality page with High quality selected and synthetic AMD motion receipts; "
@@ -4163,6 +6074,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     "window with a submitted pacing owner and no accepted or displayed rate sample";
     }
     if (carrier_snapshot) {
+      // This fixture draws the production Carrier controls together, outside the settings page child.
       const auto requested = runtime::carrier_queue_limit.load();
       if (carrier_sr_fixture.state == video::State::NOT_ATTACHED) {
         const auto* size_hint = ui::Tr("Waiting for the output. The game image must be smaller in both dimensions.");
@@ -4172,6 +6084,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         frame();
         check(shows_temporal_text(size_hint), "the SR size warning needs an actual size rejection");
         carrier_sr_fixture = {};
+        frame();
+      } else {
+        const auto accepted = carrier_sr_fixture;
+        --carrier_sr_fixture.carrier.display_epoch;
+        frame();
+        check(shows_temporal_text(ui::Tr("Waiting for first valid frame"))
+                  && !shows_temporal_text("1920x1080 -> 3840x2160 · NR x1 -> DLSS SR")
+                  && !shows_temporal_text(ui::Tr("DLSS SR depth and motion")),
+              "a successful base from a previous display epoch cannot supply current dimensions or guides");
+        carrier_sr_fixture = accepted;
         frame();
       }
       check((requested == 1 || requested == 2) && shows_temporal_text(ui::Tr("Pending confirmation")),
@@ -4234,9 +6156,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && !items.at(id).disabled,
               "source tuning distinguishes saved settings and current launch and allows retry");
       };
-      edit_source(SourceTuningField::DEPTH_DX10, ui::Tr("Auto"), 1, false);
+      edit_source(SourceTuningField::DEPTH_DX10, ui::Tr("FP32"), 2, false);
       check(shows_temporal_text(ui::Tr("Could not save game settings.")), "the source save error is visible");
-      edit_source(SourceTuningField::DEPTH_DX10, ui::Tr("Auto"), 1, true);
+      edit_source(SourceTuningField::DEPTH_DX10, ui::Tr("FP32"), 2, true);
       edit_source(SourceTuningField::PRESERVE_SIZE, ui::Tr("On"), 1, true);
       edit_source(SourceTuningField::MAX_FRAME_LATENCY, "1", 1, true);
       edit_source(SourceTuningField::SYNC_INTERVAL, ui::Tr("Off"), 0, true);
@@ -4248,6 +6170,36 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       interaction = "Production Carrier queue, source settings and driver profile controls with synthetic source saves and PID profiles";
     }
+    if (draw_scene_report) {
+      if (rules_snapshot) {
+        const auto disclosure = find("scene_feed_rules");
+        if (!(disclosure.status & ImGuiItemStatusFlags_Opened)) {
+          click(disclosure);
+        }
+        interaction = "expand production Scene Feed rules with a synthetic missing motion signal and NR fallback";
+      } else {
+        auto& editor = report_ui::editor;
+        const renodx::addons::dlss5::report::Redaction privacy{.user = "DemoPlayer"};
+        editor.preview = report_ui::submission::Serialize(editor.report, privacy);
+        check(!editor.preview.empty(), "the synthetic editor has a reviewable report");
+        settle();
+        click(find(ui::Tr("Include GPU and driver")));
+        check(!editor.report.include_hardware && editor.preview.empty() && !find("community_preview").disabled,
+              "editing the real hardware checkbox invalidates the previous review");
+        // Generate the exact reviewed bytes without dispatching a collection or export job.
+        editor.preview = report_ui::submission::Serialize(editor.report, privacy);
+        check(editor.preview.find("<user>") != std::string::npos && editor.preview.find("DemoPlayer") == std::string::npos
+                  && editor.preview.find("Sample GPU") == std::string::npos && editor.preview.find("sample-motion") == std::string::npos,
+              "preview redacts the synthetic alias and omits deselected hardware and local rules");
+        editor.fallback = report_ui::submission::BuildDraft(editor.report, privacy, editor.preview).fallback;
+        interaction = "edit the real hardware checkbox and preview a fixed redacted report in memory";
+      }
+      io.AddMousePosEvent(-100.f, -100.f);
+      settle();
+      panel_height = std::ceil(snapshot_regions.at("scene_report").Max.y + font_size);
+      io.DisplaySize.y = panel_height;
+      settle();
+    }
     if (updates_snapshot) {
       interaction = "production update panel; synthetic update state without network or file actions";
       for (const char* id : {"update_check", "update_choose_directory", "update_open_directory"}) {
@@ -4255,6 +6207,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       check(!find(ui::Tr(ui::text::kUpdateAutoCheck)).disabled,
             "automatic checks remain independently configurable during a task");
+      check(!find(ui::Tr("Update database automatically")).disabled
+                && !find(ui::Tr("Update notifications")).disabled
+                && !find("database_update_check").disabled,
+            "a plugin task does not interlock database updates or either independent preference");
       const auto shows = [&](std::string_view text) {
         return std::ranges::any_of(rendered_text, [&](const auto& item) { return item.text.find(text) != std::string::npos; });
       };
@@ -4270,11 +6226,33 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && shows(update_evidence.release->asset->name) && shows(ui::Tr(ui::text::kUpdateInstallSteps)),
               "completion shows the finished ZIP, its directory, the next destination, the installed directory and replacement steps");
       }
-      if (update_evidence.release != nullptr) {
+      if (scenario.action == "updates-current-highlights") {
+        status = ui::text::kUpdateLatest;
+        const auto* update_window = find("update_check").window;
+        const auto id = ImHashStr("installed_highlights", 0, ImHashStr("nr_updates", 0, update_window->ID));
+        check(items.contains(id), "current installed highlights can be reviewed without a network request");
+        // A full snapshot may already have expanded the fold; open only if needed.
+        const char* first = scenario.language == 14 ? "合成第一项速览。" : "Synthetic first highlight.";
+        if (!shows(first)) click(items.at(id));
+        check(shows(first) && find("update_history").id != 0,
+              "the offline installed notes and release history are both present");
+        check(std::ranges::none_of(items, [](const auto& entry) {
+          return entry.second.label.find("update_download") != std::string::npos;
+        }) && !shows("2026-11-26T10:42:50Z"),
+              "same installed release never duplicates downloadable remote details");
+      } else if (update_evidence.release != nullptr) {
         check(find("update_download").disabled == update_evidence.busy
                   && find("update_release_page").disabled == update_evidence.busy
                   && shows("2026-11-26T10:42:50Z"),
               "release information and explicit actions agree with the snapshot");
+      }
+      if (scenario.action == "updates-available-highlights") {
+        const char* first = scenario.language == 14 ? "合成第一项速览。" : "Synthetic first highlight.";
+        check(shows(first) && find("update_history").id != 0,
+              "new official update defaults to the concise localized summary");
+        const auto* update_window = find("update_check").window;
+        const auto id = ImHashStr("update_full_notes", 0, ImHashStr("nr_updates", 0, update_window->ID));
+        check(items.contains(id), "complete existing release notes remain available on request");
       }
       if (scenario.action == "updates-downloading") {
         std::string label = ui::Tr(ui::text::kUpdateDownloading);
@@ -4289,6 +6267,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     if (resolution_confirmation) {
       const auto unchanged = profile::Snapshot();
       const auto epoch = runtime::profile_commit_epoch.load();
+      if (scenario.page == 0) open_resolution_choices();
       click(find(scenario.page == 0 ? "nr_resolution_quality" : "2"));
       settle();
       check(runtime::resolution_edit::pending && runtime::resolution_edit::confirmation_required,
@@ -4354,9 +6333,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         interaction = "real motion switch and slider edits; motion enabled for capture";
       }
       if (scenario.action == "r7-common") interaction = "production default folds; always-open common quality controls";
-      if (hans_advanced) {
-        check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::ADVANCED),
-              "HAnS snapshot remains on the Advanced page");
+      if (sr_snapshot || video_sr_snapshot) {
+        check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::UPSCALING)
+                  && std::ranges::none_of(items, [](const auto& entry) {
+                    return entry.second.label.ends_with("###chain_pass");
+                  }), "Upscaling shows SR/VSR without an NR Pass editor");
+      } else if (hdr_snapshot || scene_general) {
+        check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::GENERAL)
+                  && std::ranges::none_of(items, [](const auto& entry) {
+                    return entry.second.label.ends_with("###chain_pass");
+                  }), "General shows the requested control group without an NR Pass editor");
+        if (scene_general) {
+          check(find("update_check").id != 0 && find("database_update_check").id != 0,
+                "the actual expanded General page owns both independent update actions");
+        }
       } else if (scenario.page == 0) {
         for (const char* group : {"Core quality", "Processing & compatibility", "Appearance & result"}) {
           check(std::ranges::any_of(rendered_text, [&](const auto& text) { return text.text == ui::Tr(group); }),
@@ -4393,12 +6383,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       const auto original = profile::Snapshot();
       const char* target = (scenario.action == "a-stage-reentry" ? "2"
-          : scenario.action == "a-stage-return-render" ? "Render"
-          : scenario.action == "a-stage-direct" || scenario.action == "a-stage-return-upscaled" ? "Upscaled" : "Present");
-      const bool segmented = std::ranges::any_of(items, [&](const auto& entry) { return entry.second.label == ui::Tr(target); });
-      if (!segmented) click(find("##stage_value"));
-      check(!find(ui::Tr(target)).disabled, "stage preview must be reachable through the real control");
-      click(find(ui::Tr(target)));
+          : scenario.action == "a-stage-return-render" ? "Before SR"
+          : scenario.action == "a-stage-direct" || scenario.action == "a-stage-return-upscaled" ? "After SR" : "Present");
+      const auto window = menu_settings_window()->ID;
+      const auto group = scenario.action == "a-stage-reentry" ? ImHashStr("##passes", 0, window)
+          : ImHashStr("##stage_value", 0, ImHashStr(runtime::kSetHookPoint.key, 0, window));
+      const bool dropdown = items.contains(group);
+      if (dropdown) click(items.at(group));
+      const auto option = dropdown ? popup_option(target) : items.at(ImHashStr(ui::Tr(target), 0, group));
+      check(!option.disabled, "stage preview must be reachable through the real control");
+      click(option);
       if (scenario.action == "a-stage-direct") {
         auto expected = original;
         expected["NRHookPoint"] = 0u;
@@ -4442,7 +6436,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (scenario.action == "c-hud-pair") { runtime::stack_passes = 2; }
       const bool edit = scenario.action == "b-hud-edit";
       const bool closing = scenario.action == "b-hud-keep" || scenario.action == "b-hud-menuclose";
-      runtime::ui_runtime_monitor_state = {.detailed = scenario.action == "b-hud-detailed"};
+      runtime::ui_runtime_monitor_state = {.detailed = scenario.action == "b-hud-detailed",
+          .minimal = scenario.action == "b-hud-minimal", .trends = scenario.action == "b-hud-trends"};
+      runtime::ui_monitor_edit_requested = edit;
       runtime::ui_monitor_saved_detailed = runtime::ui_runtime_monitor_state.detailed;
       const auto saved_monitor_key = runtime::monitor_hotkey.exchange(VK_F11);
       restore_hotkey_fixture = [saved_monitor_key] { runtime::monitor_hotkey = saved_monitor_key; };
@@ -4494,6 +6490,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       diagnostic = &phase_a_card;
       interaction = "synthetic checking / completed GPU evidence card; no measured performance values";
     } else if (synthetic_window) {
+      if (scene_summary_window) {
+        const auto* body = menu_settings_window();
+        const auto present_action = find(ui::Tr(ui::text::kOpenPresentSettings));
+        const auto summary = std::ranges::find_if(rendered_text, [&](const auto& text) {
+          return text.window == body && text.text.starts_with(ui::Tr("Input lost"));
+        });
+        check(summary != rendered_text.end() && summary->text.find('\n') == std::string::npos
+                  && summary->rect.Max.y <= present_action.rect.Min.y + 1.f
+                  && summary->rect.Max.x <= body->InnerClipRect.Max.x + 1.f,
+              "live Scene Feed value is one actual line within the panel and above the Present action");
+        check(window_evidence.scene.find('\n') != std::string::npos,
+              "the full per-consumer status remains available for diagnostics");
+      }
       if (round_five_monitor) {
         const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
         check(monitor != nullptr && monitor->Active && monitor->ScrollMax.y <= 1.f,
@@ -4501,14 +6510,61 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(monitor->DC.CursorMaxPos.x <= monitor->InnerRect.Max.x + 1.f,
               "round-five synthetic monitor has no horizontal overflow");
         if (scenario.action == "r5-monitor-centered") {
-          check_summary_alignment(monitor, window_evidence.summary);
+          if (!scenario.monitor_minimal) check_summary_alignment(monitor, window_evidence.summary);
           const auto summary = std::ranges::find_if(rendered_text, [](const auto& text) {
             return std::strstr(text.window->Name, "##nr_status_summary") != nullptr;
           });
           check(summary != rendered_text.end(), "the wide status summary is actually rendered");
           check_summary_alignment(summary->window, window_evidence.summary);
         }
-        if (scenario.font_scale > 1.f && scenario.action != "r5-monitor-centered") {
+        const bool sr_visible = std::ranges::any_of(rendered_text, [&](const auto& text) {
+          return text.window == monitor && text.text.find("Synthetic SR 67%") != std::string::npos;
+        });
+        check(sr_visible == !scenario.monitor_minimal,
+              "the detailed SR status is hidden only in Minimal monitor mode");
+        if (scenario.monitor_minimal) {
+          const auto status_text = [&](std::string_view name) {
+            return std::ranges::find_if(rendered_text,[&](const auto& text){
+              return text.window==monitor && text.text==name;
+            });
+          };
+          const auto nr=status_text("NR"),sr=status_text("SR"),fg=status_text("FG");
+          check(nr!=rendered_text.end()&&sr!=rendered_text.end()&&fg!=rendered_text.end(),
+                "minimal monitor renders all three short feature labels");
+          check(std::abs(nr->rect.Min.y-sr->rect.Min.y)<=2.f&&std::abs(nr->rect.Min.y-fg->rect.Min.y)<=2.f,
+                "the actual NR, SR and FG status labels occupy one row at real monitor widths and DPI");
+          check(std::abs((sr->rect.Min.x-nr->rect.Max.x)-(fg->rect.Min.x-sr->rect.Max.x))<=2.f,
+                "the three compact feature status items have a consistent space between them");
+          const auto& data=window_evidence.instruments;
+          std::vector<const TextItem*> labels;
+          for (const auto id:ui::instruments::kDefaults) {
+            const auto label=std::ranges::find_if(rendered_text,[&](const auto& text){
+              return text.window==monitor && text.text==data.Label(id);});
+            const auto value=std::ranges::find_if(rendered_text,[&](const auto& text){
+              return text.window==monitor && text.text==data.Value(id)
+                  && text.rect.Min.y>=fg->rect.Max.y;});
+            check(label!=rendered_text.end() && value!=rendered_text.end()
+                && label->rect.Max.x<=monitor->InnerRect.Max.x+1.f
+                && value->rect.Max.x<=monitor->InnerRect.Max.x+1.f
+                && value->rect.Max.y<=monitor->InnerRect.Max.y+1.f,
+                "minimal monitor renders all six real labels and typed values within its actual geometry");
+            for (const auto* prior:labels) {
+              check(prior->rect.Max.x<=label->rect.Min.x+1.f||label->rect.Max.x<=prior->rect.Min.x+1.f
+                  ||prior->rect.Max.y<=label->rect.Min.y+1.f||label->rect.Max.y<=prior->rect.Min.y+1.f,
+                    "instrument labels do not overlap across the grid");
+            }
+            labels.push_back(&*label);
+          }
+          if (scenario.id=="r5-monitor-minimal-wide-en" || scenario.id=="r5-monitor-minimal-compact-zh") {
+            check(labels.size()==6 && std::abs(labels[0]->rect.Min.y-labels[1]->rect.Min.y)<=2.f
+                && std::abs(labels[0]->rect.Min.y-labels[2]->rect.Min.y)<=2.f
+                && labels[3]->rect.Min.y>labels[0]->rect.Max.y
+                && std::abs(labels[3]->rect.Min.y-labels[4]->rect.Min.y)<=2.f
+                && std::abs(labels[3]->rect.Min.y-labels[5]->rect.Min.y)<=2.f,
+                "the ordinary default HUD places FPS/FG/PCL above Low/P99/Power in two rows at native usable widths");
+          }
+        }
+        if (scenario.font_scale > 1.f && scenario.action != "r5-monitor-centered" && !scenario.monitor_minimal) {
           const auto value_visible = [&](std::string_view value) {
             return std::ranges::any_of(rendered_text, [&](const auto& text) {
               return text.window == monitor && text.text == value && text.rect.Min.x >= monitor->InnerRect.Min.x - 1.f
@@ -4539,9 +6595,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           }
         }
         if (scenario.monitor_minimal && scenario.monitor_opacity == 0.f && synthetic_monitor_standalone) {
-          const auto outline = ui::HudTextOutlineColor(ui::CurrentTheme().MetricValueColor());
-          check(std::ranges::any_of(monitor->DrawList->VtxBuffer, [&](const auto& vertex) { return vertex.col == outline; }),
-                "transparent minimal capture includes actual outline glyph geometry");
+          const auto black = ImGui::GetColorU32(ImVec4(0.f, 0.f, 0.f, .94f));
+          const auto white = ImGui::GetColorU32(ImVec4(1.f, 1.f, 1.f, .94f));
+          check(std::ranges::none_of(monitor->DrawList->VtxBuffer, [&](const auto& vertex) {
+                  return vertex.col == black || vertex.col == white;
+                }), "transparent minimal capture uses crisp glyphs without additional outline geometry");
         }
         check(synthetic_monitor_state.detailed == scenario.monitor_detailed
                   && synthetic_monitor_state.minimal == scenario.monitor_minimal
@@ -4649,9 +6707,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     } else if (scenario.action == "r3-hotkey") {
       const std::array settings = {&runtime::kSetToggleKey, &runtime::kSetScreenshotKey, &runtime::kSetOfficialCycleKey,
                                    &runtime::kSetCustomCycleKey, &runtime::kSetMonitorKey, &runtime::kSetMonitorModeKey,
-                                   &runtime::kSetFgToggleKey, &runtime::kSetIndependentFg};
-      std::array<float, 8> original{};
-      std::array<std::array<char, 24>, 8> ini{};
+                                   &runtime::kSetFgToggleKey, &runtime::kSetIndependentFg, &runtime::kSetFloatingMenuKey};
+      std::array<float, 9> original{};
+      std::array<std::array<char, 24>, 9> ini{};
       for (size_t i = 0; i < settings.size(); ++i) {
         original[i] = settings[i]->Get();
         GetPrivateProfileStringA(runtime::kConfigSection, settings[i]->key, "", ini[i].data(),
@@ -4674,11 +6732,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                ImGuiMod_Shift, ImGuiMod_Alt}) io.AddKeyEvent(key, down);
         frame();
       };
-      const auto visit_page = [&](fg_panel::Page page) {
+      const auto visit_page = [&](ui::menu_navigation::Page page) {
         if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
           click(find("##nr_pages"));
         }
-        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+        click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
         settle();
         check(runtime::ui_menu_page == static_cast<int>(page), "shortcut hints use the selected production page");
       };
@@ -4694,15 +6752,28 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         };
         hover_hint(find("NROfficialCycleKey"), "Shortcut: %s. Cycle through the Lite, Balanced and Max profiles.", official_key);
         hover_hint(find("NRCustomCycleKey"), "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", custom_key);
-        hover_hint(Item(items.at(setting_value_id(menu_settings_window(), runtime::kSetMonitorKeepVisible))), "Shortcut: %s. Show or hide the monitor. Open the menu to move or resize it.", monitor_key);
+        hover_hint(Item(items.at(setting_value_id(menu_settings_window(), runtime::kSetMonitorKeepVisible))), "Shortcut: %s. Show or hide the monitor. Edit its layout in General.", monitor_key);
 
-        visit_page(fg_panel::Page::QUALITY);
-        const Item toggle = find("##nr_enable");
-        check(std::ranges::any_of(rendered_text, [&](const auto& item) {
-          return item.window == toggle.window && item.text == nr_key && item.rect.Min.x >= toggle.rect.Max.x
-              && item.rect.Min.y < toggle.rect.Max.y && item.rect.Max.y > toggle.rect.Min.y
-              && item.window->InnerClipRect.Contains(item.rect.GetCenter());
-        }), "the visible hint next to the Quality NR switch shows its current binding");
+        visit_page(ui::menu_navigation::Page::OVERVIEW);
+        Item toggle = find("##nr_enable");
+        if (!toggle.window->InnerClipRect.Contains(toggle.rect.GetCenter())) {
+          ImGui::SetScrollY(toggle.window, toggle.window->Scroll.y
+              + toggle.rect.GetCenter().y - toggle.window->InnerClipRect.GetCenter().y);
+          frame(); frame();
+          toggle = find("##nr_enable");
+        }
+        const bool actual_label = std::ranges::any_of(rendered_text, [&](const auto& item) {
+            return item.window == toggle.window
+                && item.text == std::string(ui::Tr(ui::kModernText.nr_enable)) + " · " + nr_key
+                && item.rect.Max.x <= toggle.rect.Min.x && item.rect.Min.y < toggle.rect.Max.y
+                && item.rect.Max.y > toggle.rect.Min.y && item.window->InnerClipRect.Contains(item.rect.GetCenter());
+          });
+        if (!actual_label) {
+          const auto shortcut = runtime::DisplayShortcut(ui::controller::ShortcutAction::NR);
+          std::printf("NR hint expected=%s actual=%s chord=%u item_visible=%d\n", nr_key,
+                      shortcut.key.c_str(), shortcut.chord, toggle.window->InnerClipRect.Contains(toggle.rect.GetCenter()));
+        }
+        check(actual_label, "the visible Overview NR label shows its current binding beside the switch");
 
         const auto resize = [&](float width) {
           panel_width = width;
@@ -4715,13 +6786,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         hover(find("status_details"), summary_tip.c_str(), nullptr);
         resize(1500.f);
         const auto monitor = find("status_details");
-        const std::string summary = std::string(ui::Tr("Monitor")) + " · " + monitor_key;
+        const bool unbound_monitor = std::string_view(monitor_key) == ui::Tr("Unbound");
+        const std::string summary = std::string(ui::Tr("Monitor")) +
+            (unbound_monitor ? "###status_details" : std::string(" · ") + monitor_key);
         const bool visible = monitor.window->InnerClipRect.Contains(monitor.rect.GetCenter());
-        if (!visible || !monitor.label.starts_with(summary)) {
-          std::printf("wide status button id=%08x label=%s expected=%s visible=%d window=%s width=%.0f\n",
-                      monitor.id, monitor.label.c_str(), summary.c_str(), visible, monitor.window->Name, monitor.window->Size.x);
-        }
-        check(visible && monitor.label.starts_with(summary), "the wide top status button displays the current monitor shortcut");
+        check(visible && monitor.label.starts_with(summary),
+              "the visible native Overview monitor link carries the current keyboard shortcut");
         const auto set_monitor_open = [&](bool open) {
           if (runtime::monitor_requested.load() == open) return;
           const auto status = find("status_details");
@@ -4737,7 +6807,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         set_monitor_open(true);
         ImGui::NewFrame();
         ImGui::LogToBuffer(0);
+        runtime::ui_monitor_edit_requested = true;
         runtime::DrawIndependentMonitor(nullptr, true);
+        runtime::ui_monitor_edit_requested = false;
         const std::string title = std::string(ui::Tr("Runtime monitor")) + " · " + monitor_key + " · " + mode_key;
         const std::string_view drawn = ImGui::GetCurrentContext()->LogBuffer.c_str();
         const bool title_drawn = drawn.find(title) != std::string_view::npos;
@@ -4750,14 +6822,32 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         settle();
         set_monitor_open(false);
         resize(scenario.width);
-        visit_page(fg_panel::Page::ADVANCED);
+        visit_page(ui::menu_navigation::Page::GENERAL);
       };
       constexpr std::array<unsigned, 7> factory_keys{VK_F6, VK_F3, 0, 0, VK_F10, VK_F8, VK_F7};
+      const auto visible_shortcut = [&](const char* key) {
+        auto row = find(key);
+        const auto center = row.rect.GetCenter();
+        if (row.window != nullptr && !row.window->InnerClipRect.Contains(center)) {
+          ImGui::SetScrollY(row.window, row.window->Scroll.y
+              + center.y - row.window->InnerClipRect.GetCenter().y);
+          frame();
+          frame();
+          row = find(key);
+        }
+        return row;
+      };
       const auto check_factory_keys = [&](bool restored) {
         for (size_t i = 0; i < factory_keys.size(); ++i) {
           const auto expected = factory_keys[i];
+          const auto row = visible_shortcut(settings[i]->key);
+          if(settings[i]->fallback!=expected||settings[i]->Get()!=expected
+              ||!row.label.starts_with(runtime::VirtualKeyName(expected)+"###")){
+            std::printf("shortcut row key=%s expected=%u actual=%g fallback=%g rendered=%s\n",
+                settings[i]->key,expected,settings[i]->Get(),settings[i]->fallback,row.label.c_str());
+          }
           check(settings[i]->fallback == expected && settings[i]->Get() == expected
-                    && find(settings[i]->key).label.starts_with(runtime::VirtualKeyName(expected) + "###"),
+                    && row.label.starts_with(runtime::VirtualKeyName(expected) + "###"),
                 "the production shortcut row shows its factory binding");
           if (restored) {
             check(GetPrivateProfileIntA(runtime::kConfigSection, settings[i]->key, 999, ".\\ReShade.ini") == expected,
@@ -4766,6 +6856,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
       };
       check_factory_keys(false);
+      check(settings[8]->Get() == (0x100u | VK_F12) && visible_shortcut(settings[8]->key).label.starts_with("Ctrl+F12"),
+            "the window shortcut displays its actual new binding");
       float previous_bottom = find(settings[0]->key).rect.Max.y;
       for (const auto* setting : {settings[6], settings[4], settings[5], settings[2], settings[3], settings[1]}) {
         const Item row = find(setting->key);
@@ -4859,7 +6951,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "FG chord is recorded, displayed and persisted under its own key");
       const auto old_input = runtime::requested_fg_input.exchange(0);
       const auto old_engine = runtime::independent_dxgi_backend.exchange(static_cast<unsigned>(ui::independent_fg_panel::Engine::INTEL_XEFG));
-      const auto old_estimation = runtime::temporal_guide_estimation_enabled.exchange(false);
+      const auto old_discovery = runtime::kSetSceneFeed.Get();
+      runtime::kSetSceneFeed.Store(0.f);
       const auto multiplier = runtime::kSetDlssMfgMultiplier.Get();
       const auto model = runtime::kSetDlssMfgModel.Get();
       runtime::kSetIndependentFg.Store(0);
@@ -4880,22 +6973,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(settings[7]->Get() == 0, "wrong modifiers never change the FG request");
         dispatch(false, 0, overlay); dispatch(true, 0x700, overlay);
         dispatch(true, 0x700, overlay);
-        check(settings[7]->Get() == ui::independent_fg_panel::kNativeFgRequest
-                  && GetPrivateProfileIntA(runtime::kConfigSection, settings[7]->key, 0, ".\\ReShade.ini") == 2,
-              "game and overlay FG edges commit the native-only menu request once, not a boolean value");
+        check(settings[7]->Get() == 1.f && !runtime::kSetSceneFeed.Get()
+                  && GetPrivateProfileIntA(runtime::kConfigSection, settings[7]->key, 0, ".\\ReShade.ini") == 1,
+              "Game and overlay shortcuts enable FG once without changing Scene Feed");
         dispatch(false, 0, overlay); dispatch(true, 0x700, overlay);
         check(settings[7]->Get() == 0, "the next complete chord disables that same FG route");
       }
-      runtime::temporal_guide_estimation_enabled = true;
+      runtime::kSetSceneFeed.Store(1.f);
       dispatch(false, 0, true); dispatch(true, 0x700, true);
       check(settings[7]->Get() == 1 && runtime::kSetDlssMfgModel.Get() == model
                 && runtime::kSetDlssMfgMultiplier.Get() == multiplier && runtime::requested_fg_input.load() == 0
                 && runtime::independent_dxgi_backend.load() == static_cast<unsigned>(ui::independent_fg_panel::Engine::INTEL_XEFG),
-            "estimated-input FG uses the same 1 as the menu without replacing engine, model, multiplier or input");
+            "The FG shortcut also preserves engine, model, multiplier and input with Scene Feed enabled");
       dispatch(false, 0, true);
       runtime::requested_fg_input = old_input;
       runtime::independent_dxgi_backend = old_engine;
-      runtime::temporal_guide_estimation_enabled = old_estimation;
+      runtime::kSetSceneFeed.Store(old_discovery);
       click(find("clear_NRToggleFGKey"));
       check(settings[6]->Get() == 0 && GetPrivateProfileIntA(runtime::kConfigSection, settings[6]->key, 999,
                 ".\\ReShade.ini") == 0 && find("NRToggleFGKey").label.starts_with(ui::Tr("Unbound")),
@@ -4943,9 +7036,201 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       click(find("reset_page"));
       check(!find("cancel_page_reset").disabled, "shared page reset confirmation is accessible");
       interaction = "real reset-page command; confirmation only, no persistence or reset";
-    } else if (scenario.action == "status-details") {
+    } else if (scenario.action == "header-profile-selector") {
+      const auto original_page=runtime::ui_menu_page;
+      const int official=profile::active==0?1:0;
+      click(find("##header_profiles"));
+      check(!find(profile::SlotLabel(official)).disabled,"actual header exposes the same available official slot on a non-Overview page");
+      click(find(profile::SlotLabel(official)));
+      drain_workers();settle();
+      check(profile::active==official && runtime::ui_menu_page==original_page,
+            "actual header switch applies the existing profile action without jumping pages");
+      check(combo_previews.at(find("##header_profiles").id)==profile::SlotLabel(official,true),
+            "when the active official name fits, the real combo preview retains the full caption");
+      const auto previous_custom=profile::state.slots[3];
+      profile::state.slots[3].populated=false;
+      click(find("##header_profiles"));
+      std::string empty=profile::SlotLabel(3);
+      if(profile::Name(3)!=ui::Tr("Custom 1"))empty=std::string(ui::Tr("Custom 1"))+": "+empty;
+      click(find(empty));
+      check(!find("cancel_create_slot").disabled && !profile::state.slots[3].populated,
+            "same actual empty-slot creation dialog is offered outside Overview; no implicit creation");
+      click(find("cancel_create_slot"));
+      check(!profile::state.slots[3].populated && profile::active==official,
+            "same Cancel preserves existing active association");
+      profile::state.slots[3]=previous_custom;
+      settle();
+      click(find("##header_profiles"));
+      interaction="production non-Overview header dropdown: actual official switch and existing empty-slot dialog/cancel; same six shared choices";
+    } else if (scenario.action == "status-details" || scenario.action == "monitor-diy-edit") {
       click(find("status_details"));
-      if (!runtime::ui_runtime_monitor_state.detailed) click(find("monitor_details"));
+      check(!runtime::ui_monitor_was_interactive, "opening from Overview leaves the monitor passive");
+      click(find(ui::Tr("General")));
+      const auto section = ImHashStr("###Runtime monitor", 0, menu_settings_window()->ID);
+      check(items.contains(section), "General exposes the monitor layout controls");
+      if ((items.at(section).status & ImGuiItemStatusFlags_Opened) == 0) click(items.at(section));
+      click(find("layout_edit"));
+      check(runtime::ui_monitor_layout_session.open, "existing monitor action opens the shared layout editor");
+      if (scenario.action == "monitor-diy-edit") {
+        namespace layout = ui::monitor_layout;
+        auto& session = runtime::ui_monitor_layout_session;
+        const auto wait_layout = [&] {
+          const auto deadline = GetTickCount64() + 10000;
+          do {
+            runtime::monitor_layout_runtime::Pump();
+            settle();
+            check(GetTickCount64() < deadline, "monitor layout worker did not settle");
+            Sleep(1);
+          } while (session.storage.Busy() || session.loading || session.saving);
+        };
+        const auto reveal = [&](const char* key) {
+          auto* window=menu_settings_window();
+          const auto visible=[&](){
+            return std::ranges::find_if(items,[&](const auto& entry){
+              const auto& item=entry.second;
+              return item.window==window &&
+                  (item.label==key || item.label.ends_with(std::string("###")+key)) &&
+                  item.rect.GetCenter().y>=window->InnerClipRect.Min.y &&
+                  item.rect.GetCenter().y<window->InnerClipRect.Max.y;
+            });
+          };
+          if(const auto target=visible();target!=items.end())return target->second;
+          for(float offset=0.f; ; ){
+            ImGui::SetScrollY(window,offset);
+            settle();
+            if(const auto target=visible();target!=items.end())return target->second;
+            if(offset>=window->ScrollMax.y)break;
+            offset=(std::min)(offset+window->InnerClipRect.GetHeight()*.65f,window->ScrollMax.y);
+          }
+          return find(key);
+        };
+        const auto edit_text = [&](const char* key, const char* value) {
+          click(reveal(key));
+          io.AddKeyEvent(ImGuiMod_Ctrl, true);
+          io.AddKeyEvent(ImGuiKey_A, true); frame();
+          io.AddKeyEvent(ImGuiKey_A, false);
+          io.AddKeyEvent(ImGuiMod_Ctrl, false); frame();
+          io.AddInputCharactersUTF8(value); settle();
+        };
+        wait_layout();
+        check(runtime::InterfaceRecordPath(L"monitor-layouts.json").wstring().starts_with(profile_fixture_root.wstring()),
+              "layout storage is confined to the isolated fixture profile root");
+        const int old_rows=session.editor.draft.layout.rows;
+        edit_text("##monitor_rows",std::to_string(old_rows+1).c_str());
+        check(session.editor.draft.layout.rows==old_rows+1,"actual row editor expands the grid without discarding cards");
+        const auto card_item=find("card");
+        click(card_item);
+        check(session.editor.selected != 0, "clicking the actual preview card selects its draft item");
+        const auto card_id = session.editor.selected;
+        const auto before_rect=layout::Find(session.editor.draft.layout,card_id)->rect;
+        const auto before_move=layout::Encode(session.editor.draft.layout);
+        const int dx=before_rect.col+before_rect.width<session.editor.draft.layout.columns?1:-1;
+        const auto origin=items.at(card_item.id).rect.GetCenter();
+        io.AddMousePosEvent(origin.x,origin.y);frame();
+        io.AddMouseButtonEvent(0,true);frame();
+        io.AddMousePosEvent(origin.x+session.editor_grid.cell_width*dx,origin.y);frame();frame();
+        check(session.editor.mode==layout::EditMode::MOVE && session.editor.dragging &&
+                  session.editor.preview.has_value() && layout::Encode(session.editor.draft.layout)==before_move,
+              "actual pointer drag previews a valid grid swap without writing the draft before release");
+        io.AddMouseButtonEvent(0,false);settle();
+        check(layout::Find(session.editor.draft.layout,card_id)->rect.col==before_rect.col+dx &&
+                  session.editor.mode==layout::EditMode::NONE,"actual mouse release commits the moved card");
+
+        namespace pad=ui::controller;
+        const auto old_overlay=runtime::hud_overlay_open.load();
+        runtime::hud_overlay_open=true;
+        controller_fixture=pad::Sample{.connected=true};
+        const auto press=[&](uint32_t buttons) {
+          controller_fixture->buttons=buttons;frame();frame();
+          controller_fixture->buttons=0;frame();frame();
+        };
+        // The actual card receives mouse focus; the existing host controller
+        // consumes its next physical sample and uses the same editor.
+        click(items.at(card_item.id));
+        const auto committed_move=layout::Encode(session.editor.draft.layout);
+        press(XINPUT_GAMEPAD_Y);
+        check(session.editor.mode==layout::EditMode::MOVE,"actual Y starts card move via host controller dispatch");
+        press(dx>0?XINPUT_GAMEPAD_DPAD_LEFT:XINPUT_GAMEPAD_DPAD_RIGHT);
+        check(session.editor.preview.has_value() && layout::Encode(session.editor.draft.layout)==committed_move,
+              "actual host direction previews a move without committing");
+        press(pad::BackButton());
+        check(session.editor.mode==layout::EditMode::NONE && layout::Encode(session.editor.draft.layout)==committed_move,
+              "actual effective Back cancels only the card transaction");
+        press(XINPUT_GAMEPAD_X);
+        check(session.editor.mode==layout::EditMode::RESIZE,"actual X starts card resize via host controller dispatch");
+        const auto resize_before=layout::Find(session.editor.draft.layout,card_id)->rect;
+        press(XINPUT_GAMEPAD_DPAD_DOWN);
+        check(session.editor.preview.has_value(),"actual host D-pad creates a valid resize preview in the expanded grid");
+        press(pad::ConfirmButton());
+        check(session.editor.mode==layout::EditMode::NONE &&
+                  layout::Find(session.editor.draft.layout,card_id)->rect.height==resize_before.height+1,
+              "actual effective Confirm applies resized span");
+        controller_fixture->connected=false;frame();frame();
+        controller_fixture.reset();
+        runtime::hud_overlay_open=old_overlay;
+        click(items.at(card_item.id));
+        // Find the actual bottom-edge pointer target attached to this card,
+        // rather than calling the pure resize method directly.
+        auto face=items.at(card_item.id);
+        if(face.rect.Max.y>=face.window->InnerClipRect.Max.y-2.f){
+          ImGui::SetScrollY(face.window,face.window->Scroll.y+face.rect.Max.y-face.window->InnerClipRect.GetCenter().y);
+          settle();
+          face=items.at(card_item.id);
+        }
+        const auto edge=std::ranges::find_if(items,[&](const auto& entry){
+          const auto& item=entry.second;
+          return item.window==face.window && item.label=="resize" &&
+              std::abs(item.rect.Min.x-face.rect.Min.x)<=1.f &&
+              std::abs(item.rect.Min.y-face.rect.Max.y)<=1.f &&
+              item.rect.GetWidth()>item.rect.GetHeight();
+        });
+        check(edge!=items.end(),"actual bottom resize handle is available");
+        const auto resize_origin=edge->second.rect.GetCenter();
+        const auto resized=layout::Find(session.editor.draft.layout,card_id)->rect;
+        io.AddMousePosEvent(resize_origin.x,resize_origin.y);frame();
+        io.AddMouseButtonEvent(0,true);frame();
+        io.AddMousePosEvent(resize_origin.x,resize_origin.y-session.editor_grid.cell_height);frame();frame();
+        check(session.editor.mode==layout::EditMode::RESIZE && session.editor.preview.has_value(),
+              "actual bottom-edge drag previews a smaller span");
+        io.AddMouseButtonEvent(0,false);settle();
+        check(layout::Find(session.editor.draft.layout,card_id)->rect.height==resized.height-1,
+              "actual pointer resize commits on release");
+        check(session.editor.selected==card_id,"the edited card remains selected after the pointer resize");
+        edit_text("##monitor_card_name", "Fixture metric");
+        check(layout::Find(session.editor.draft.layout, card_id)->display_name == std::optional<std::string>("Fixture metric"),
+              "actual card label field updates only the draft");
+        click(reveal(ui::Tr("Hide card name")));
+        check(layout::Find(session.editor.draft.layout, card_id)->hide_name, "actual checkbox hides card title");
+        click(reveal("monitor_reset_name"));
+        check(!layout::Find(session.editor.draft.layout, card_id)->hide_name
+                  && !layout::Find(session.editor.draft.layout, card_id)->display_name,
+              "actual reset restores the automatic metric label");
+        edit_text("##monitor_layout_name", scenario.language == 14 ? "Synthetic narrow monitor" : "Synthetic wide monitor");
+        click(reveal("monitor_save_as"));
+        wait_layout();
+        check(!session.selected_id.empty() && session.selected_id != "draft" &&
+                  runtime::monitor_layout_runtime::FindLayout(session.selected_id) != nullptr &&
+                  std::filesystem::is_regular_file(runtime::InterfaceRecordPath(L"monitor-layouts.json")),
+              "actual Save as action persists the selected named layout in the isolated profile");
+        edit_text("##monitor_layout_name", "Unsaved fixture change");
+        click(reveal("monitor_layout_done"));
+        check(session.close_requested,"dirty layout close opens the actual confirmation");
+        const auto save_close=find("monitor_save_close");
+        const auto discard=find("monitor_discard");
+        const auto keep=find("monitor_keep");
+        check(save_close.window==discard.window && discard.window==keep.window &&
+                  save_close.window->InnerRect.GetWidth()>=scenario.font*8.f &&
+                  save_close.rect.GetWidth()>=scenario.font*4.f &&
+                  keep.rect.Max.y<=keep.window->InnerRect.Max.y+1.f,
+              "actual close modal has a natural usable width and all three visible actions");
+        click(keep);
+        check(session.open&&!session.close_requested,"Keep editing preserves the dirty draft");
+        click(reveal("monitor_layout_done"));
+        click(find("monitor_discard"));
+        check(!session.open&&!session.close_requested,"Discard closes the draft without saving");
+        interaction = "production card drag/resize, host X/Y/D-pad/A/B, named save and usable dirty-close confirmation";
+      } else {
+      click(find("monitor_layout_position_preview"));
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
       check(monitor != nullptr && monitor->Active && (monitor->Flags & ImGuiWindowFlags_ChildWindow) == 0,
             "narrow runtime details remain an independent window");
@@ -4956,7 +7241,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(action.rect.Min.y >= action.window->InnerRect.Min.y && action.rect.Max.y <= action.window->InnerRect.Max.y,
               "runtime detail navigation must remain visible outside the scrolling status body");
       }
-      interaction = "click real independent monitor entry and detailed view; GPU-complete data is synthetic";
+      interaction = "real Overview monitor toggle, General DIY editor and independent position preview; GPU data is synthetic";
+      }
+
     } else if (scenario.action.starts_with("diagnostics-")) {
       diagnostic = &card;
       frame(diagnostic); frame(diagnostic); frame(diagnostic);
@@ -4970,7 +7257,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       profile::observed_snapshot = profile::Snapshot();
       profile::state.selected = std::string(profile::data::SLOT_IDS[slot]);
       settle();
-      Item target = (scenario.action == "official-context" ? find(ui::Tr("NR Lite")) : custom_slot_button(slot));
+      Item target = (scenario.action == "official-context" ? find(ui::Tr("Lite")) : custom_slot_button(slot));
       const auto center = target.rect.GetCenter();
       const int before = profile::active;
       io.AddMousePosEvent(center.x, center.y);
@@ -5017,8 +7304,106 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       click(find("open_reset_all"));
       check(!find("cancel_page_reset").disabled, "restore-all protected confirmation did not open");
       interaction = "click restore-all action and open shared confirmation; no restore";
+    } else if (scenario.action == "issue-report-review" || scenario.action == "issue-report-ready") {
+      namespace flow = runtime::issue_report;
+      const auto wait_report = [&] {
+        const auto deadline = GetTickCount64() + 10000;
+        while (flow::worker_active.load()) {
+          settle();
+          check(GetTickCount64() < deadline, "report worker did not complete in the synthetic fixture");
+          Sleep(1);
+        }
+        settle();
+      };
+      const auto reveal_and_click = [&](const std::string& label) {
+        auto item = find(label);
+        for (auto* parent = item.window; parent != nullptr; parent = parent->ParentWindow) {
+          const float center_y = item.rect.GetCenter().y;
+          if (parent->ScrollMax.y > 1.f &&
+              (center_y < parent->InnerClipRect.Min.y + 1.f || center_y >= parent->InnerClipRect.Max.y - 1.f)) {
+            ImGui::SetScrollY(parent, parent->Scroll.y + center_y - parent->InnerClipRect.GetCenter().y);
+            settle();
+            item = find(label);
+          }
+        }
+        click(item);
+      };
+      flow::test_reason.clear();
+      reveal_and_click("report_start");
+      check(flow::step == flow::Step::kDescribe && !flow::typed_capture, "capture checkbox defaults Off");
+      reveal_and_click("##issue_description");
+      io.AddInputCharactersUTF8("Synthetic fixture issue"); settle();
+      reveal_and_click(ui::Tr("Full diagnostic report (recommended)"));
+      wait_report();
+      check(flow::step == flow::Step::kReview && !flow::capture_requested &&
+                !flow::items.empty() && !flow::upload, "actual collection leads to one review; no capture or upload");
+      const auto effective = std::ranges::find_if(flow::items, [](const auto& item) {
+        return item.entry == "nexus-effective-config.json";
+      });
+      check(effective != flow::items.end() && effective->include &&
+                !effective->reviewed_digest.empty(), "effective configuration included by default");
+      for (const auto* entry : {"report.json", "support-report.txt"}) {
+        const auto actual = std::ranges::find_if(flow::items, [&](const auto& item) { return item.entry == entry; });
+        check(actual != flow::items.end() && actual->evidence.session == "current_session_confirmed"
+                  && std::string_view(runtime::ReportSessionLabel(actual->evidence.session)) == "Current session confirmed",
+              "actual generated evidence shows its confirmed current session, not Unknown");
+      }
+      check(std::string_view(runtime::ReportSessionLabel("confirmed_current")) == "Current session confirmed"
+                && std::string_view(runtime::ReportSessionLabel("related_session_unconfirmed")) == "Related session unconfirmed",
+            "existing real current-log and unconfirmed evidence labels remain distinct");
+      reveal_and_click(ui::Tr("Effective Nexus settings"));
+      check(!effective->include, "actual review checkbox can exclude the diagnostic item");
+      // Keep real platform boundaries suppressed; dedicated report_flow_tests
+      // independently exercise the exact mocked Shell/clipboard parameters.
+      flow::test_reason = "fixture";
+      // Preparing the ZIP replaces the long attachment-review child with a
+      // shorter destination panel. Return the actual parent scroller to
+      // that panel before discovering its controls, like a player navigating
+      // from the old review position. No dialog state is fabricated.
+      const auto reveal_ready_panel=[&] {
+        auto* parent=menu_settings_window();
+        ImGui::SetScrollY(parent,0.f);
+        settle();
+        ImGuiWindow* panel=nullptr;
+        for(auto* window:ImGui::GetCurrentContext()->Windows)
+          if(window->Active && window->ParentWindow==parent &&
+              std::strstr(window->Name,"##nr_issue_report_")!=nullptr) {
+            panel=window;break;
+          }
+        check(panel!=nullptr,"the real destination panel remains part of the diagnostic page");
+        ImGui::SetScrollY(parent,parent->Scroll.y+panel->Pos.y-parent->InnerClipRect.Min.y);
+        settle();
+      };
+      if (scenario.action == "issue-report-ready") {
+        reveal_and_click("report_prepare_local");
+        wait_report();
+        check(flow::step == flow::Step::kDone && !flow::public_scope_confirmed &&
+                  std::filesystem::is_regular_file(flow::zip) && flow::zip_size == std::filesystem::file_size(flow::zip)
+                  && !flow::zip_digest.empty(), "actual Prepare action produces a local ZIP and a non-prechecked scope");
+        reveal_ready_panel();
+        check(find("report_github").disabled && find("report_discord").disabled,
+              "public destinations initially require actual reviewed content selection");
+        const auto zip = flow::zip;
+        const auto digest = flow::zip_digest;
+        reveal_and_click(ui::Tr("I reviewed the selected public content"));
+        check(flow::public_scope_confirmed && !find("report_github").disabled && !find("report_discord").disabled,
+              "actual scope checkbox enables both destination actions");
+        reveal_and_click("report_github");
+        wait_report();
+        reveal_ready_panel();
+        check(flow::destination == renodx::addons::dlss5::report::issue::Destination::GITHUB && !flow::issue_body.empty(),
+              "actual GitHub action reaches production job");
+        reveal_and_click("report_discord");
+        wait_report();
+        check(flow::destination == renodx::addons::dlss5::report::issue::Destination::DISCORD && flow::zip == zip &&
+                  flow::zip_digest == digest && !flow::browser_attempted && !flow::clipboard_attempted,
+              "actual Discord action uses same saved ZIP and does not contact a real platform in the fixture");
+        interaction = "real description, capture-Off collection, selection, local ZIP, scope confirmation and both production destination actions; OS boundaries suppressed";
+      } else {
+        interaction = "real description and capture-Off collection, default complete diagnostic review and checkbox exclusion";
+      }
     } else if (scenario.action == "issue-report-description") {
-      click(find(ui::Tr("I'm having issues...")));
+      click(find("report_start"));
       check(runtime::issue_report::step.load() == runtime::issue_report::Step::kDescribe
                 && !runtime::issue_report::worker_active.load(), "report description started an unexpected worker");
       click(find("##issue_description"));
@@ -5033,7 +7418,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       profile::active = 0;
       profile::state.slots[0].overrides["NRIntensity"] = 0.625f;
       settle();
-      const auto lite_center = find(ui::Tr("NR Lite")).rect.GetCenter();
+      const auto lite_center = find(ui::Tr("Lite")).rect.GetCenter();
       io.AddMousePosEvent(lite_center.x, lite_center.y); frame();
       io.AddMouseButtonEvent(1, true); frame();
       io.AddMouseButtonEvent(1, false); frame(); settle();
@@ -5230,8 +7615,54 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && data->CmdLists[data->CmdListsCount - 1] == foreground,
             "F6 notice must reach the foreground mesh above the menu, not only submit hidden text");
     }
+    if (scenario.action == "tab-motion") {
+      check(ui::tab_motion.animating == (scenario.id == "tab-motion-mid")
+                && runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::UPSCALING),
+            "the captured actual underline distinguishes transition and stable state without delaying page content");
+    }
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
+    if (scene_quality) {
+      check(!items.contains(setting_value_id(settings, runtime::kSetSceneFeed))
+                && !items.contains(setting_value_id(settings, runtime::kSetUnifiedDlssSr)),
+            "NR does not repeat scene discovery or SR controls");
+    }
+    if (scene_overview || scene_upscale) {
+      auto visible = settings->InnerClipRect;
+      visible.Expand(.5f);
+      if (scene_overview) {
+        const auto manage = find("open_presets").rect;
+        const auto lite = find(ui::Tr("Lite")).rect;
+        const auto custom = custom_slot_button(5).rect;
+        check(manage.Max.y <= lite.Min.y && lite.Max.y <= custom.Min.y
+                  && visible.Contains(manage) && visible.Contains(lite) && visible.Contains(custom),
+              "official and custom slots share one visible profile selector");
+        regions["game_preset"] = {settings->InnerRect.Min.x, manage.Min.y, settings->InnerRect.Max.x, custom.Max.y};
+      } else {
+        const auto& sr = items.at(setting_value_id(settings, runtime::kSetUnifiedDlssSr));
+        const bool manual = scenario.language == 14;
+        check(!sr.disabled && visible.Contains(sr.rect) && shows_temporal_text(ui::Tr("Actual render ratio"))
+                  && !items.contains(setting_value_id(settings, runtime::kSetDlssSrMode))
+                  && shows_temporal_text(ui::Tr("Manual override")) == manual
+                  && (!manual || shows_temporal_text(ui::Tr("Native AA / DLAA")))
+                  && runtime::kSetDlssSrMode.Get() == (manual ? 6.f : 0.f),
+              "read-only ratio and stored override remain separate on Upscaling");
+        regions["sr_control"] = {settings->InnerRect.Min.x, sr.rect.Min.y, settings->InnerRect.Max.x, sr.rect.Max.y};
+      }
+      check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession() && runtime::kSetSceneFeed.Get() == 1.f,
+            "the same DX11 source contract is shared by all its settings pages");
+    }
+    if (scene_general) {
+      check_scene_data(settings);
+      const auto& feed = items.at(setting_value_id(settings, runtime::kSetSceneFeed));
+      auto visible = settings->InnerClipRect;
+      visible.Expand(.5f);
+      check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession() && !feed.disabled
+                && runtime::kSetSceneFeed.Get() == 1.f && visible.Contains(feed.rect)
+                && !items.contains(setting_value_id(settings, runtime::kSetUnifiedDlssSr)),
+            "Scene Feed remains visible on General in DX11 without duplicating SR");
+      regions["scene_controls"] = {settings->InnerRect.Min.x, feed.rect.Min.y, settings->InnerRect.Max.x, feed.rect.Max.y};
+    }
     if (hans_advanced) {
       const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == settings && text.text == ui::Tr("HAnS strength");
@@ -5239,7 +7670,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto slider = items.find(setting_value_id(settings, runtime::kSetHdrHansStrength));
       check(label != rendered_text.end() && slider != items.end()
                 && settings->InnerClipRect.Contains(label->rect) && settings->InnerClipRect.Contains(slider->second.rect),
-            "the actual Advanced HAnS label and slider fit the visible area");
+            "the actual General HAnS label and slider fit the visible area");
       regions["hans_strength"] = {label->rect.Min.x, label->rect.Min.y - font_size * .4f,
           settings->InnerRect.Max.x, slider->second.rect.Max.y + font_size * .3f};
     } else if (hdr_snapshot) {
@@ -5255,27 +7686,38 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       regions["sdr_hdr"] = {first->rect.Min.x, first->rect.Min.y - font_size * .4f,
                             settings->InnerRect.Max.x, last->rect.Max.y + font_size * .3f};
     }
+    if (sr_snapshot) {
+      check(shows_temporal_text(ui::Tr("Current SR path")) && shows_temporal_text(ui::Tr("Actual render ratio"))
+                && shows_temporal_text("66.67% x 66.67%") && !shows_temporal_text(ui::Tr("Waiting for first valid frame")),
+            "the captured ratio and the final successful SR call belong to the same window");
+    }
     if (sr_snapshot || video_sr_snapshot) {
-      const auto heading = std::ranges::find_if(rendered_text, [&](const auto& text) {
-        return text.window == settings && text.text == ui::Tr("Processing & compatibility");
-      });
+      // Upscaling has no NR section caption. Start each crop at its own live control.
+      const auto& setting = video_sr_snapshot ? runtime::kSetVideoSrMode : runtime::kSetUnifiedDlssSr;
+      const auto value = setting_value_id(settings, setting);
+      auto control = items.find(value);
+      if (video_sr_snapshot && control == items.end()) {
+        control = items.find(ImHashStr(ui::Tr(deblur ? "Deblur only" : "Fit window or screen"), 0, value));
+      }
       const auto first = std::ranges::find_if(rendered_text, [&](const auto& text) {
-        return text.window == settings && text.text == ui::Tr("Unified DLSS SR");
+        return text.window == settings && text.text == ui::Tr(video_sr_snapshot ? "NVIDIA RTX VSR" : "DLSS Super Resolution");
       });
       // Use the value's full text rectangle so a wrapped execution order is included.
       const std::string last_value = (video_sr_snapshot ? video_sr_receipt : std::string(ui::Tr("DLSS SR preset")) + " M");
       const auto last = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == settings && text.text == last_value;
       });
-      check(heading != rendered_text.end() && first != rendered_text.end() && last != rendered_text.end()
-                && heading->rect.Max.y < first->rect.Min.y && first->rect.Max.y < last->rect.Min.y
-                && settings->InnerClipRect.Contains(heading->rect) && settings->InnerClipRect.Contains(first->rect)
-                && settings->InnerClipRect.Contains(last->rect),
-            "the section heading, SR controls and final output receipt are visible");
-      // The prominent heading uses the same inset on all sides.
-      const float inset = heading->rect.Min.x - first->rect.Min.x;
+      auto visible = settings->InnerClipRect;
+      visible.Expand(.5f);
+      check(control != items.end() && control->second.window == settings && !control->second.disabled
+                && visible.Contains(control->second.rect) && first != rendered_text.end() && last != rendered_text.end()
+                && visible.Contains(first->rect) && visible.Contains(last->rect)
+                && first->rect.Max.y < last->rect.Min.y && control->second.rect.Max.y < last->rect.Min.y,
+            "the Upscaling control, its label and the final output receipt are visible");
+      const float top = (std::min)(first->rect.Min.y, control->second.rect.Min.y);
       regions[video_sr_snapshot ? "video_sr" : "dlss_sr"] = {
-          first->rect.Min.x, heading->rect.Min.y - inset, settings->InnerRect.Max.x, last->rect.Max.y + inset};
+          settings->InnerRect.Min.x, (std::max)(settings->InnerRect.Min.y, top - font_size * .25f),
+          settings->InnerRect.Max.x, last->rect.Max.y + font_size * .3f};
     }
     if (spatial_slider_ids[0] != 0) {
       const std::array labels{"Center position X", "Center position Y", "Transition width",
@@ -5381,6 +7823,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       regions[name] = {(std::max)(0.f, rect.Min.x - 4.f), (std::max)(0.f, rect.Min.y - 4.f),
                        (std::min)(panel_width, rect.Max.x + 4.f), (std::min)(panel_height, rect.Max.y + 4.f)};
     }
+    if (draw_scene_report) {
+      const auto bounds = snapshot_regions.at("scene_report");
+      check(bounds.Min.x >= 0.f && bounds.Max.x <= panel_width && bounds.Min.y >= 0.f && bounds.Max.y <= panel_height
+                && !runtime::issue_report::worker_active.load(), "the complete report panel is visible without starting a worker");
+      if (rules_snapshot) {
+        const auto shows = [&](const char* text) {
+          return std::ranges::any_of(rendered_text, [&](const auto& item) { return item.text.find(text) != std::string::npos; });
+        };
+        char current[128]{}, pending[128]{};
+        std::snprintf(current, sizeof(current), ui::Tr(ui::text::kUpdateCurrentVersion), "12");
+        std::snprintf(pending, sizeof(pending), ui::Tr("Version %s takes effect on the next launch."), "13");
+        check(shows(current) && shows(pending) && shows("Bridge") && shows("Carrier")
+                  && shows(ui::Tr("Direct read available")) && shows(ui::Tr("Learning"))
+                  && shows(ui::Tr("Check game settings")) && shows("TAA")
+                  && !find("community_contribute").disabled,
+              "expanded rule details include the route, state, versions and qualified settings advice");
+      } else {
+        const auto& editor = report_ui::editor;
+        const auto* draft = editor.fallback ? ui::text::kReportPlainIssue : "Open GitHub draft";
+        check(!find("##compatibility_game").disabled && !find("##compatibility_notes").disabled
+                  && !find(ui::Tr("Include local rules")).disabled && !find("##compatibility_preview").disabled
+                  && !find(ui::Tr("Save JSON locally")).disabled && !find(ui::Tr(draft)).disabled,
+              "the report remains editable and shows both manual export choices");
+      }
+    }
     if (updates_snapshot) {
       check(snapshot_regions.contains("updates") && snapshot_regions.at("updates").Max.y <= panel_height,
             "the captured update panel fits within the fixture viewport");
@@ -5391,7 +7858,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!selector.disabled && clip.Contains(selector.rect) && clip.Contains(snapshot_regions.at("carrier_controls")),
             "the Carrier controls fit inside the captured viewport");
       for (const char* label : {"Carrier queue limit (frames)", "DLSS SR at Present", "Driver profile",
-                                "VRR policy", "Driver V-Sync", "Driver FPS limit", "Game depth",
+                                "VRR policy", "Driver V-Sync", "Driver FPS limit", "Depth precision",
                                 "Preserve source resolution", "Game queue limit (frames)", "Game V-Sync"}) {
         check(shows_temporal_text(ui::Tr(label)), "the production Carrier panel shows each complete translated row label");
       }
@@ -5468,8 +7935,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && regions["doc"][2].get<float>() <= panel_width && regions["doc"][3].get<float>() <= panel_height,
             "documentation semantic crop extends outside the capture");
     }
-    Json entry{{"id", scenario.id}, {"file", scenario.id + ".json"}, {"page", hans_advanced ? static_cast<int>(fg_panel::Page::ADVANCED) : scenario.page},
-               {"page_slug", hans_advanced ? "advanced" : pages[scenario.page]},
+    const char* actual_page_slugs[] = {"overview", "neural-rendering", "diagnostics", "general", "frame-generation", "upscaling"};
+    Json entry{{"id", scenario.id}, {"file", scenario.id + ".json"}, {"page", runtime::ui_menu_page},
+               {"page_slug", actual_page_slugs[std::clamp(runtime::ui_menu_page, 0, 5)]},
                {"category", (long_page ? "pages" : "interactions")}, {"state", scenario.action},
                {"theme", ui::CurrentTheme().slug}, {"language", scenario.language},
                {"language_code", ui::kLanguages[scenario.language - 1].code},
@@ -5486,6 +7954,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           {"background_opacity", scenario.monitor_opacity}, {"history_seconds", 30}};
     }
     if (long_page) entry["checks"]["zero_scroll"] = true;
+    if (draw_scene_report) {
+      entry["checks"][rules_snapshot ? "rule_versions_routes_and_advice" : "report_edit_and_redaction"] = true;
+    }
     if (carrier_snapshot) {
       entry["checks"]["carrier_queue_pending_match_and_mismatch"] = true;
       entry["checks"]["driver_profile_selection_and_editability"] = true;
@@ -5692,13 +8163,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::monitor_requested = false;
       calls.intervals = 0;
       publish_groups(0);
-      for (const auto page : {fg_panel::Page::QUALITY, fg_panel::Page::MULTIPASS}) {
+      for (const auto page : {ui::menu_navigation::Page::OVERVIEW, ui::menu_navigation::Page::NEURAL_RENDERING}) {
         runtime::ui_menu_page = static_cast<int>(page);
         settle();
         check(calls.intervals == 0, "Home Quality and Multi-Pass do not renew display intervals with F11 hidden");
         check_accepted(10.);
       }
-      runtime::ui_menu_page = static_cast<int>(fg_panel::Page::FRAME_GENERATION);
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION);
       settle();
       check(std::exchange(calls.intervals, 0u) > 0 && calls.mismatches == 0,
             "Home Frame generation renews display intervals for the exact attached frontend, window and generation");
@@ -5977,6 +8448,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     synthetic_monitor_independent = false;
     synthetic_monitor_summary_width = 0.f;
     update_fixture = nullptr;
+    update_highlights_fixture = nullptr;
+    if (draw_scene_report) {
+      draw_scene_report = {};
+      if (rules_snapshot) {
+        report_feed::Forget(report_output->output);
+        report_output.reset();
+        report_db::view_provider = previous_provider;
+        report_feed::enabled = previous_feed;
+      } else {
+        report_ui::editor = {};
+        runtime::issue_report::step = report_ui::Step::kClosed;
+      }
+    }
     if (carrier_snapshot) {
       carrier_panel.reset();
       carrier_sr_fixture = {};
@@ -5985,6 +8469,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     hud_fixture = false;
     independent_hud_fixture = false;
     overlay_runtime_fixture = nullptr;
+    if (sr_runtime) {
+      renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+      runtime::present_streams.erase(reinterpret_cast<const void*>(sr_runtime->output.swapchain));
+    }
+    if (quality_undo) {
+      profile::active = -1;
+      std::string error;
+      check(profile::undo.edits.empty() || manager::Undo(&error, &profile::undo.edits), "restore pre-Balanced settings after the guide capture");
+      settle();
+      profile::undo = std::move(*quality_undo);
+      profile::state = profile_state_before;
+      profile::observed_snapshot = profile::Snapshot();
+    }
     if (amd_flow_snapshot) {
       std::unique_lock lock(temporal_client::modules.mutex);
       temporal_client::modules.current = std::move(saved_amd_flow_module);
@@ -6026,6 +8523,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::independent_fg_saved.next_disk_check_ns.store(saved_fg_disk_check_ns);
       ++runtime::independent_fg_saved.revision;
     }
+    if (scenario.action == "status-details" || scenario.action == "monitor-diy-edit") {
+      runtime::monitor_layout_runtime::EndEditor();
+    }
     runtime::monitor_requested = false;
     runtime::monitor_keep_visible = true;
     runtime::hud_enabled = true;
@@ -6050,13 +8550,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::native_fg_public_off = true;
     } else if (scenario.action == "restore-all-confirmation") {
       click(find("cancel_page_reset"));
-    } else if (scenario.action == "issue-report-description") {
+    } else if (scenario.action == "issue-report-description" || scenario.action == "issue-report-review" || scenario.action == "issue-report-ready") {
       runtime::CloseIssueReport();
+      const auto deadline = GetTickCount64() + 10000;
+      while (runtime::issue_report::worker_active.load()) {
+        check(GetTickCount64() < deadline, "report snapshot cleanup did not complete");
+        Sleep(1);
+      }
+      if (runtime::issue_report::step == runtime::issue_report::Step::kDone) runtime::CloseIssueReport();
       check(runtime::issue_report::step.load() == runtime::issue_report::Step::kClosed
-                && !runtime::issue_report::worker_active.load(), "report description did not close without a worker");
+                && !runtime::issue_report::worker_active.load(), "report snapshot did not close");
+      runtime::issue_report::test_reason.clear();
     }
     if (!ImGui::GetCurrentContext()->OpenPopupStack.empty()) ImGui::ClosePopupToLevel(0, true);
     for (const auto& [setting, value] : round_seven_restore) setting->Store(value);
+    if (scene_quality || scene_general || scene_overview || scene_upscale) {
+      runtime::dx11_route = saved_dx11_route;
+      runtime::d3d11_swapchain_seen = saved_dx11_swapchain;
+      runtime::d3d12_swapchain_seen = saved_dx12_swapchain;
+      runtime::d3d12_present_seen = saved_dx12_present;
+    }
     if (sr_snapshot) {
       renodx::addons::dlss5::sr::Forget(renodx::addons::dlss5::sr::Snapshot());
     }
@@ -6079,6 +8592,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       hdr::published.latest = saved_hdr;
     }
     if (restore_hotkey_fixture) restore_hotkey_fixture();
+    if (restore_floating_fixture) restore_floating_fixture();
     runtime::nr_adaptive_enabled = saved_adaptive_enabled;
     runtime::nr_adaptive_target_fps = saved_adaptive_target;
     runtime::nr_adaptive_min_scale = saved_adaptive_minimum;

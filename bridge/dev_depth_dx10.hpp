@@ -32,7 +32,8 @@ struct View {
 
 struct Counts {
   uint32_t off = 0, masked = 0, never = 0, copies = 0;
-  bool requested = false, retained = false, borrowed = false;
+  bool requested = false, retained = false, borrowed = false, camera_borrowed = false;
+  camera_vs::Tally::Evidence camera;
 };
 
 // Count only clears and qualified writes on the representative allocation.
@@ -83,6 +84,9 @@ struct Interval {
   uint32_t same_post = 0, posted_live = 0, posted_clear = 0;
   uint32_t eligible = 0, requested = 0, retained = 0, borrowed = 0;
   uint32_t armed = 0, wrong_clear_frames = 0, wrong_draw_frames = 0;
+  uint32_t camera_armed = 0, camera_bound = 0, camera_readable = 0, camera_copied = 0;
+  uint32_t camera_selected = 0, camera_saved = 0, camera_borrowed = 0;
+  uint64_t camera_bytes = 0;
   uint32_t mixed_clear_frames = 0, mixed_draw_frames = 0, split_frames = 0;
   uint64_t wrong_clears = 0, wrong_draws = 0;
   uint32_t handoffs = 0, unclosed = 0, mixed = 0, overlaps = 0;
@@ -116,6 +120,15 @@ struct Interval {
     requested += frame.counts.requested;
     retained += frame.counts.retained;
     borrowed += frame.counts.borrowed;
+    const auto& camera = frame.counts.camera;
+    camera_armed += camera.armed;
+    camera_bound += camera.bound;
+    camera_readable += camera.readable;
+    camera_copied += camera.copied != 0;
+    camera_bytes += uint64_t{camera.copied} * sizeof(float);
+    camera_selected += camera.selected;
+    camera_saved += camera.selected && camera.from_saved;
+    camera_borrowed += frame.counts.camera_borrowed;
     const auto& clear = frame.resource.clear;
     const auto& draw = frame.resource.draw;
     armed += frame.demand_tid != 0;
@@ -190,11 +203,15 @@ struct Interval {
         "mixed_clear_frames=%u mixed_draw_frames=%u split_frames=%u example=%llu sequence=%llu "
         "resource_generation=%llu demand_tid=%lu present_tid=%lu clear_tid=%lu last_clear_tid=%lu "
         "draw_tid=%lu last_draw_tid=%lu example_clears=%u example_draws=%u example_wrong_clear=%u example_wrong_draw=%u "
-        "handoff_frames=%u unclosed_frames=%u mixed_handoff_frames=%u overlap_frames=%u",
+        "handoff_frames=%u unclosed_frames=%u mixed_handoff_frames=%u overlap_frames=%u "
+        "camera_armed=%u camera_bound=%u camera_readable=%u camera_copied=%u camera_bytes=%llu "
+        "camera_selected=%u camera_saved=%u camera_borrowed=%u example_camera=%u example_vs_slot=%u example_float_offset=%u",
         hwnd, generation, first, last, observed, armed, wrong_clear_frames, wrong_draw_frames, wrong_clears, wrong_draws,
         mixed_clear_frames, mixed_draw_frames, split_frames, e.ordinal, example.sequence, surface.birth,
         example.demand_tid, example.present_tid, clear.first, clear.last, draw.first, draw.last,
-        clear.calls, draw.calls, clear.wrong, draw.wrong, handoffs, unclosed, mixed, overlaps);
+        clear.calls, draw.calls, clear.wrong, draw.wrong, handoffs, unclosed, mixed, overlaps,
+        camera_armed, camera_bound, camera_readable, camera_copied, camera_bytes, camera_selected, camera_saved,
+        camera_borrowed, example.counts.camera.selected ? 1u : 0u, example.counts.camera.slot, example.counts.camera.offset);
     reshade::log::message(reshade::log::level::info, line);
   }
 };
@@ -331,6 +348,7 @@ struct Trace {
     frame.handoff = handoff;
     frame.counts = std::exchange(counts, {});
     frame.counts.retained = sample.texture != nullptr;
+    frame.counts.camera = sample.camera_evidence;
     for (auto& [id, item] : views) {
       if (item.last_write > frame.view.last_write && events.Match(id, frame.events.representative.birth)) {
         frame.view = item;

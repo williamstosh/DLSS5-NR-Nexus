@@ -40,7 +40,7 @@ bool RecoverThinGuide(uint2 pixel, float2 source_texel, float4 centers) {
   const float2 base = Motion[pixel];
   const float base_error = HqReprojectionError(uv + base, axis, centers, center,
                                              patch[horizontal ? 0 : 2], patch[horizontal ? 1 : 3]);
-  const float depth = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
+  const float depth = NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(uv), 0);
   const float2 block_pixels = 8.0 * source_visible.xy / (source_texel * float2(analysis_width, analysis_height));
   float2 motion;
   float error;

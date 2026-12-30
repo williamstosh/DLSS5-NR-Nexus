@@ -103,13 +103,28 @@ int wmain(int argc, wchar_t** argv) {
       observation.Observe(9, 12, 12);
       observation.Observe(9, 13, 13);
       Check(!observation.Times(10, 0, 0).source_fence_ready_qpc, "no stamp for another fence");
-      diagnostics.Record({.sequence = 1, .ready_value = 9, .source_qpc = 10, .input_qpc = 3, .submitted_qpc = 12},
-                         13, 14, 15, true, false, false, 1.25, 33, S_OK, S_FALSE, false, 0, 0, observation.Times(9, 13, 8));
+      // Unique sentinels must never appear in telemetry. The camera is
+      // supplied without a depth plane and jitter is an explicit zero.
+      bridge::Frame frame{.sequence = 1, .ready_value = 9, .source_qpc = 10, .input_qpc = 3, .submitted_qpc = 12};
+      frame.depth.camera.world_to_clip[15] = 1.;
+      frame.scene.jitter_known = 1;
+      frame.candidate = {.texture = 8321630591874981ull, .key = 8321630591874982ull, .reference = 79,
+                         .width = 960, .height = 540, .format = DXGI_FORMAT_R16G16_SNORM};
+      diagnostics.Record(frame, 13, 14, 15, true, false, false, 1.25, 33, S_OK, S_FALSE, false, 0, 0,
+                         observation.Times(9, 13, 8), {.source_game_reset = true, .source_other_motion = true,
+                             .source_other_depth = true, .motion_loaded = true, .other_depth_loaded = true,
+                             .decoded = true, .depth = true, .hudless = true, .depth_reversed_known = true,
+                             .depth_bottom_up = true, .depth_flipped = false, .source_jitter_declared = true});
       observation.Pending(10, 15);
       observation.Observe(12, 16, 17);
       Check(!observation.value, "superseded fence is not completion evidence");
       diagnostics.Record({.sequence = 2}, 0, 0, 0, false, true, true, -1, 34, DXGI_STATUS_OCCLUDED);
-      diagnostics.Record({.sequence = 3}, 0, 0, 0, false, false, false, std::numeric_limits<double>::quiet_NaN());
+      diagnostics.Record({.sequence = 3, .depth = {.texture = 8321630591874983ull},
+                          .scene = {.motion = 8321630591874984ull, .reference = 2, .camera_known = 1}},
+                         0, 0, 0, false, false, false, std::numeric_limits<double>::quiet_NaN(), 0, S_OK, S_FALSE,
+                         false, 0, 0, {}, {.source_jitter_known = true, .depth_loaded = true,
+                                          .imported = true, .source_jitter_mixed = true,
+                                          .source_coverage = true, .coverage_loaded = true});
       if (source_space.pointer_bits == 64) {
         // Keep one session live across the low-frequency sampling interval.
         std::this_thread::sleep_for(std::chrono::milliseconds(2250));

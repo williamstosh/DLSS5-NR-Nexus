@@ -5,6 +5,6 @@
 
 namespace renodx::addons::dlss5::sr {
 
-enum class Source : uint8_t { NATIVE, FFX, XESS };
+enum class Source : uint8_t { NATIVE, FFX, XESS, TEMPORAL };
 
 }  // namespace renodx::addons::dlss5::sr

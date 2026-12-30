@@ -22,12 +22,19 @@ enum { FXRT_RESET_BEFORE = 1u };
 enum { FXRT_CAP_FLOW = 1u, FXRT_CAP_MODEL_2X = 2u, FXRT_CAP_SELECT = 4u, FXRT_CAP_TIMING = 8u,
        FXRT_CAP_SCRGB = 16u, FXRT_CAP_HDR10_PQ = 32u, FXRT_CAP_PHASES = 64u, FXRT_CAP_BALANCED = 128u,
        FXRT_CAP_PREPARE = 256u, FXRT_CAP_SCENE_CUT = 512u, FXRT_CAP_SKIP_TIMING = 1024u,
-       FXRT_CAP_TYPED_VIEWS = 2048u, FXRT_CAP_NEXUS_HUD_PROTECTION = 4096u };
+       FXRT_CAP_TYPED_VIEWS = 2048u,
+       // Optional SDR output in the input's own BGRA8 format (FXRT_BGRA_OUTPUT).
+       FXRT_CAP_BGRA_OUTPUT = 4096u, FXRT_CAP_CACHED_FLOW = 8192u,
+       // Nexus D3D12 extension; do not consume the next upstream capability bit.
+       FXRT_CAP_NEXUS_HUD_PROTECTION = 1u << 30 };
 // WIDE_MOTION explicitly requests the long-range search even in performance
 // mode. Standard full-resolution flow selects it automatically at six levels.
 enum { FXRT_HALF_FLOW = 1u, FXRT_WIDE_MOTION = 2u, FXRT_PIXEL_ART = 4u, FXRT_TIMING = 8u,
        // Select at most one. Recreate the stream on encoding changes.
-       FXRT_SCRGB = 16u, FXRT_HDR10_PQ = 32u };
+       FXRT_SCRGB = 16u, FXRT_HDR10_PQ = 32u,
+       // Vulkan only. BGRA8 input may keep BGRA8 outputs (views are BGRA8 storage images);
+       // SDR only, requires FXRT_CAP_BGRA_OUTPUT. Default output remains RGBA8.
+       FXRT_BGRA_OUTPUT = 64u };
 
 // Optional V2 phase entry points, FLOW only (no pixel art). Leave the input's
 // multiplier and outputMask zero. Supply count distinct outputs in slots [0,count),
@@ -39,6 +46,16 @@ typedef struct FxRtPhases {
     float times[FX_MAX_OUTPUTS];
 } FxRtPhases;
 
+// Optional split FLOW exports (no MODEL_2X or PIXEL_ART). Estimate takes a
+// new current with zero multiplier/mask and no outputs. WARMUP snapshots only.
+// OK makes one pair available after submission, until reset or the next
+// accepted input. Use unique frame IDs. Compose takes NULL current, matching
+// frameId, zero timestamp and no reset. Supply a nonempty fixed mask or
+// nonempty phases as above. It never advances history. A stale ID is INVALID,
+// no pair is NOT_READY. GPU timings report zero for the omitted stage.
+// D3D12/Vulkan: same queue and record/submitted/cancel/retire rules for each
+// call. Cancel leaves the last submitted pair intact. Vulkan repeats its size
+// and format. The SDK owns both snapshots and the motion field.
 typedef struct FxRtConfig11 {
     uint32_t structSize, algorithm, shaderVariant, weightCount;
     const float* weights; // copied at create, 121 for MODEL_2X, otherwise NULL

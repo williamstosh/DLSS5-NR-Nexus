@@ -30,6 +30,8 @@ class Swap {
   Swap(const Swap&) = delete;
   Swap& operator=(const Swap&) = delete;
 
+  bool Outermost() const noexcept { return previous_ == nullptr; }
+
   static bool Active() noexcept { return current_ && !current_->closed_ && !current_->previous_; }
 
   static bool Prepare(const void* chain, const Target& target) noexcept {

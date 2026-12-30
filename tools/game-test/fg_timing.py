@@ -361,12 +361,23 @@ def etw_int(value):
     return None
 
 
-def read_vfg_trace(path, pid):
+SCENE_TASKS = frozenset(("SceneConsumer", "AmdFlowDx11NrUse", "StandaloneXeFGNrEvaluate",
+                         "StandaloneXeFGNrCopy11", "StandaloneXeFGGuideSource", "StandaloneXeFGGuideAccepted",
+                         "StandaloneFsrGenerate", "SceneLayerDx11Take", "SceneLayerDx12Take", "SceneLayerStagedProbe",
+                         "SceneLayerCounts", "SceneLayerInputPixels", "SceneCameraOwners11", "SceneMotionReading",
+                         "StandaloneXeFGIngressPrepare",
+                         "StandaloneXeFGGuidePixels", "StandaloneXeFGLayerPixels", "SceneSparseTransfer",
+                         "SceneSparsePixels", "SceneSparseSrEvaluate"))
+
+
+def read_vfg_trace(path, pid, *, include_scene=False):
     """Read the VFG and canonical DXGI analytic events from tracerpt -rts XML."""
     events = ET.iterparse(path, events=("start", "end"))
     _, root = next(events)
     tag = "{http://schemas.microsoft.com/win/2004/08/events/event}"
     headers, attempts, work, pacing, application, intake, dxgi = [], [], [], [], [], [], []
+    ordinary = []
+    scene_events = []
     sdk_runs = []
     for action, element in events:
         if action != "end" or element.tag != tag + "Event":
@@ -383,9 +394,12 @@ def read_vfg_trace(path, pid):
         sdk_run = provider == VFG_PROVIDER and task == "StandaloneVfgSdkRun"
         release = provider == VFG_PROVIDER and task == "StandaloneVfgPresentFenceSignal"
         application_present = provider == VFG_PROVIDER and task in ("Dx11ApplicationPresent", "Dx12ApplicationPresent")
+        ordinary_present = include_scene and provider == VFG_PROVIDER and task == "Dx11OrdinaryApplicationPresent"
         intake_event = provider == VFG_PROVIDER and task == "StandaloneVfgIntake"
         native = provider == DXGI_PROVIDER and (event_id in DXGI_START or event_id in DXGI_STOP)
-        if header or event_pid == pid and (vfg or worker or sdk_run or release or application_present or intake_event or native):
+        scene = include_scene and provider == VFG_PROVIDER and task in SCENE_TASKS
+        if header or event_pid == pid and (vfg or worker or sdk_run or release or application_present or ordinary_present
+                                           or intake_event or native or scene):
             fields = {item.get("Name"): item.text for item in element.findall(f"{tag}EventData/{tag}Data")}
             qpc = etw_int(system.find(tag + "TimeCreated").get("RawTime"))
             if qpc is None:
@@ -403,8 +417,12 @@ def read_vfg_trace(path, pid):
                 pacing.append(dict(row, fields=fields))
             elif application_present:
                 application.append(dict(row, task=task, fields=fields))
+            elif ordinary_present:
+                ordinary.append(dict(row, task=task, fields=fields))
             elif intake_event:
                 intake.append(dict(row, fields=fields))
+            elif scene:
+                scene_events.append(dict(row, task=task, fields=fields))
             else:
                 dxgi.append(dict(row, swapchain=etw_int(fields.get("pIDXGISwapChain")),
                                  flags=etw_int(fields.get("Flags")), sync_interval=etw_int(fields.get("SyncInterval")),
@@ -419,10 +437,13 @@ def read_vfg_trace(path, pid):
     losses = {name: etw_int(header.get(name)) for name in ("EventsLost", "BuffersLost")}
     start_time, end_time = (etw_int(header.get(name)) for name in ("StartTime", "EndTime"))
     valid = all(value == 0 for value in losses.values()) and bool(start_time and end_time and start_time < end_time)
+    if ordinary and valid:
+        application.extend(ordinary_dx11_presents(ordinary, dxgi, application))
+        application.sort(key=lambda row: row["qpc"])
     return dict(pid=pid, qpc_frequency=frequency, losses=losses, valid=valid,
                 session=header.get("SessionNameString"), start_filetime=start_time,
                 end_filetime=end_time, attempts=attempts, work=work, pacing=pacing,
-                 application=application, intake=intake, dxgi=dxgi, sdk_runs=sdk_runs)
+                application=application, intake=intake, dxgi=dxgi, sdk_runs=sdk_runs, scene_events=scene_events)
 
 
 def index_dxgi_presents(rows):
@@ -438,6 +459,41 @@ def index_dxgi_presents(rows):
         elif stack:
             stack.pop()["end"] = row
     return {key: ([call["begin"]["qpc"] for call in found], found) for key, found in calls.items()}
+
+
+def ordinary_dx11_presents(events, dxgi, frontends):
+    """Pair a confirmed ordinary application turn with its one accepted native Present."""
+    indexed = index_dxgi_presents(dxgi)
+    wrapped = defaultdict(list)
+    for row in sorted(frontends, key=lambda row: row["qpc"]):
+        wrapped[row["pid"], row["tid"]].append(row["qpc"])
+    matched = {}
+    for row in events:
+        fields = row["fields"]
+        thread = row["pid"], row["tid"]
+        chain, entry, returned = (etw_int(fields.get(k)) for k in ("Frontend", "EntryQpc", "ReturnQpc"))
+        if not all(etw_int(fields.get(k)) for k in ("Window", "Generation", "SourceEpoch", "SourceSequence")):
+            continue
+        if not (all(thread) and chain and entry and returned and entry <= returned <= row["qpc"]):
+            continue
+        # A frontend reports its own source inside the ReShade callback interval.
+        owners = wrapped[thread]
+        if bisect_left(owners, entry) != bisect_right(owners, returned):
+            continue
+        key = (*thread, chain)
+        stamps, calls = indexed.get(key, ((), ()))
+        first = bisect_left(stamps, entry)
+        if bisect_right(stamps, returned) != first + 1:
+            continue
+        begin, end = calls[first]["begin"], calls[first]["end"]
+        if (begin["flags"] is None or begin["flags"] & 1 or not end or end["result"] != 0
+                or not begin["qpc"] <= end["qpc"] <= returned):
+            continue
+        # Duplicate callback records cannot claim the same native call twice.
+        identity = key, first
+        matched[identity] = None if identity in matched else dict(row, fields=dict(
+            fields, Result=str(end["result"]), OwnerEnterQpc=str(begin["qpc"]), OwnerReturnQpc=str(end["qpc"])))
+    return [row for row in matched.values() if row is not None]
 
 
 def read_vfg_display(path, pid):

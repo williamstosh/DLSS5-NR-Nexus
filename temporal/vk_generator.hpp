@@ -16,6 +16,7 @@ struct GeneratorApi {
   CreateGeneratorDx12Fn create = nullptr;
   RecordGeneratorDx12Fn record = nullptr;
   DestroyGeneratorDx12Fn destroy = nullptr;
+  void (*thumbnail)(void*, InteropDevice*, ID3D12GraphicsCommandList*, ID3D12Fence*, uint64_t, VkQueue) noexcept = nullptr;
 };
 
 struct GenerationSlot {
@@ -32,47 +33,16 @@ struct Generated {
   WindowResult status = WindowResult::FAILED;
   int64_t media_middle_due_qpc = 0;
   bool media_identified = false;
+  DepthSource depth_source = DepthSource::UNAVAILABLE;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool native_motion = false;
-  bool native_depth = false;
 #endif
 };
 
-// Read the actual post-effects source, then return its layout to the WSI
-// owner. The consuming DIRECT queue waits on this submission's shared fence.
-inline void ExportPresentedColor(VkCommandBuffer commands, PFN_vkCmdPipelineBarrier barrier,
-    PFN_vkCmdCopyImageToBuffer image_to_buffer, uint32_t queue_family, DXGI_FORMAT format,
-    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, const Source& source, SharedBuffer* input) {
-  const VkImageSubresourceRange subresource{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
-  VkImageMemoryBarrier image{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-      .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-      .oldLayout = source.layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-      .image = source.color, .subresourceRange = subresource};
-  VkBufferMemoryBarrier memory{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-      .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
-      .dstQueueFamilyIndex = queue_family, .buffer = input->buffer, .size = input->bytes};
-  barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-      0, 0, nullptr, 1, &memory, 1, &image);
-  const uint32_t pixel_bytes = (format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u);
-  const VkBufferImageCopy region{.bufferRowLength = footprint.Footprint.RowPitch / pixel_bytes,
-      .bufferImageHeight = source.extent.height, .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
-      .imageExtent = {source.extent.width, source.extent.height, 1}};
-  image_to_buffer(commands, source.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, input->buffer, 1, &region);
-  std::swap(image.oldLayout, image.newLayout);
-  image.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-  image.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-  memory.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  memory.dstAccessMask = 0;
-  std::swap(memory.srcQueueFamilyIndex, memory.dstQueueFamilyIndex);
-  barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-      0, 0, nullptr, 1, &memory, 1, &image);
-}
-
-// Both Vulkan WSI and the DXGI presenter consume motion over the original
-// application raster. An interior view limits the usable depth coverage,
+// Vulkan WSI and the DXGI presenter consume the original application raster,
 // even when video scaling changes the size of the final color.
-inline bool ResolveFsrGuides(const Source& source, const OutputDx12& guides, ID3D12Resource*& depth) noexcept {
+inline bool ResolveFsrGuides(const Source& source, const EstimateReceipt& receipt, ID3D12Resource*& depth) noexcept {
+  const auto& guides = receipt.dx12;
   const auto& extent = source.extent;
   if (!guides.motion_ready || guides.width != extent.width || guides.height != extent.height
       || !fsr_prepare::MatchesRaster(guides.motion, extent.width, extent.height)) return false;
@@ -85,7 +55,10 @@ inline bool ResolveFsrGuides(const Source& source, const OutputDx12& guides, ID3
       || visible.extent.width == 0 || visible.extent.height == 0
       || visible.extent.width > extent.width - x || visible.extent.height > extent.height - y)) return false;
   const bool full_view = default_view || (visible.extent.width == extent.width && visible.extent.height == extent.height);
-  depth = full_view && guides.depth_ready && fsr_prepare::MatchesRaster(guides.depth, extent.width, extent.height)
+  // Native normalization writes every texel. The synthetic plane writes zero
+  // outside the visible region, so only that path needs a whole-raster plane.
+  depth = (full_view || receipt.depth.source == DepthSource::NATIVE) && guides.depth_ready
+          && fsr_prepare::MatchesRaster(guides.depth, extent.width, extent.height)
       ? guides.depth : nullptr;
   return true;
 }
@@ -112,6 +85,9 @@ struct Generator {
       : estimator(owner), api(functions), color_space(space) {
     if (!owner || !api.create || !api.record || !api.destroy || !library) throw std::runtime_error("Vulkan FI ABI missing");
     auto& device = estimator->device;
+    if (estimator->packed_color.image && !PackedColorBlit(device.native, false)) {
+      throw std::runtime_error("Vulkan generated RGB10 to BGR10 transfer unavailable");
+    }
     D3D12_RESOURCE_DESC desc = estimator->color->GetDesc();
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     if (FAILED(device.dx12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -155,25 +131,26 @@ struct Generator {
   }
 
   Generated Record(const Source& source, const EstimateReceipt& guides, uint64_t color_version,
-      float frame_time_ms, bool edited, bool finalized_after_estimate = false) {
+      float frame_time_ms, bool edited, bool finalized_after_estimate = false, VkQueue gui_queue = VK_NULL_HANDLE) {
     pending = {};
     if (!std::isfinite(frame_time_ms) || frame_time_ms <= 0.f) return pending;
-    if (guides.completion_value == 0 || guides.dx12.source_generation != source.source_epoch
-        || guides.dx12.source_sequence != source.source_sequence) return pending;
+    const auto& input_guides = guides.dx12;
+    if (guides.completion_value == 0 || input_guides.source_generation != source.source_epoch
+        || input_guides.source_sequence != source.source_sequence) return pending;
     const auto& extent = estimator->extent;
     ID3D12Resource* depth = nullptr;
     if (source.color == VK_NULL_HANDLE || source.format != estimator->source_format
         || source.extent.width != extent.width || source.extent.height != extent.height
-        || !ResolveFsrGuides(source, guides.dx12, depth)
-        || !fsr_prepare::MatchesRaster(guides.dx12.source_color, extent.width, extent.height)
-        || guides.dx12.source_color->GetDesc().Format != estimator->dx12_format) return pending;
+        || !ResolveFsrGuides(source, guides, depth)
+        || !fsr_prepare::MatchesRaster(input_guides.source_color, extent.width, extent.height)
+        || input_guides.source_color->GetDesc().Format != estimator->dx12_format) return pending;
     const auto value = proposed_value + 1;
     auto& slot = slots[value % RING_SIZE];
     // The output can be copied by the subsequent SDK interpolation submit on
     // this graphics queue. The shared input is only reused after that ordered
     // submit, and the allocator waits for its own D3D12 completion.
     if (slot.value != 0 && output_available->dx12->GetCompletedValue() < slot.value) return pending;
-    if (depth == nullptr && !fallback_depth.Ensure(estimator->device.dx12.Get(), guides.dx12.motion->GetDesc())) return pending;
+    if (depth == nullptr && !fallback_depth.Ensure(estimator->device.dx12.Get(), input_guides.motion->GetDesc())) return pending;
     if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return pending;
     bool commands_closed = false;
     const auto close = [&](int*) {
@@ -183,7 +160,7 @@ struct Generator {
     };
     int lifetime = 0;
     const std::unique_ptr<int, decltype(close)> recording(&lifetime, close);
-    auto* color = guides.dx12.source_color;
+    auto* color = input_guides.source_color;
     auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (edited || finalized_after_estimate) {
       if (slot.edited_input == nullptr) {
@@ -198,7 +175,7 @@ struct Generator {
           .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
       if (estimator->reset(slot.export_commands, 0) != VK_SUCCESS || estimator->begin(slot.export_commands, &begin) != VK_SUCCESS) return pending;
       ExportPresentedColor(slot.export_commands, estimator->barrier, estimator->image_to_buffer,
-          estimator->queue_family, estimator->dx12_format, estimator->source_footprint, source, input);
+          estimator->queue_family, estimator->dx12_format, estimator->source_footprint, source, input, estimator->packed_color);
       if (estimator->end(slot.export_commands) != VK_SUCCESS) return pending;
       const VkD3D12FenceSubmitInfoKHR values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
           .signalSemaphoreValuesCount = 1, .pSignalSemaphoreValues = &value};
@@ -220,11 +197,15 @@ struct Generator {
     if (depth == nullptr) {
       depth = fallback_depth.Record(slot.commands.Get());
     }
+    const auto phase = fsr_prepare::JitterPixels(guides.raster_jitter_uv, input_guides.width, input_guides.height);
+    const auto& camera = scene_feed::GeneratorCamera(guides.generator_camera);
     const WindowFrameDx12 frame{.final_color = color, .color_state = state,
-        .motion = guides.dx12.motion, .depth = depth,
+        .motion = input_guides.motion, .depth = depth,
         .source_epoch = source.source_epoch, .source_sequence = source.source_sequence, .color_version = color_version,
         .source_time_ns = source.observed_ns, .frame_time_ms = frame_time_ms,
-        .motion_scale_x = static_cast<float>(guides.dx12.width), .motion_scale_y = static_cast<float>(guides.dx12.height),
+        .motion_scale_x = static_cast<float>(input_guides.width), .motion_scale_y = static_cast<float>(input_guides.height),
+        .vertical_fov = camera.vertical_fov > 0.f ? camera.vertical_fov : WindowFrameDx12{}.vertical_fov,
+        .jitter_x = phase[0], .jitter_y = phase[1],
         .minimum_luminance = source.minimum_luminance, .maximum_luminance = source.maximum_luminance,
         .color_space = color_space, .discontinuity = source.reset, .nr_edited = edited,
         .media = {.identified = source.media_identified, .base_due_qpc = source.media_base_due_qpc, .clock = source.media_clock}};
@@ -251,11 +232,27 @@ struct Generator {
       slot.commands->ResourceBarrier(1, &transition);
       output->Transition(slot.commands.Get(), D3D12_RESOURCE_STATE_COMMON);
     }
+    FgGuideTicketDx12 layer_view;
+    if ((result == WindowResult::READY || result == WindowResult::WARMING)
+        && FgGuideTicketDx12::Wanted()) {
+      layer_view.Record({.commands = slot.commands.Get(), .motion = frame.motion, .depth = frame.depth,
+          .color = frame.final_color, .color_state = frame.color_state, .fence = output_available->dx12.Get(),
+          .context = reinterpret_cast<uintptr_t>(this), .epoch = source.source_epoch, .sequence = source.source_sequence,
+          .width = input_guides.width, .height = input_guides.height, .output_width = extent.width, .output_height = extent.height,
+          .scale_x = frame.motion_scale_x, .scale_y = frame.motion_scale_y, .jitter_x = frame.jitter_x,
+          .jitter_y = frame.jitter_y, .color_space = frame.color_space, .inverted_depth = frame.inverted_depth,
+          .reset = request.reset, .fixed_depth = depth != guides.dx12.depth || guides.depth.source == DepthSource::FIXED_PLANE});
+      if (api.thumbnail && layer_view.cookie) {
+        api.thumbnail(layer_view.cookie, &estimator->device, slot.commands.Get(), output_available->dx12.Get(), value,
+            gui_queue ? gui_queue : estimator->graphics_queue);
+      }
+    }
     if (FAILED(slot.commands->Close())) return pending;
     commands_closed = true;
     if (result == WindowResult::READY || result == WindowResult::WARMING) {
       ID3D12CommandList* submitted[]{slot.commands.Get()};
       estimator->queue->ExecuteCommandLists(1, submitted);
+      layer_view.Submitted(value);
       ++sequence;
       previous_edited = edited;
       if (synthetic_depth) {
@@ -263,12 +260,13 @@ struct Generator {
       }
     }
     if (FAILED(estimator->queue->Signal(output_available->dx12.Get(), value))) return pending;
+    layer_view.Accept();
     proposed_value = slot.value = value;
     pending = {.backend_sequence = sequence, .ready_value = value, .status = result,
-        .media_middle_due_qpc = source.media_middle_due_qpc, .media_identified = source.media_identified
+        .media_middle_due_qpc = source.media_middle_due_qpc, .media_identified = source.media_identified,
+        .depth_source = (frame.depth == guides.dx12.depth ? guides.depth.source : DepthSource::FIXED_PLANE),
 #if defined(NR_NEXUS_DEV_CONTROL)
-        , .native_motion = guides.native_motion && frame.motion == guides.dx12.motion,
-        .native_depth = frame.depth != nullptr && guides.depth.source == DepthSource::NATIVE && frame.depth == guides.dx12.depth
+        .native_motion = guides.native_motion && frame.motion == guides.dx12.motion,
 #endif
     };
     return pending;
@@ -306,7 +304,17 @@ struct Generator {
     const VkBufferImageCopy region{.bufferRowLength = estimator.source_footprint.Footprint.RowPitch / bytes,
         .bufferImageHeight = estimator.extent.height, .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
         .imageExtent = {estimator.extent.width, estimator.extent.height, 1}};
-    estimator.buffer_to_image(commands, self->output->buffer, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    // The SDK records interpolation on the game queue (no async workloads).
+    // Its transfer barriers order reuse with both source exports.
+    const auto& packed = estimator.packed_color;
+    if (packed.image) {
+      packed.Transition(commands, estimator.barrier, false);
+      estimator.buffer_to_image(commands, self->output->buffer, packed.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+      packed.Transition(commands, estimator.barrier, true);
+      BlitPackedColor(packed.blit, commands, packed.image, destination, estimator.extent);
+    } else {
+      estimator.buffer_to_image(commands, self->output->buffer, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    }
     std::swap(image.oldLayout, image.newLayout);
     image.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     image.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;

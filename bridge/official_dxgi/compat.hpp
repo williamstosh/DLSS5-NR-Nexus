@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -393,6 +394,14 @@ inline void Retire(Chain* chain) noexcept {
 }
 
 inline bool Attach(HMODULE module, Chain* chain, Proxy* native, HWND window, const Creation& request, bool resize) noexcept {
+  // EOS reads the method addresses from its throwaway chain and uses them
+  // after releasing the last device. The add-on can already be unloaded then.
+  // Leave that probe on the host table. Real hidden outputs still need the
+  // fullscreen and metadata methods before their first Present.
+  wchar_t window_class[64]{};
+  if (!resize && GetClassNameW(window, window_class, static_cast<int>(std::size(window_class)))
+      && std::wstring_view(window_class) == L"EOSOVHDummyWindowClass") return false;
+
   const auto* scope = Invocation::current;
   if (resize && (!scope || scope->kind != Call::REINITIALIZE || scope->entry->chain != chain
                  || scope->entry->window != window || scope->entry->live.load())) return false;

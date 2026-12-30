@@ -207,7 +207,7 @@ inline std::shared_ptr<DlaaRuntime> AcquireSuperSampling(VkDevice device, VkQueu
 
 inline std::shared_ptr<DlaaRuntime> AcquireNativeDlaa(VkDevice device, VkQueue game_queue,
                                                      DlaaStatus* status) noexcept {
-  if (native_dlaa_enabled.load(std::memory_order_relaxed) == 0) {
+  if (!EffectiveNativeDlaaEnabled()) {
     if (status != nullptr) *status = {.result = DlaaResult::UNSUPPORTED, .reason = "vulkan_dlaa_not_requested"};
     return nullptr;
   }

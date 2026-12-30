@@ -14,6 +14,7 @@
 #include <temporal/standalone_xefg_camera.hpp>
 #include <temporal/standalone_source_frame.hpp>
 #include <temporal_guides.hpp>
+#include <scene_feed.hpp>
 #include <temporal_media.hpp>
 
 #include "standalone_xefg_camera_boundary_cases.hpp"
@@ -318,6 +319,192 @@ int main() {
       .time = {.ticks = 0, .numerator = 1, .denominator = 1000},
       .region = {.width = 1920, .height = 1080}};
   temporal::Sequence sequence;
+  {
+    namespace feed = renodx::addons::dlss5::scene_feed;
+    using feed::Source;
+    const feed::Evidence complete{.motion = true, .depth = true, .jitter = true, .exact_view = true};
+    feed::Demand guided{.nr = true, .fg = true, .allow_estimation = true};
+    const auto idle = feed::Resolve(first, {.allow_estimation = true}, {});
+    check(!idle.estimate_motion && !idle.native_depth && !idle.nr_usable, "color-only FG has no guide work");
+    check(!idle.demand.WantsGameMotion() && idle.availability == feed::Availability::UNKNOWN
+              && feed::Resolve(first, guided, {}).availability == feed::Availability::INSUFFICIENT,
+          "a reader waiting for input is distinct from no observation");
+    auto plan = feed::Resolve(first, guided, complete);
+    check(plan.native_motion && plan.native_depth && !plan.estimate_motion && plan.reliable_pair,
+          "matched native guides suppress redundant flow");
+    auto forced = guided;
+    forced.prefer_estimated_motion = true;
+    plan = feed::Resolve(first, forced, complete);
+    check(!plan.native_motion && plan.native_depth && plan.estimate_motion && plan.forced_flow,
+          "a flow comparison is local to motion and retains real depth");
+    auto nr_only = forced;
+    nr_only.fg = false;
+    plan = feed::Resolve(first, nr_only, complete);
+    check(!plan.native_motion && plan.estimate_motion && plan.nr_usable && plan.forced_flow,
+          "the same motion override applies with or without FG");
+    nr_only.allow_estimation = false;
+    plan = feed::Resolve(first, nr_only, complete);
+    check(plan.native_motion && !plan.estimate_motion && !plan.forced_flow,
+          "disabling estimation retains the saved preference without suppressing game data");
+    plan = feed::Resolve(first, forced, {.depth = true, .depth_source = Source::DISCOVERED});
+    check(plan.nr_usable && plan.estimate_motion && plan.native_depth && !plan.reliable_pair,
+          "discovered depth is retained for NR and FG when motion needs estimation");
+    plan = feed::Resolve(first, {.sr = true, .allow_estimation = true},
+                         {.depth = true, .depth_source = Source::DISCOVERED});
+    check(plan.native_depth && !plan.estimate_motion, "Present flow is too late for an in-game temporal pass");
+    plan = feed::Resolve(first, {.nr = true, .sr = true, .allow_estimation = true},
+                         {.depth = true, .depth_source = Source::DISCOVERED});
+    check(plan.native_depth && plan.estimate_motion, "Present NR can still request missing motion independently");
+    plan = feed::Resolve(first, {.sr = true, .allow_estimation = true, .sr_at_present = true}, complete);
+    check(plan.native_motion && plan.native_depth && !plan.estimate_motion, "Present SR uses the available game pair");
+    plan = feed::Resolve(first, {.sr = true, .sr_at_present = true}, complete);
+    check(plan.native_motion && plan.native_depth && !plan.estimate_motion, "SDK inputs do not require an estimator");
+    plan = feed::Resolve(first, {.sr = true, .allow_estimation = true, .sr_at_present = true},
+                         {.depth = true, .depth_source = Source::DISCOVERED});
+    check(!plan.native_motion && plan.native_depth && plan.estimate_motion, "Present SR estimates only missing M");
+    plan = feed::Resolve(first, {.sr = true, .allow_estimation = true, .prefer_estimated_motion = true, .sr_at_present = true},
+                         complete);
+    check(!plan.native_motion && plan.native_depth && plan.estimate_motion && plan.forced_flow,
+          "an explicit DEV comparison keeps real D");
+    plan = feed::Resolve(first, {.sr = true, .fg = true, .allow_estimation = true, .sr_at_present = true}, complete);
+    check(plan.native_motion && !plan.estimate_motion, "Present SR and FG share native motion");
+    auto untrusted = complete;
+    untrusted.exact_view = false;
+    check(!feed::Resolve(first, guided, untrusted).reliable_pair, "a compatible intermediate is not an FG recommendation");
+    untrusted = complete;
+    untrusted.motion_source = Source::RECONSTRUCTED;
+    plan = feed::Resolve(first, guided, untrusted);
+    check(plan.reconstructed_motion && !plan.estimate_motion && !plan.native_motion && !plan.reliable_pair,
+          "reconstruction supplies optional guides without a fake native pair");
+    auto reset_consumer = first;
+    reset_consumer.discontinuity = true;
+    plan = feed::Resolve(reset_consumer, guided, untrusted);
+    check(plan.reconstructed_motion && plan.native_depth && !plan.estimate_motion && !plan.reliable_pair,
+          "resetting a consumer does not replace a current producer's reconstruction with flow");
+    plan = feed::Resolve(first, {.nr = true}, untrusted);
+    check(plan.nr_usable && plan.reconstructed_motion && !plan.reliable_pair,
+          "valid reconstruction can supply NR without becoming native FG evidence");
+    plan = feed::Resolve(first, {.nr = true, .allow_estimation = true, .prefer_estimated_motion = true}, untrusted);
+    check(!plan.reconstructed_motion && plan.estimate_motion && plan.native_depth, "flow override retains discovered depth");
+    auto sample = first;
+    for (auto content : {temporal::Content::GENERATED, temporal::Content::REPEATED, temporal::Content::MEDIA}) {
+      sample.content = content;
+      plan = feed::Resolve(sample, guided, complete);
+      const auto expected = content == temporal::Content::MEDIA ? feed::Availability::ABSENT : feed::Availability::UNKNOWN;
+      check(!plan.native_motion && !plan.native_depth && !plan.reliable_pair && plan.availability == expected
+                && plan.estimate_motion == (content == temporal::Content::MEDIA),
+            "generated, repeated and media frames never borrow game guides");
+    }
+    sample = first;
+    guided.sr = true;
+    feed::Observe(first, 1, feed::Resolve(first, guided, {}), 1234);
+    feed::Refine(first.output, 1, 1, {.motion = true, .jitter = true, .exact_view = true});
+    feed::Refine(first.output, 1, 1, {.depth = true, .jitter = true, .exact_view = true});
+    check(!feed::Read(first.output).plan.reliable_pair, "two separate readers cannot establish one verified pair");
+    auto discovered = complete;
+    discovered.depth_source = Source::DISCOVERED;
+    discovered.motion_source = Source::DISCOVERED;
+    feed::Refine(first.output, 1, 1, discovered);
+    check(feed::Read(first.output).plan.reliable_pair, "an intact verified pair outranks two unrelated fragments");
+    feed::Refine(first.output, 1, 1, complete);
+    feed::Refine(first.output, 1, 1, discovered);
+    check(feed::Read(first.output).plan.evidence.motion_source == Source::GAME
+              && feed::Read(first.output).plan.evidence.depth_source == Source::GAME,
+          "a verified game pair supersedes a discovered pair without mixing readers");
+    feed::Record(first.output, 1, 1, feed::Consumer::NR, Source::GAME, Source::GAME);
+    feed::Record(first.output, 2, 1, feed::Consumer::NR, Source::AMD, Source::PLANE);
+    feed::Record(first.output, 1, 2, feed::Consumer::FG, Source::AMD, Source::PLANE);
+    auto read = feed::Read(first.output);
+    check(read.consumers[0].motion == Source::GAME && read.consumers[0].count == 1 && !read.consumers[2].count
+              && feed::HasReliableNativePair(first.output, 1235) && !feed::HasReliableNativePair(first.output, 300'000'000),
+          "observed input is not a receipt and recommendations expire");
+    sample.source.sequence = 2;
+    feed::Observe(sample, 1, feed::Resolve(sample, guided, {}), 1240);
+    feed::Refine(first.output, 1, 1, complete);
+    feed::Refine(first.output, 2, 2, complete);
+    feed::Observe(first, 1, feed::Resolve(first, guided, complete), 1242);
+    check(feed::Read(first.output).plan.availability == feed::Availability::LOST
+              && !feed::HasReliableNativePair(first.output, 1243), "loss drops the suggestion and late evidence cannot revive it");
+    sample.source.sequence = 3;
+    feed::Observe(sample, 1, feed::Resolve(sample, guided, complete), 1250);
+    check(feed::HasReliableNativePair(first.output, 1250), "current native inputs recover independently of the selected algorithm");
+    feed::Record(first.output, 1, 2, feed::Consumer::GAME_TAA, Source::NONE, Source::NONE);
+    check(feed::Read(first.output).LatestGameTaa(), "a delayed game TAA receipt belongs to its own base");
+    feed::Record(first.output, 1, 3, feed::Consumer::SR, Source::RECONSTRUCTED, Source::DISCOVERED);
+    feed::Record(first.output, 1, 1, feed::Consumer::SR, Source::GAME, Source::GAME);
+    read = feed::Read(first.output);
+    check(!read.LatestGameTaa() && read.consumers[1].sequence == 3 && read.consumers[1].count == 1,
+          "an older writer cannot replace or double count a current SR receipt");
+    sample.source.sequence = 4;
+    sample.discontinuity = true;
+    feed::Observe(sample, 1, feed::Resolve(sample, guided, complete), 1251);
+    feed::Record(first.output, 1, 3, feed::Consumer::SR, Source::RECONSTRUCTED, Source::DISCOVERED);
+    check(!feed::Read(first.output).consumers[1].count && !feed::Read(first.output).LatestGameTaa(),
+          "a cut retires delayed writers even without a swapchain change");
+    sample.discontinuity = false;
+    for (uint64_t n = 5; n <= 13; ++n) {
+      sample.source.sequence = n;
+      feed::Observe(sample, 1, feed::Resolve(sample, guided, complete), 1251 + n);
+    }
+    feed::Record(first.output, 1, 5, feed::Consumer::SR, Source::RECONSTRUCTED, Source::DISCOVERED);
+    check(!feed::Read(first.output).consumers[1].count, "reused base slots reject old receipts");
+    feed::Record(first.output, 1, 13, feed::Consumer::NR, Source::GAME, Source::GAME);
+    check(feed::AvailabilityAt(feed::Read(first.output), 1263) == feed::Availability::UNKNOWN
+              && feed::AvailabilityAt(feed::Read(first.output), 1264 + feed::MAX_AGE_NS) == feed::Availability::VALID
+              && feed::AvailabilityAt(feed::Read(first.output), 1265 + feed::MAX_AGE_NS) == feed::Availability::LOST,
+          "recommendations track clock rollback and temporary loss without rewriting a plan");
+    sample.source.sequence = 14;
+    feed::Observe(sample, 1, feed::Resolve(sample, guided, complete), 1265 + feed::MAX_AGE_NS);
+    feed::Record(first.output, 1, 13, feed::Consumer::SR, Source::GAME, Source::GAME);
+    feed::Record(first.output, 1, 13, feed::Consumer::GAME_TAA, Source::NONE, Source::NONE);
+    read = feed::Read(first.output);
+    check(!read.Recent(feed::Consumer::NR, read.observed_ns) && !read.Recent(feed::Consumer::SR, read.observed_ns)
+              && !read.Recent(feed::Consumer::GAME_TAA, read.observed_ns),
+          "a newly observed base does not refresh deliveries recorded before or during a pause");
+    const auto observe_next = [&](feed::Demand next) {
+      ++sample.source.sequence;
+      feed::Observe(sample, 1, feed::Resolve(sample, next, complete), 1265 + feed::MAX_AGE_NS + sample.source.sequence);
+      return feed::Read(first.output);
+    };
+    feed::Record(first.output, 1, 14, feed::Consumer::NR, Source::GAME, Source::GAME);
+    feed::Record(first.output, 1, 14, feed::Consumer::SR, Source::RECONSTRUCTED, Source::DISCOVERED);
+    read = observe_next({.nr = true, .fg = true});
+    check(read.Recent(feed::Consumer::NR, read.observed_ns) && !read.Recent(feed::Consumer::SR, read.observed_ns),
+          "a disabled reader retires without hiding another reader on the same output");
+    feed::Record(first.output, 1, 14, feed::Consumer::GAME_TAA, Source::NONE, Source::NONE);
+    read = observe_next(guided);
+    check(!read.Recent(feed::Consumer::SR, read.observed_ns) && !read.Recent(feed::Consumer::GAME_TAA, read.observed_ns)
+              && read.consumers[1].count == 2,
+          "re-enabling SR preserves history without showing late or previous deliveries");
+    feed::Record(first.output, 1, 16, feed::Consumer::SR, Source::RECONSTRUCTED, Source::DISCOVERED,
+                 {1280, 720, 1920, 1080});
+    read = feed::Read(first.output);
+    check(read.sr_size.Valid() && !read.sr_size.NativeSize() && read.sr_size.render_width == 1280,
+          "an in-game writer provides its own measured input and output");
+    guided.sr_at_present = true;
+    read = observe_next(guided);
+    check(!read.Recent(feed::Consumer::SR, read.observed_ns), "Present cannot claim an earlier in-game SR delivery");
+    feed::Record(first.output, 1, 17, feed::Consumer::SR, Source::NVOF, Source::PLANE);
+    read = feed::Read(first.output);
+    check(read.Recent(feed::Consumer::SR, read.observed_ns) && read.consumers[1].motion == Source::NVOF
+              && read.sr_size.NativeSize() && read.sr_size.render_width == sample.region.width,
+          "Present becomes current after its own delivery");
+    feed::Forget(first.output);
+    check(!feed::HasReliableNativePair(first.output, 1265), "retiring a window retires all suggestions");
+    renodx::addons::dlss5::temporal_backend::FrameDx12 frame{};
+    auto* image = reinterpret_cast<ID3D12Resource*>(uintptr_t{1});
+    const feed::Mapping crop{.view = {.x = 32, .y = 4, .width = 960, .height = 540}, .width = 1024, .height = 544};
+    check(crop.BindMotion(&frame, image, -960.f, 540.f, false) && frame.motion_to_uv_x == -1.f
+              && frame.motion_view_offset_x == .03125f && crop.BindDepth(&frame, image, true) && frame.native_depth_inverted,
+          "valid pool subregion and units are independent of the output size");
+    frame = {};
+    check(!crop.BindMotion(&frame, image, 1.f, 1.f, true)
+              && !crop.BindMotion(&frame, image, std::numeric_limits<float>::infinity(), 1.f, false)
+              && !feed::Mapping{.view = {.x = UINT32_MAX, .width = 8, .height = 8}, .width = 32, .height = 32}
+                      .BindDepth(&frame, image, false)
+              && frame.native_motion == nullptr && frame.native_depth == nullptr,
+          "missing jitter, invalid scales and overflowing rectangles leave no partial binding");
+  }
   check(sequence.Observe(first) == temporal::Observation::NEW_FRAME && !sequence.pair.continuous, "zero timestamp is valid, first frame has no history");
   auto repeated = first;
   repeated.source.pass_begin = 2;
@@ -336,21 +523,41 @@ int main() {
   check(slot && std::abs(slot->display_seconds - .06L) < 1e-8L, "content time maps into bounded delayed output clock");
   check(!temporal::Interpolate(sequence.pair, .5f, 0.L, .04L, .04L), "missed intermediate is not replayed late");
   check(!temporal::Interpolate(sequence.pair, .5f, .04L, .04L, .07L), "late computation does not displace timely base frame");
-  temporal::Signals native, estimated;
-  estimated.motion = {.origin = temporal::Origin::ESTIMATED, .frame = second, .region = second.region, .ready = true};
-  native.depth = {.origin = temporal::Origin::NATIVE, .frame = second, .region = second.region, .ready = true};
-  auto selected = temporal::Select(second, native, estimated, temporal::Policy::ALLOW_ESTIMATED);
-  check(selected.motion == temporal::Origin::ESTIMATED && selected.depth == temporal::Origin::NATIVE && selected.usable, "estimate only missing motion, preserve true depth");
-  check(!temporal::Select(second, native, estimated, temporal::Policy::REQUIRE_NATIVE).usable, "estimated input does not relax Required");
-  selected = temporal::Select(second, native, estimated, temporal::Policy::NEUTRAL_ONLY);
-  check(selected.motion == temporal::Origin::NEUTRAL && selected.depth == temporal::Origin::NEUTRAL, "Never preserves neutral NR intent");
-  auto demand = temporal::Missing(second, native, {.nr_policy = temporal::Policy::NEUTRAL_ONLY, .nr = true, .fg = true});
-  check(demand.motion == temporal::Origin::ESTIMATED && demand.depth == temporal::Origin::UNKNOWN, "FG independently requests missing motion under NR Never");
-  demand = temporal::Missing(second, native, {.nr = true, .fg = false});
-  check(demand.motion == temporal::Origin::ESTIMATED && demand.usable, "turning FG off retains NR estimator demand");
-  check(!temporal::Missing(second, native, {}).usable, "no consumers means no estimator work");
-  estimated.motion.frame = first;
-  check(temporal::Select(second, native, estimated, temporal::Policy::ALLOW_ESTIMATED).motion == temporal::Origin::NEUTRAL, "an old-frame field cannot be relabelled current");
+  {
+    namespace feed = renodx::addons::dlss5::scene_feed;
+    using feed::Consumer;
+    using feed::Source;
+    temporal::Signal estimate{.origin = temporal::Origin::ESTIMATED, .frame = second, .region = second.region, .ready = true};
+    const auto estimate_source = [&] { return temporal::Current(estimate, second) ? Source::NVOF : Source::NONE; };
+    for (auto consumer : {Consumer::NR, Consumer::SR, Consumer::FG}) {
+      const auto mixed = feed::Select(consumer, estimate_source(), Source::GAME);
+      check(mixed.usable && mixed.motion == Source::NVOF && mixed.depth == Source::GAME,
+            "the same valid mixed inputs can supply each guided consumer");
+      const auto automatic = feed::Select(consumer, Source::DISCOVERED, Source::GAME);
+      check(automatic.usable && automatic.motion == Source::DISCOVERED && automatic.depth == Source::GAME,
+            "identified motion and supplied game depth retain distinct provenance");
+      const auto forced = feed::Select(consumer, Source::GAME, Source::DISCOVERED, true);
+      check(forced.motion == (consumer == Consumer::NR ? Source::NEUTRAL : Source::NONE)
+                && forced.depth == Source::DISCOVERED && forced.usable == (consumer == Consumer::NR),
+            "a motion override cannot turn a missing estimate into native motion");
+      const auto partial = feed::Select(consumer, Source::RECONSTRUCTED, Source::NONE);
+      check(partial.motion == Source::RECONSTRUCTED && partial.usable == (consumer == Consumer::NR)
+                && partial.depth == (consumer == Consumer::NR ? Source::PLANE : Source::NONE),
+            "only NR may fill missing depth without an explicit consumer plane");
+    }
+    const feed::Evidence depth{.depth = true, .depth_source = Source::DISCOVERED};
+    auto plan = feed::Resolve(second, {.nr = true, .sr = true, .fg = true, .allow_estimation = true}, depth);
+    check(plan.estimate_motion && plan.native_depth && plan.nr_usable,
+          "one estimate and discovered depth serve concurrent readers");
+    plan = feed::Resolve(second, {.nr = true, .sr = true, .allow_estimation = true, .sr_at_present = true},
+                         {.motion = true, .depth = true});
+    check(!plan.estimate_motion && plan.native_depth && plan.native_motion, "Present SR and NR share game motion");
+    plan = feed::Resolve(second, {.nr = true, .allow_estimation = true}, depth);
+    check(plan.estimate_motion && plan.nr_usable, "turning FG off retains NR estimator demand");
+    estimate.frame = first;
+    check(feed::Select(Consumer::NR, estimate_source(), Source::NONE).motion == Source::NEUTRAL,
+          "an old-frame field cannot be relabelled current");
+  }
   const auto scaled = temporal::ScaleMotion({.x = -4.f, .y = 3.f}, 960, 540, 1920, 2160);
   check(scaled.x == -8.f && scaled.y == 12.f, "motion grid displacement scales once independently on each axis");
   const auto nearest = temporal::DeviceDepth(1.f, {}), farthest = temporal::DeviceDepth(0.f, {});

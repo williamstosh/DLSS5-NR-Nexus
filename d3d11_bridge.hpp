@@ -302,6 +302,8 @@ struct BridgeSurfaceSet {
   ID3D12Resource* output12 = nullptr;
   ID3D11Texture2D* motion11 = nullptr;
   ID3D12Resource* motion12 = nullptr;
+  ID3D11Texture2D* coverage11 = nullptr;
+  ID3D12Resource* coverage12 = nullptr;
   ID3D11Texture2D* motion_stage = nullptr;
   ID3D11ShaderResourceView* motion_srv = nullptr;
   ID3D11UnorderedAccessView* motion_uav = nullptr;
@@ -328,6 +330,39 @@ struct BridgeRetired {
 };
 inline std::vector<BridgeRetired> bridge_retired;
 inline uint64_t bridge_sets_built = 0;
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+// One entry per Bridge recording that reached NR creation. Normal inline
+// evaluation stops at the first missing model to mature it on a later frame.
+struct BridgeNrHistory {
+  std::array<BridgeNrCreate, 12> recent{};
+  uint64_t count = 0;
+};
+inline BridgeNrHistory bridge_nr_history;  // runtime_mutex
+
+struct BridgeNrRecordingProbe {
+  BridgeNrProbe probe;
+  const bool& issued;
+  const uint64_t sets = bridge_sets_built;
+  const uint64_t worksets = worksets_created;
+  const uint64_t recycled = worksets_recycled;
+  const uint64_t waits = bridge_completion_waits;
+  const uint64_t wait_ns = bridge_completion_wait_ns;
+
+  ~BridgeNrRecordingProbe() {
+    auto& sample = probe.sample;
+    if (!sample.started_ns) return;
+    sample.new_surfaces = sets != bridge_sets_built;
+    sample.new_workset = worksets != worksets_created;
+    sample.recycled_workset = recycled != worksets_recycled;
+    sample.issued = issued;
+    sample.waited = waits != bridge_completion_waits;
+    sample.wait_ns = bridge_completion_wait_ns - wait_ns;
+    auto& history = bridge_nr_history;
+    history.recent[history.count++ % history.recent.size()] = sample;
+  }
+};
+#endif
 
 // ---------------------------------------------------------------------------
 // Route decision (DX11Source)
@@ -429,6 +464,7 @@ inline void RetireBridgeSet(BridgeSurfaceSet&& set) {
   ReleaseCom(set.color11);
   ReleaseCom(set.output11);
   ReleaseCom(set.motion11);
+  ReleaseCom(set.coverage11);
   ReleaseCom(set.motion_stage);
   ReleaseCom(set.motion_srv);
   ReleaseCom(set.motion_uav);
@@ -441,7 +477,7 @@ inline void RetireBridgeSet(BridgeSurfaceSet&& set) {
   retired.temporal = std::move(set.temporal);
   retired.value = set.last_value;
   for (ID3D12Resource* resource :
-       {set.color12, set.output12, set.motion12, set.depth12, set.exposure12}) {
+       {set.color12, set.output12, set.motion12, set.coverage12, set.depth12, set.exposure12}) {
     if (resource != nullptr) retired.resources.push_back(resource);
   }
   if (!retired.resources.empty() || retired.temporal != nullptr) bridge_retired.push_back(std::move(retired));
@@ -474,35 +510,8 @@ inline HRESULT CreateSharedTwin(const D3D11_TEXTURE2D_DESC& source,
                                 DXGI_FORMAT format, UINT bind,
                                 ID3D11Texture2D** twin11,
                                 ID3D12Resource** twin12) {
-  D3D11_FEATURE_DATA_FORMAT_SUPPORT2 support{.InFormat = format};
-  if (SUCCEEDED(bridge.device11->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &support, sizeof(support)))
-      && (support.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_SHAREABLE) == 0) return DXGI_ERROR_UNSUPPORTED;
-  D3D11_TEXTURE2D_DESC desc = {};
-  desc.Width = source.Width;
-  desc.Height = source.Height;
-  desc.MipLevels = 1;
-  desc.ArraySize = 1;
-  desc.Format = format;
-  desc.SampleDesc.Count = 1;
-  desc.Usage = D3D11_USAGE_DEFAULT;
-  desc.BindFlags = bind;
-  desc.MiscFlags =
-      D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
-  HRESULT hr = bridge.device11->CreateTexture2D(&desc, nullptr, twin11);
-  if (FAILED(hr) || *twin11 == nullptr) return FAILED(hr) ? hr : E_FAIL;
-  IDXGIResource1* dxgi = nullptr;
-  HANDLE shared = nullptr;
-  hr = (*twin11)->QueryInterface(IID_PPV_ARGS(&dxgi));
-  if (SUCCEEDED(hr)) {
-    hr = dxgi->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &shared);
-  }
-  ReleaseCom(dxgi);
-  if (SUCCEEDED(hr)) hr = bridge.device12->OpenSharedHandle(shared, IID_PPV_ARGS(twin12));
-  if (shared != nullptr) CloseHandle(shared);
-  if (SUCCEEDED(hr) && *twin12 != nullptr) return S_OK;
-  ReleaseCom(*twin11);
-  ReleaseCom(*twin12);
-  return FAILED(hr) ? hr : E_FAIL;
+  return renodx::addons::dlss5::bridge::CreateSharedDx11Twin(bridge.device11, bridge.device12,
+      source.Width, source.Height, format, bind, twin11, twin12);
 }
 
 // A desc-only D3D12 stand-in for a D3D11 surface the pipeline reads the
@@ -636,6 +645,9 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
   const D3D11_TEXTURE2D_DESC& output = descs[key(ResourceKey::kOutput)];
   const D3D11_TEXTURE2D_DESC& motion = descs[key(ResourceKey::kMotionVectors)];
   const D3D11_TEXTURE2D_DESC& depth = descs[key(ResourceKey::kDepth)];
+  // Only a confirmed inline SR call can omit D. Its NR model binds a private
+  // plane, so this layout has no depth twin to copy, convert or transition.
+  const bool has_depth = textures[key(ResourceKey::kDepth)] != nullptr;
   const char* failure = nullptr;
   std::string identities;
   // LIFE-11: E_INVALIDARG and DXGI_ERROR_UNSUPPORTED are the runtime saying
@@ -659,6 +671,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
   for (const ResourceKey copied :
        {pre ? ResourceKey::kColor : ResourceKey::kOutput,
         ResourceKey::kMotionVectors, ResourceKey::kDepth}) {
+    if (copied == ResourceKey::kDepth && !has_depth) continue;
     ID3D11Device* owner = nullptr;
     textures[key(copied)]->GetDevice(&owner);
     if (failure == nullptr
@@ -682,7 +695,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
     }
     ReleaseCom(owner);
   }
-  if (failure == nullptr && (motion.SampleDesc.Count != 1 || depth.SampleDesc.Count != 1)) {
+  if (failure == nullptr && (motion.SampleDesc.Count != 1 || (has_depth && depth.SampleDesc.Count != 1))) {
     failure = "multisampled motion vectors or depth cannot be copied into a"
               " single-sample twin";
   }
@@ -802,7 +815,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
                    set.depth11, &uav, &set.depth_uav))) {
       failure = "the depth conversion surfaces could not be created";
     }
-  } else if (failure == nullptr) {
+  } else if (failure == nullptr && has_depth) {
     bool made = false;
     for (UINT bind : kGuideBinds) {
       if ((made = created(CreateSharedTwin(depth, depth.Format, bind,
@@ -900,8 +913,8 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
                  : "output " + DescribeSurface(output))
           + ", motion " + DescribeSurface(motion)
           + (set.motion_convert ? " (expanded to RGBA32_FLOAT)" : " (copied)") + ", depth "
-          + DescribeSurface(depth)
-          + (set.depth_convert ? " (converted to R32_FLOAT)" : " (copied)")
+          + (has_depth ? DescribeSurface(depth) + (set.depth_convert ? " (converted to R32_FLOAT)" : " (copied)")
+                       : "absent")
           + exposure_note
           + ", " + std::to_string((set.bytes + (1u << 20) - 1) >> 20)
           + " MiB shared, mode="
@@ -1162,6 +1175,7 @@ inline void ObserveBridgeOutputCopy(ID3D11DeviceContext* context, ID3D11Resource
     if (source_box != nullptr && (source_box->left != 0 || source_box->top != 0 || source_box->front != 0
         || source_box->right != src.Width || source_box->bottom != src.Height || source_box->back != 1)) return;
     output_framerate::BindSourceOutput(*matched, output);
+    sr::scene_dx11::ObserveUpstream(context, sr::Source::NATIVE, destination);
   });
 }
 
@@ -1693,6 +1707,20 @@ inline ID3D12GraphicsCommandList* BeginBridgeGuidePrefix(BridgeSlot* slot) {
   return slot->guide_list.Get();
 }
 
+inline std::optional<temporal_backend::SceneMotionDx12> SceneCoverageCameraDx11(
+    const scene_feed::dx11::ue4::Fields& fields) {
+  temporal_backend::SceneMotionDx12 camera;
+  if (fields.camera_known && ::scene_feed::live_policy::UnrealCamera(fields.clip_to_previous.data(), camera.camera)) {
+    return camera;
+  }
+  return std::nullopt;
+}
+
+inline temporal_backend::client::GuideSubmission::NativeStates Dx11SharedStates(ID3D12Resource* coverage) {
+  return {.motion = D3D12_RESOURCE_STATE_COMMON, .depth = D3D12_RESOURCE_STATE_COMMON,
+          .coverage = coverage, .coverage_state = D3D12_RESOURCE_STATE_COMMON};
+}
+
 struct BridgeSrAttempt {
   uint64_t generation = 0;
   uint64_t sequence = 0;
@@ -1701,6 +1729,9 @@ struct BridgeSrAttempt {
   ID3D11Resource* depth = nullptr;
   ID3D11Resource* exposure = nullptr;
   std::shared_ptr<const StreamlineCameraFrame> camera;
+  const sr::FrameDx11* original = nullptr;  // Only during the original SDK callback.
+  const void* original_device = nullptr;
+  sr::provider_activity::OriginalCall ticket;
 };
 
 // The guide pool is defined after the bridge's NGX hooks.
@@ -1717,7 +1748,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                       const fg::xefg::OrdinaryPresentAccess* ordinary_access = nullptr,
                       temporal_backend::AmdAnalysisUse* nr_amd_analysis = nullptr,
                       const BridgeSrAttempt* pre_look_source = nullptr,
-                      std::shared_ptr<look::ColorDelivery>* pre_look_delivery = nullptr) {
+                      std::shared_ptr<look::ColorDelivery>* pre_look_delivery = nullptr,
+                      output_framerate::OutputIdentity* pre_lite_owner = nullptr) {
   using bridge::ResourceKey;
   stage_plan::Plan plan;
   {
@@ -1733,6 +1765,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
   std::shared_ptr<look::ColorDelivery> render_look_delivery;
   bool touched = false;
   bool issued = false;
+  bool swapped = false;
   bool independent_present_pair = false;
   bool adaptive_bridge = false;
   bool ordinary_delivery_failed = false;
@@ -1791,9 +1824,15 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     if (resources[at(ResourceKey::kMotionVectors)] == nullptr) {
       CountMotionPresence(false);
     }
+    const bool missing_depth = resources[at(ResourceKey::kDepth)] == nullptr;
+    bool allow_missing_depth = false;
+    if (missing_depth && present == nullptr) {
+      RuntimeLock lock(runtime_mutex);
+      allow_missing_depth = CreatedSrHandle(handle);
+    }
     if (resources[at(ResourceKey::kOutput)] == nullptr
         || resources[at(ResourceKey::kMotionVectors)] == nullptr
-        || resources[at(ResourceKey::kDepth)] == nullptr) {
+        || (missing_depth && !allow_missing_depth)) {
       decline(NrDeclineReason::kNgxMissingGuides,
               "the D3D11 DLSS parameter block lacks Output/Motion/Depth"
               " pointers");
@@ -1810,7 +1849,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       return;
     }
     if (textures[at(ResourceKey::kMotionVectors)] == nullptr
-        || textures[at(ResourceKey::kDepth)] == nullptr) {
+        || (!missing_depth && textures[at(ResourceKey::kDepth)] == nullptr)) {
       decline(NrDeclineReason::kBridgeFormat,
               "the motion vectors or the depth are not 2D textures");
       return;
@@ -1870,6 +1909,55 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                     " the bridge serves the first one");
       return;
     }
+    const auto created = create_contracts.find(handle);
+    IUnknown* const device11_identity = bridge_device11_identity.load(std::memory_order_acquire);
+    using SceneSource = scene_feed::Source;
+    SceneSource motion_origin = SceneSource::GAME;
+    SceneSource depth_origin = missing_depth ? SceneSource::NONE : SceneSource::GAME;
+    if (present == nullptr) {
+      const auto* scope = sr::SourceScope::current;
+      if ((scope && scope->source == sr::Source::TEMPORAL)
+          || (created != create_contracts.end() && created->second.sr_binding.source == sr::Source::TEMPORAL)) {
+        const auto* frame = scope ? scope->temporal_dx11 : nullptr;
+        if (!frame || frame->source != sr::Source::TEMPORAL || missing_depth
+            || frame->motion.resource != resources[at(ResourceKey::kMotionVectors)]
+            || frame->depth.resource != resources[at(ResourceKey::kDepth)] || frame->output.resource != output
+            || frame->color.resource != resources[at(ResourceKey::kColor)]) {
+          decline(NrDeclineReason::kNgxMissingGuides, "the translated SR guides do not match this evaluate");
+          return;
+        }
+        motion_origin = frame->discovered_motion ? SceneSource::DISCOVERED : SceneSource::RECONSTRUCTED;
+        depth_origin = SceneSource::DISCOVERED;
+      }
+      if (missing_depth) {
+        // Late-hook classification can adopt unknown handles. A motion-only
+        // call must have an observed Create and the original device owner.
+        const auto source = features.find(handle);
+        if (!device_lock.OwnsSection() || !CreatedSrHandle(handle) || created == create_contracts.end()
+            || source == features.end() || !EditReuseSourceConfirmed(handle, source->second)
+            || !device11_identity || source->second.source_device11_identity.Get() != device11_identity
+            || created->second.source_device11_identity.Get() != device11_identity) {
+          decline(NrDeclineReason::kNgxMissingGuides, "missing SR depth without a confirmed D3D11 source");
+          return;
+        }
+        auto* const motion = textures[at(ResourceKey::kMotionVectors)];
+        D3D11_TEXTURE2D_DESC desc{};
+        motion->GetDesc(&desc);
+        if (motion == output || motion == textures[at(ResourceKey::kColor)]
+            || desc.ArraySize != 1 || desc.SampleDesc.Count != 1) {
+          decline(NrDeclineReason::kBridgeFormat, "the SR motion field is not a distinct single-sample 2D texture");
+          return;
+        }
+        for (const auto key : {ResourceKey::kColor, ResourceKey::kOutput, ResourceKey::kMotionVectors}) {
+          Microsoft::WRL::ComPtr<ID3D11Device> owner;
+          textures[at(key)]->GetDevice(&owner);
+          if (renodx::utils::directx::NativeIdentity(owner.Get()) != device11_identity) {
+            decline(NrDeclineReason::kBridgeFormat, "a motion-only SR input belongs to a different D3D11 device");
+            return;
+          }
+        }
+      }
+    }
     independent_present_pair = present != nullptr && present->d3d11_bridge && !pre
         && !plan.mixed && plan.pass_count == 2 && plan.At(stage_plan::Stage::PRESENT).count == 2
         && textures[at(ResourceKey::kColor)] == output && PresentResolutionPairAllowed(*present);
@@ -1921,6 +2009,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     }
     slot.temporal.reset();
     slot.temporal_output = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    BridgeNrRecordingProbe creation_probe{.probe = {.list = slot.list}, .issued = issued};
+#endif
     NrDeclineReason refusal = NrDeclineReason::kBridgeFormat;
     BridgeSurfaceSet* const set =
         EnsureBridgeSet(handle, textures, pre, present != nullptr, &refusal);
@@ -1934,8 +2025,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                     " the step)");
       return;
     }
-    const auto created = create_contracts.find(handle);
-    IUnknown* const device11_identity = bridge_device11_identity.load(std::memory_order_acquire);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    creation_probe.probe.sample.layout = set->layout_generation;
+    creation_probe.probe.sample.stage = (pre ? stage_plan::Stage::RENDER
+        : present ? stage_plan::Stage::PRESENT : stage_plan::Stage::UPSCALED);
+#endif
     bool trusted_sr = false;
     if (ordered_sr != nullptr && !pre && present == nullptr && !plan.mixed) {
       if (const auto source = features.find(handle);
@@ -1952,7 +2046,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         // that the actual copies in this evaluate belong to the immediate device.
         for (const auto key : {ResourceKey::kOutput, ResourceKey::kMotionVectors, ResourceKey::kDepth,
                                ResourceKey::kExposureTexture}) {
-          if (key == ResourceKey::kExposureTexture && set->exposure11 == nullptr) continue;
+          if ((key == ResourceKey::kExposureTexture && set->exposure11 == nullptr)
+              || (key == ResourceKey::kDepth && missing_depth)) continue;
           Microsoft::WRL::ComPtr<ID3D11Device> owner;
           textures[at(key)]->GetDevice(&owner);
           if (renodx::utils::directx::NativeIdentity(owner.Get()) != device11_identity) {
@@ -2002,12 +2097,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         .device11_identity = device11_identity,
         .device_generation = bridge_adaptive_device_generation.load(std::memory_order_relaxed),
         .source_generation = (created != create_contracts.end() ? created->second.source_generation : 0),
-        .shared_layout = set->layout_generation, .stage = stage_plan::Stage::UPSCALED,
+        .shared_layout = set->layout_generation, .stage = pre ? stage_plan::Stage::RENDER : stage_plan::Stage::UPSCALED,
         .sr_sequence = (trusted_sr ? ordered_sr->sequence : 0),
         .output_twin = (trusted_sr ? set->output12 : nullptr),
         .game_output = game_output,
         .game_output_generation = (set->present_source.resource == game_output ? set->present_source.resource_generation : 0),
         .look_bridge_expanded_motion = (set->motion_convert ? set->motion12 : nullptr),
+        .scene_motion = motion_origin, .scene_depth = depth_origin,
 #if defined(NR_NEXUS_DEV_CONTROL)
         .sr_marker_current = sr_output_marker.window.enabled && !pre && present == nullptr
             && sr_output_marker.api == sr::Api::DX11 && !sr_output_marker.at_present
@@ -2069,9 +2165,6 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         }
       }
     };
-    // Before upscaling: the pipeline left NR's result in the game's Color
-    // (only on a true return; a decline leaves the game's image alone).
-    bool swapped = false;
     // The twin NR runs on, and the state the pipeline reads it in: NR writes
     // the Output twin after upscaling and reads the Color twin before it.
     ID3D11DeviceContext4* const ctx = bridge.context11;
@@ -2082,6 +2175,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       ++cpu.samples;
     }
     bool input_submitted = false;
+    ID3D11Texture2D* copy_coverage = nullptr;
     const auto submit_input = [&] {
       if (input_submitted) return true;
       // The ordinary caller's neutral textures are cleared once and never
@@ -2093,13 +2187,14 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         set->neutral_guides_seeded = false;
         ctx->CopySubresourceRegion(set->motion_convert ? set->motion_stage : set->motion11, 0, 0, 0, 0,
                                    textures[at(ResourceKey::kMotionVectors)], 0, nullptr);
+        if (copy_coverage) ctx->CopyResource(set->coverage11, copy_coverage);
       }
       if (set->exposure11 != nullptr) {
         ctx->CopySubresourceRegion(set->exposure11, 0, 0, 0, 0,
                                    textures[at(ResourceKey::kExposureTexture)], 0,
                                    nullptr);
       }
-      if (copy_guides) {
+      if (copy_guides && set->depth11 != nullptr) {
         ctx->CopySubresourceRegion(set->depth_convert ? set->depth_stage : set->depth11, 0, 0, 0, 0,
                                    textures[at(ResourceKey::kDepth)], 0, nullptr);
       }
@@ -2218,8 +2313,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       Transition(slot.list, nr_twin, D3D12_RESOURCE_STATE_COMMON, nr_twin_state);
       Transition(slot.list, set->motion12, D3D12_RESOURCE_STATE_COMMON,
                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      Transition(slot.list, set->depth12, D3D12_RESOURCE_STATE_COMMON,
-                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      if (set->depth12 != nullptr) {
+        Transition(slot.list, set->depth12, D3D12_RESOURCE_STATE_COMMON,
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      }
       if (set->exposure12 != nullptr) {
         Transition(slot.list, set->exposure12, D3D12_RESOURCE_STATE_COMMON,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -2228,47 +2325,52 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           set->color12, set->output12, set->motion12, set->depth12, set->exposure12};
       using temporal_backend::DepthPolicy;
       const bool estimation = TemporalGuideEstimationEnabled();
-      const bool estimate_nr = estimation && present != nullptr && present->guide_mode == 0;
       const bool shared_policy_source = present != nullptr && present->temporal_source_generation != 0
-          && present->temporal_source_sequence != 0 && present->temporal_media_ticket.sample == 0;
+          && present->temporal_source_sequence != 0;
       const std::optional<DepthPolicy> depth_policy = (shared_policy_source
           ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
       const bool native_current = present != nullptr && (!shared_policy_source || present->temporal_native_current);
       const bool native_motion = native_current && present->temporal_native_motion;
       const bool native_depth = native_current && present->temporal_native_depth;
+      const bool reconstructed = native_current && present->scene_motion == SceneSource::RECONSTRUCTED;
+      const bool discovered_motion = native_motion && present->scene_motion == SceneSource::DISCOVERED;
+      const bool discovered_depth = native_depth && present->scene_depth == SceneSource::DISCOVERED;
+      const bool masked_motion = (discovered_motion || reconstructed) && present->dx11_motion_coverage;
       const bool native_only = !estimation && shared_policy_source && present->temporal_fg_consumer
-          && native_motion && native_depth && present->temporal_native_jitter_uv.has_value();
-      const bool needs_motion = estimate_nr && !native_motion;
-      const bool needs_depth = !native_depth && (estimate_nr
-          || (estimation && present != nullptr && present->guide_mode == 1 && native_motion
-              && present->temporal_native_current));
+          && native_motion && native_depth && !discovered_motion && !discovered_depth && present->temporal_native_jitter_uv.has_value();
+      const bool needs_motion = estimation && present != nullptr && !native_motion && !reconstructed;
+      const bool needs_depth = estimation && present != nullptr && !native_depth;
       const auto color_space = (present != nullptr && present->hdr_color_space == reshade::api::color_space::hdr10_pq
           ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
           : present != nullptr && present->hdr_color_space == reshade::api::color_space::scrgb
               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
       bool guides_recorded = false;
+      bool allow_estimate = true;
       if (const auto* candidate = (present != nullptr ? present->early_dx11_guides : nullptr);
-          (estimation || native_only) && candidate != nullptr && (present->reusable_dx11_neutral_guides || candidate->depth_policy.has_value())
-          && (!native_only || (candidate->native_pair_capture != 0 && candidate->native_pair_capture == present->guide_serial))
-          && present->early_dx11_guide_queue == bridge.queue && present->early_dx11_guide_color_space == color_space
-          && candidate->context != nullptr
-          && candidate->context->device == bridge.device12 && candidate->context->native != nullptr
-          && candidate->HasGuides(present->temporal_source_generation, present->temporal_source_sequence)
-          && (!native_motion || candidate->motion_source == temporal_backend::MotionSourceDx12::NATIVE)
-          && (!native_depth || (candidate->native_depth && candidate->native_depth_source != 0
-                                && candidate->native_depth_source == present->temporal_native_depth_source))) {
+          candidate != nullptr && present->early_dx11_guide_queue == bridge.queue
+          && candidate->context != nullptr && candidate->context->device == bridge.device12
+          && candidate->context->native != nullptr
+          && candidate->HasGuides(present->temporal_source_generation, present->temporal_source_sequence)) {
+        const bool normalized = (candidate->native_depth && candidate->guides.depth_ready && candidate->guides.depth)
+            || (candidate->motion_source == temporal_backend::MotionSourceDx12::NATIVE
+                && candidate->guides.motion_ready && candidate->guides.motion);
         const auto color_desc = nr_twin->GetDesc();
         const bridge::ParameterView contract_view(parameters, twins);
         const auto contract = DeriveFeatureState(&contract_view);
-        if (candidate->context->format == color_desc.Format && candidate->context->width == color_desc.Width
+        const bool estimate = estimation && present->early_dx11_guide_color_space == color_space
+            && candidate->context->format == color_desc.Format && candidate->context->width == color_desc.Width
             && candidate->context->height == color_desc.Height
             && (candidate->depth_policy.has_value()
-                || (candidate->guides.width == (contract.input_width != 0 ? contract.input_width : color_desc.Width)
-                    && candidate->guides.height == (contract.input_height != 0 ? contract.input_height : color_desc.Height)))) {
+                || (present->reusable_dx11_neutral_guides
+                    && candidate->guides.width == (contract.input_width != 0 ? contract.input_width : color_desc.Width)
+                    && candidate->guides.height == (contract.input_height != 0 ? contract.input_height : color_desc.Height)));
+        if ((normalized || estimate) && (!present->scene_force_flow
+            || candidate->motion_source != temporal_backend::MotionSourceDx12::NATIVE)) {
           // The earlier producer has already submitted these reads/writes
           // and owns its slot number. Use this queue's order and retain its
           // context on the real NR recording, without another Record/Commit.
           early_guides = candidate;
+          allow_estimate = estimate;
           guides_recorded = true;
           slot.temporal = candidate->context;
           slot.temporal_output = candidate->guides;
@@ -2283,9 +2385,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       // composed twin may still supply NR or normalize current game guides.
       const bool analyze_for_fg = present != nullptr && present->temporal_fg_consumer
           && (!late_composed || native_motion || native_depth);
-      if ((estimation || native_only) && early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
-          && present->temporal_source_sequence != 0
-          && (analyze_for_fg || needs_motion || needs_depth)) {
+      if ((estimation || native_only || masked_motion) && early_guides == nullptr && present != nullptr
+          && present->temporal_source_generation != 0 && present->temporal_source_sequence != 0
+          && (analyze_for_fg || needs_motion || needs_depth || masked_motion)) {
         const auto color = nr_twin->GetDesc();
         const auto amd_settings = RequestedAmdAnalysisSettings();
         const auto analysis_source = temporal_backend::AnalysisSourceExtent(
@@ -2299,7 +2401,12 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             .slot = static_cast<uint32_t>(value % kBridgeRing), .reset = present->temporal_reset,
             .visible_x = present->temporal_visible.x, .visible_y = present->temporal_visible.y,
             .visible_width = present->temporal_visible.width, .visible_height = present->temporal_visible.height};
-        if (native_motion) {
+        if (reconstructed || discovered_motion) {
+          // Decoded velocity is already previous minus current UV without
+          // jitter, even when the companion depth came from a smaller SR view.
+          source_frame.native_motion = set->motion12;
+          source_frame.motion_to_uv_x = source_frame.motion_to_uv_y = 1.f;
+        } else if (native_motion) {
           const auto extent = set->motion12->GetDesc();
           const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
           const float view_width = static_cast<float>(low_resolution ? contract.input_width : color.Width);
@@ -2329,33 +2436,66 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           const auto extent = set->depth12->GetDesc();
           source_frame.native_depth = set->depth12;
           source_frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
-          source_frame.depth_view_scale_x = static_cast<float>(contract.input_width) / extent.Width;
-          source_frame.depth_view_scale_y = static_cast<float>(contract.input_height) / extent.Height;
+          source_frame.depth_view_scale_x = (discovered_depth ? 1.f : static_cast<float>(contract.input_width) / extent.Width);
+          source_frame.depth_view_scale_y = (discovered_depth ? 1.f : static_cast<float>(contract.input_height) / extent.Height);
           source_frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
           source_frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
         }
         source_frame.want_estimated_depth = needs_depth || present->temporal_fg_consumer;
         const auto nvof = RequestedTemporalNvof();
         if (depth_policy.has_value()) {
+          if (masked_motion) {
+            // This set already follows the motion texture's shape and queue
+            // retirement. A reused early delivery needs no second tag copy.
+            if (!set->coverage12) {
+              D3D11_TEXTURE2D_DESC tags{};
+              present->dx11_motion_coverage->GetDesc(&tags);
+              if (SUCCEEDED(CreateSharedTwin(tags, DXGI_FORMAT_R8_UINT, D3D11_BIND_SHADER_RESOURCE,
+                                             &set->coverage11, &set->coverage12))) {
+                const auto shape = set->coverage12->GetDesc();
+                set->bytes += bridge.device12->GetResourceAllocationInfo(0, 1, &shape).SizeInBytes;
+              }
+            }
+            if (set->coverage12) copy_coverage = present->dx11_motion_coverage;
+          }
           if (!submit_input()) return;
           stage_owned = true;
           independent_guides = true;
           source_frame.color_state = D3D12_RESOURCE_STATE_COMMON;
           temporal_backend::client::GuideSubmission::ReadPoint read_point;
-          // The submitted input twin is in COMMON. Native guides promote
-          // for shader reads and decay before the bridge's NR transitions.
+          auto states = Dx11SharedStates(copy_coverage ? set->coverage12 : nullptr);
+          if (copy_coverage) states.depth_camera = present->dx11_coverage_camera;
+          // Submit returns all shared reads to COMMON before the bridge's NR transitions.
           if (set->temporal_nr_submission.Submit(bridge.queue, source_frame,
                   {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &set->temporal_nr_guides,
                   bridge.fence_in12, value, nullptr, nvof,
                   present->temporal_xefg_camera ? &kStandaloneCameraShader : nullptr,
                   nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, true, depth_policy,
-                  false, false, native_only)) {
+                  false, false, native_only, copy_coverage ? &states : nullptr, nullptr,
+                  false, {}, false, nullptr, {}, present->composition_source)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+            if (copy_coverage) {
+              temporal_backend::xefg_stage_timing::TraceSparseTransfer(
+                  source_frame.source_generation, source_frame.source_sequence,
+                  textures[at(ResourceKey::kMotionVectors)], copy_coverage, textures[at(ResourceKey::kDepth)],
+                  source_frame.native_motion, set->coverage12, source_frame.native_depth,
+                  set->temporal_nr_guides.fence.Get(), set->temporal_nr_guides.value);
+            }
+#endif
             if (native_depth && source_frame.native_depth == set->depth12
                 && present->temporal_native_depth_source != 0
                 && set->temporal_nr_guides.native_depth && set->temporal_nr_guides.guides.depth_ready) {
-              // The recorded input is a converted DX12 twin of this verified
-              // SR capture. Keep the original depth identity for comparison.
+              // Keep the DX11 source identity across conversion to a DX12 twin.
               set->temporal_nr_guides.native_depth_source = present->temporal_native_depth_source;
+            }
+            set->temporal_nr_guides.discovered_depth = discovered_depth && set->temporal_nr_guides.native_depth;
+            // A picture fit originates inside Submit. Only an imported
+            // DX11 vector brings motion provenance across this boundary.
+            if (source_frame.native_motion) {
+              auto& delivery = set->temporal_nr_guides;
+              const bool supplied = delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+              delivery.reconstructed_motion = supplied && (reconstructed || delivery.reconstructed_motion);
+              delivery.discovered_motion = supplied && discovered_motion && !delivery.reconstructed_motion;
             }
             early_guides = &set->temporal_nr_guides;
             if (present->temporal_delivery != nullptr) *present->temporal_delivery = *early_guides;
@@ -2420,7 +2560,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
               transition_guides(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
             temporal_backend::AmdFlowReceiptDx12 amd_flow;
-            const auto estimated = slot.temporal->Record(source_frame, &slot.temporal_output, &present->temporal_media_ticket,
+            const auto estimated = slot.temporal->Record(source_frame, &slot.temporal_output, nullptr,
                 &used_motion_source, amd_settings.refinement, &amd_flow, nullptr, depth_policy);
             const bool estimated_guides = estimated == temporal_backend::Result::READY
                 || estimated == temporal_backend::Result::WARMING;
@@ -2459,11 +2599,25 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           }
         }
       }
-      const bool bound_motion = guides_recorded && needs_motion && slot.temporal_output.motion_ready
-          && slot.temporal_output.motion != nullptr;
-      const bool bound_depth = guides_recorded && needs_depth && slot.temporal_output.depth_ready
-          && slot.temporal_output.depth != nullptr && !(early_guides != nullptr ? early_guides->native_depth : native_depth)
-          && (early_guides == nullptr || WaitForTemporalPresentDepth(bridge.queue, *early_guides));
+      // Normalization may have filled only the unknown pixels of this
+      // decoded field. NR must read that result just as the other consumers do.
+      const bool normalized_mask = masked_motion && early_guides && !early_guides->picture_motion
+          && (early_guides->discovered_motion || early_guides->reconstructed_motion);
+      const bool bound_motion = guides_recorded && (normalized_mask || (!native_motion && !reconstructed))
+          && slot.temporal_output.motion_ready
+          && slot.temporal_output.motion != nullptr
+          && (used_motion_source == temporal_backend::MotionSourceDx12::NATIVE
+              ? !present->scene_force_flow : needs_motion && allow_estimate);
+      const bool normalized_native_depth = early_guides && early_guides->native_depth;
+      const bool normalized_scene_depth = normalized_native_depth && early_guides->discovered_depth;
+      const bool bound_depth = guides_recorded && !native_depth && slot.temporal_output.depth_ready
+          && slot.temporal_output.depth != nullptr && (normalized_native_depth || (needs_depth && allow_estimate));
+      const bool bound_plane = bound_depth && !normalized_native_depth && recorded_depth_policy == DepthPolicy::FIXED_PLANE;
+      const auto bound_depth_source = normalized_scene_depth ? SceneSource::DISCOVERED
+          : normalized_native_depth ? SceneSource::GAME : bound_plane ? SceneSource::PLANE : SceneSource::NONE;
+      const bool uses_reconstructed = reconstructed || (bound_motion && early_guides && early_guides->reconstructed_motion);
+      const bool uses_discovered_motion = !uses_reconstructed
+          && (discovered_motion || (bound_motion && early_guides && early_guides->discovered_motion));
       if (present != nullptr) {
         if (bound_motion) {
           twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;
@@ -2472,8 +2626,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           twins[at(ResourceKey::kDepth)] = slot.temporal_output.depth;
         }
         const std::array temporal_models{handle};
+        // The two motion bits distinguish four sources, including decoded
+        // motion. Switching to or from any of them resets the model history.
         ObserveTemporalGuideSources(temporal_models, &set->temporal_guide_sources,
-            static_cast<uint8_t>((!bound_motion && present->temporal_native_motion ? 1u : 0u)
+            static_cast<uint8_t>((uses_reconstructed ? 5u : (!bound_motion && present->temporal_native_motion ? 1u : 0u))
                 | (!bound_depth && present->temporal_native_depth ? 2u : 0u)
                 | (bound_motion ? 4u : 0u) | (bound_depth ? 8u : 0u)
                 | (bound_depth && recorded_depth_policy ? (static_cast<uint8_t>(*recorded_depth_policy) + 1u) << 4 : 0u)));
@@ -2490,13 +2646,20 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         auto look_source = bridge_source;
         if (pre_look_source != nullptr && pre_look_source->generation == look_source.source_generation) {
           look_source.sr_sequence = pre_look_source->sequence;
-          swap.look_bridge_source = &look_source;
         }
+        if (LiteAutomatic()) {
+          swap.lite_output = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output));
+          UINT size = sizeof(look_source.game_output_generation);
+          if (FAILED(output->GetPrivateData(kAdaptiveOutputIdentityGuid, &size, &look_source.game_output_generation))
+              || size != sizeof(look_source.game_output_generation)) look_source.game_output_generation = 0;
+        }
+        swap.look_bridge_source = &look_source;
         swapped = ProcessInlinePreSR(slot.list, handle, &view, swap, &touched);
         completed = evaluate_chain.render_complete;
         if (plan.mixed && !completed) swapped = false;
         if (swapped) {
           render_look_delivery = std::move(swap.look_delivery);
+          if (pre_lite_owner) *pre_lite_owner = swap.lite_owner;
           // NR's result into the Color twin, which the game's DLSS reads.
           Transition(slot.list, set->color12, nr_twin_state,
                      D3D12_RESOURCE_STATE_COPY_DEST);
@@ -2521,22 +2684,34 @@ inline bool RunBridge(ID3D11DeviceContext* context,
 #endif
         at_present.output_state = nr_twin_state;
         at_present.d3d11_bridge = true;
+        at_present.layer_view_queue = bridge.queue;
         at_present.bridge_hdr_twin = (late_composed && ordinary_access != nullptr && !strict_delivery
             ? set->output12 : nullptr);
         if (present != nullptr) {
-          const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE
-              || (early_guides != nullptr
-                  ? early_guides->depth_binding == temporal_backend::client::DepthBindingDx12::FALLBACK_PLANE
-                  : recorded_depth_policy == DepthPolicy::EVERY_FRAME);
           BindTemporalPresentGuides(&at_present, slot.temporal_output, bound_motion, bound_depth, bound_plane);
+          at_present.scene_motion = (uses_discovered_motion ? SceneSource::DISCOVERED
+              : (uses_reconstructed ? SceneSource::RECONSTRUCTED
+                  : (bound_motion ? scene_feed::MotionSource(used_motion_source) : present->scene_motion)));
+          at_present.scene_depth = bound_depth ? bound_depth_source : present->scene_depth;
+          // Each unpadded scene field spans the full view on its own grid.
+          // The other field may still use the game's SR crop and convention.
+          if (uses_reconstructed || uses_discovered_motion) {
+            at_present.temporal_motion_bound = true;
+          }
+          if (discovered_depth && !bound_depth) {
+            at_present.temporal_depth_bound = true;
+            at_present.synthetic_depth_inverted = true;
+          }
           using MotionSource = temporal_backend::MotionSourceDx12;
-          const auto* bound_motion = twins[at(ResourceKey::kMotionVectors)];
+          const auto* model_motion = twins[at(ResourceKey::kMotionVectors)];
           at_present.nr_motion_source = MotionSource::UNAVAILABLE;
-          if (!at_present.temporal_motion_bound && present->temporal_native_motion && bound_motion != nullptr) {
+          if (uses_discovered_motion && model_motion != nullptr) {
+            at_present.nr_motion_source = MotionSource::NATIVE;
+          } else if (!at_present.temporal_motion_bound && present->temporal_native_motion && model_motion != nullptr) {
             at_present.nr_motion_source = MotionSource::NATIVE;
             at_present.look_bridge_expanded_motion = bridge_source.look_bridge_expanded_motion;
             at_present.look_native_motion = present->temporal_native_current || !shared_policy_source;
-          } else if (estimate_nr && bound_motion != nullptr && bound_motion == slot.temporal_output.motion) {
+          } else if (bound_motion && !uses_reconstructed) {
             at_present.nr_motion_source = (used_motion_source != MotionSource::UNAVAILABLE
                 ? std::optional{used_motion_source} : std::nullopt);
           }
@@ -2558,6 +2733,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                                   &bridge_recording, false,
                                   present == nullptr ? &bridge_source : nullptr);
 #endif
+        if (present && present->nr_color_write && present->scene_motion != SceneSource::NONE) {
+          auto& written = *present->nr_color_write;
+          written.scene_motion = at_present.scene_motion;
+          written.scene_depth = at_present.scene_depth;
+        }
       }
       touched |= slot.temporal_output.source_sequence != 0;
       RecordInjectionCpu(started_ns);
@@ -2565,9 +2745,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       Transition(slot.list, set->motion12,
                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                  D3D12_RESOURCE_STATE_COMMON);
-      Transition(slot.list, set->depth12,
-                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                 D3D12_RESOURCE_STATE_COMMON);
+      if (set->depth12 != nullptr) {
+        Transition(slot.list, set->depth12,
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_COMMON);
+      }
       if (set->exposure12 != nullptr) {
         Transition(slot.list, set->exposure12,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -2634,6 +2816,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             published.native_depth_inverted = present->temporal_native_depth_inverted;
             published.native_depth_convention_known = published.native_depth;
             published.native_depth_source = (published.native_depth ? present->temporal_native_depth_source : 0);
+            published.discovered_depth = published.native_depth && present->scene_depth == scene_feed::Source::DISCOVERED;
+            published.reconstructed_motion = present->scene_motion == scene_feed::Source::RECONSTRUCTED
+                && used_motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+            published.discovered_motion = present->scene_motion == scene_feed::Source::DISCOVERED
+                && used_motion_source == temporal_backend::MotionSourceDx12::NATIVE;
             published.reset = present->temporal_reset;
             published.nvof = nvof_outcome;
             published.nvof_settings = nvof_settings;
@@ -2643,7 +2830,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             published.value = value;
             published.depth_policy = recorded_depth_policy;
           }
-          published.nr_used_estimated_guides = (set->temporal_guide_sources & 12u) != 0;
+          published.nr_used_estimated_guides = ((set->temporal_guide_sources & 5u) == 4u && !published.HasNativeMotion())
+              || ((set->temporal_guide_sources & 8u) && !published.native_depth);
         }
       }
     }
@@ -2899,7 +3087,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       // write; the game's own Color is never written.
       redirect->Point(parameters, NVSDK_NGX_Parameter_Color, set->color11);
       delivered = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Color) == set->color11;
-      if (!delivered) decline(NrDeclineReason::kBridgeDown, "the game's Color binding rejected the bridge twin");
+      if (!delivered) {
+        redirect->Restore();
+        decline(NrDeclineReason::kBridgeDown, "the game's Color binding rejected the bridge twin");
+      }
     }
     if (measure_cpu) {
       cpu.return_ns += SteadyNowNs() - cpu_start;
@@ -2936,7 +3127,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           && bridge_recording.model_reset_mask == 0,
       inline_restore_submission, inline_restore_submitted, delivered);
 #endif
-  if (!delivered && (ordinary_delivery_failed || independent_present_pair || adaptive_bridge || (!pre && present == nullptr))) {
+  // The private Before-SR edit can advance history even when the return wait
+  // or Color redirect fails. Mixed plans reset both sessions below.
+  const bool submitted_render = issued && swapped && !plan.mixed;
+  if (!delivered && (submitted_render || ordinary_delivery_failed || independent_present_pair || adaptive_bridge
+                     || (!pre && present == nullptr))) {
     const BridgeDeviceLock device_lock(context);
     RuntimeLock lock(runtime_mutex);
     if (auto state = features.find(handle); state != features.end()) {
@@ -3005,7 +3200,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
   std::optional<BridgeDeviceLock> sr_section;
   // Preserve device section -> NGX turn. In the ready Upscaled route the
   // same section also prevents a later SR from overwriting our inputs.
-  const auto call_real = [&](bool keep_section = false) {
+  const auto call_real = [&](bool keep_section = false, bool lite_fallback = false) {
     if (!sr_section.has_value()) sr_section.emplace(context);
     bool ordered_sr = false;
     bool observe_camera = false;
@@ -3028,10 +3223,112 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
             && sr_section->OwnsSection() && streamline_output_context.camera != nullptr;
       }
     }
-    auto sr_observation = BeginStandaloneSrObservation(sr_attempt.sequence != 0);
+    auto sr_observation = BeginStandaloneSrObservation(sr_attempt.sequence != 0, true);
     const NVSDK_NGX_Result result = real();
     sr_observation.Finish(result);
-    ObserveGameSrEvaluation(handle, parameters, result);
+    ObserveGameSrEvaluation(handle, parameters, result, &sr_observation);
+    namespace lv = ui::layer_view;
+    if (NVSDK_NGX_SUCCEED(result) && !sr::SourceScope::current
+        && lv::ObserveWanted(lv::Reader::SR) && handle && parameters) {
+      GuardHook([&] {
+        RuntimeLock lock(runtime_mutex);
+        const auto source = create_contracts.find(handle);
+        if (source == create_contracts.end() || !source->second.source_type_confirmed
+            || source->second.source_feature != kFeatureDlss) return;
+        auto& contract = source->second;
+        auto* native = context;
+        renodx::utils::directx::NativeFromReShadeProxy(&native);
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        native->GetDevice(&device);
+        const auto render_width = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
+                                          contract.create_input_width);
+        const auto render_height = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
+                                           contract.create_input_height);
+        auto output_width = contract.declared_output_width;
+        auto output_height = contract.declared_output_height;
+        if (auto* output = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output)) {
+          Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+          if (SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(&texture)))) {
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            if (!output_width) output_width = desc.Width;
+            if (!output_height) output_height = desc.Height;
+          }
+        }
+        const auto* const block = parameters;
+        const auto plane = [&](ID3D11Resource* resource, const char* x, const char* y,
+                               uint32_t width, uint32_t height) {
+          uint32_t format = 0;
+          const auto base_x = GetUInt(block, x);
+          const auto base_y = GetUInt(block, y);
+          Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+          if (resource && SUCCEEDED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) {
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            format = static_cast<uint32_t>(desc.Format);
+            if (!width && base_x < desc.Width) width = desc.Width - base_x;
+            if (!height && base_y < desc.Height) height = desc.Height - base_y;
+            if (uint64_t(base_x) + width > desc.Width || uint64_t(base_y) + height > desc.Height) {
+              width = height = 0;
+            }
+          }
+          return lv::PlaneDetails{reinterpret_cast<uintptr_t>(resource), format,
+              {.x=base_x,.y=base_y,.width=width,.height=height}, lv::Origin::GAME};
+        };
+        auto* motion = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);
+        auto* depth = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Depth);
+        auto* color = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Color);
+        const bool low_res = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+        const auto m = plane(motion, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X,
+            NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y,
+            low_res ? render_width : output_width, low_res ? render_height : output_height);
+        const auto d = plane(depth, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X,
+            NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, render_width, render_height);
+        const auto c = plane(color, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,
+            NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, render_width, render_height);
+        float sx=0.f, sy=0.f, jx=0.f, jy=0.f;
+        const bool motion_scale = GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_MV_Scale_X, sx)
+            && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_MV_Scale_Y, sy);
+        const bool jitter = GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, jx)
+            && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, jy);
+        lv::Details details{.api=lv::Api::DX11,.consumer=lv::Reader::SR,
+            .device=reinterpret_cast<uintptr_t>(device.Get()), .context=reinterpret_cast<uintptr_t>(handle),
+            .color=c.resource,.epoch=contract.source_generation,.sequence=++contract.layer_view_sequence,
+            .motion=m,.depth=d,.motion_scale_x=sx,.motion_scale_y=sy,.jitter_x=jx,.jitter_y=jy,.jitter_known=jitter,
+            .reset=GetUInt(parameters,NVSDK_NGX_Parameter_Reset)!=0,
+            .depth_direction_known=true,.depth_near_one=ResolveDepthInverted(contract.create_flags),
+            .render_width=render_width,.render_height=render_height,.output_width=output_width,.output_height=output_height};
+        lv::StampDetails(details);
+        lv::PublishDetails(details);
+        if (!lv::Wanted(lv::Reader::SR) || !sr_section->OwnsSection()
+            || native->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+        Microsoft::WRL::ComPtr<ID3D11Device5> device5;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4;
+        if (!device || FAILED(device.As(&device5)) || FAILED(native->QueryInterface(IID_PPV_ARGS(&context4)))) return;
+        // This fence retires only the requested debug surface written onto
+        // the real immediate context; it never waits or changes SR admission.
+        if (!contract.native_sr_layer_view) contract.native_sr_layer_view = std::make_shared<NativeDx11LayerView>();
+        auto& owner = *contract.native_sr_layer_view;
+        if (!owner.fence && FAILED(device5->CreateFence(0,D3D11_FENCE_FLAG_NONE,IID_PPV_ARGS(&owner.fence)))) return;
+        const auto serial = ++owner.serial;
+        lv::Inputs view{.depth=d.region,.motion=m.region,.current=c.region,
+            .motion_to_uv_x=motion_scale && m.region.width ? sx / m.region.width : 0.f,
+            .motion_to_uv_y=motion_scale && m.region.height ? sy / m.region.height : 0.f,
+            .depth_direction_known=true,.depth_near_one=details.depth_near_one,
+            .picture_encoding=static_cast<lv::Encoding>(FrameHdrMode(static_cast<DXGI_FORMAT>(c.format),contract.create_flags))};
+        owner.capture.Record(native, details, view, depth, motion, color, owner.fence.Get(), serial);
+        context4->Signal(owner.fence.Get(),serial);
+      });
+    }
+    // Translator-owned calls report their result at DispatchDx11, including
+    // runtimes whose evaluate export does not reenter this detour.
+    if (sr_attempt.sequence && NVSDK_NGX_SUCCEED(result) && !sr::SourceScope::current
+        && scene_feed::Enabled() && sr::enabled.load(std::memory_order_relaxed)) {
+      auto* native = context;
+      renodx::utils::directx::NativeFromReShadeProxy(&native);
+      sr::scene_dx11::ObserveUpstream(native, sr::Source::NATIVE,
+                                     bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output));
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (NVSDK_NGX_SUCCEED(result) && sr_attempt.sequence != 0 && sr_section->OwnsSection()) {
       RuntimeLock lock(runtime_mutex);
@@ -3055,7 +3352,10 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
         bool ambiguous = false;
         const auto owner = output_framerate::FindPresentOwner(reinterpret_cast<uintptr_t>(device),
                                                              reinterpret_cast<uintptr_t>(color), &ambiguous);
-        if (!ambiguous) ObserveStandaloneSrActivity(sr_observation, device, owner, true);
+        if (!ambiguous) {
+          if (owner && PresentSrRequested()) sr_observation.Describe(handle, parameters);
+          ObserveStandaloneSrActivity(sr_observation, device, owner, true);
+        }
       }
     }
     if (NVSDK_NGX_SUCCEED(result) && (ordered_sr || observe_camera)) {
@@ -3065,7 +3365,8 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
       sr_attempt.exposure = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_ExposureTexture);
     }
     const bool independent_only = NVSDK_NGX_SUCCEED(result) && sr_attempt.sequence != 0
-        && sr_section->OwnsSection() && EffectiveIndependentFgEnabled() && !PresentHookServes(false);
+        && sr_section->OwnsSection() && !PresentHookServes(false)
+        && (EffectiveIndependentFgEnabled() || (enabled.load(std::memory_order_relaxed) && EffectiveNativeDlaaEnabled()));
     if (NVSDK_NGX_SUCCEED(result) && observe_camera) {
       auto& source = streamline_output_context;
       if (std::exchange(source.camera_source_observed, true)) {
@@ -3077,7 +3378,11 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
         source.camera_source_dx11 = captured_guides;
       }
     }
-    if (independent_only && !captured_guides) {
+    if (lite_fallback && !captured_guides && NVSDK_NGX_SUCCEED(result) && sr_attempt.sequence && sr_section->OwnsSection()) {
+      RuntimeLock lock(runtime_mutex);
+      GuardHook([&] { captured_guides = CapturePresentGuides11(context, handle, parameters, sr_attempt); });
+    }
+    if (independent_only && !captured_guides && !lite_fallback) {
       // Render and Upscaled do not lend guides to Present NR. Freeze the
       // successful SR inputs while this immediate-context turn still owns them.
       RuntimeLock lock(runtime_mutex);
@@ -3095,7 +3400,10 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
         PublishEditReuseMonitorFrame(&source->second, nullptr, std::move(observed));
       }
     }
-    if (!ordered_sr || !sr_section->OwnsSection() || sr_attempt.sequence == 0 || NVSDK_NGX_FAILED(result)) {
+    // Keep the game's immediate section through the ordinary private
+    // copies, without granting an ordered inline edit or a camera lease.
+    const bool keep_guides = !captured_guides && !sr::SourceScope::current && WantsOrdinarySr11() && PresentHookServes();
+    if ((!ordered_sr && !keep_guides) || !sr_section->OwnsSection() || sr_attempt.sequence == 0 || NVSDK_NGX_FAILED(result)) {
       sr_section.reset();
     }
     return result;
@@ -3153,9 +3461,15 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     const auto recorded_source = sr_attempt;
     const auto* original = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Color);
     std::shared_ptr<look::ColorDelivery> look_delivery;
-    RunBridge(context, handle, parameters, &redirect, nullptr, nullptr, nullptr, nullptr, &recorded_source, &look_delivery);
-    const NVSDK_NGX_Result result = call_real();
+    output_framerate::OutputIdentity lite_owner;
+    const bool delivered = RunBridge(context, handle, parameters, &redirect, nullptr, nullptr, nullptr, nullptr,
+                                     &recorded_source, &look_delivery, &lite_owner);
+    const NVSDK_NGX_Result result = call_real(false, LitePresentCandidate() && !(delivered && lite_owner));
     redirect.Restore();
+    if (delivered && lite_owner && NVSDK_NGX_SUCCEED(result)) {
+      RuntimeLock lock(runtime_mutex);
+      CommitLiteRender(lite_owner);
+    }
     if (look_delivery != nullptr) {
       look_delivery->Resolve(NVSDK_NGX_SUCCEED(result) && recorded_source.sequence == sr_attempt.sequence
           && recorded_source.generation == sr_attempt.generation
@@ -3225,7 +3539,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
   // the present (present_path.hpp).  When the present path cannot serve
   // (starved presents, an unusable swapchain) the bridge below runs the
   // Upscaled hook point.
-  if (PresentHookServes()) {
+  if (PresentHookServes() || stage_plan::UsesLitePresent(plan)) {
     const BridgeDeviceLock device_lock(context);
     RuntimeLock lock(runtime_mutex);
     if (!RegisteredDlssEvaluate(handle)) {
@@ -3247,6 +3561,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
       return result;
     }
   }
+  if (!ordered_upscaled) sr_section.reset();
   if (sr_section.has_value()) {
     RunBridge(context, handle, parameters, nullptr, nullptr, &sr_attempt);
   } else {
@@ -3326,6 +3641,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
   dx11_lifetime::Record("create-ok", *output_handle, device11_identity.Get(), static_cast<uint64_t>(feature), _ReturnAddress());
 #endif
   RuntimeLock lock(runtime_mutex);
+  sr::BindSizeOwner(sr_binding, ngx11_slot_module[Slot], reinterpret_cast<uintptr_t>(device11_identity.Get()), parameters);
   RegisterCreatedFeatureLocked(*output_handle, feature, &view, device11_identity.Get(), sr_binding);
   if (feature == kFeatureDlss || feature == kFeatureDlssd) {
     temporal_backend::standalone_camera_source::observer.BeginDx11MatrixObservation(

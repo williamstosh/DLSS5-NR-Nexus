@@ -35,9 +35,10 @@ enum class ResultVk : uint8_t { READY,
                                 FAILED };
 enum class OwnershipVk : uint8_t { BORROW_INITIALIZED_DEVICE,
                                    INITIALIZE_OWNED_DEVICE };
-enum class EstimatedMotionVk : uint8_t { NONE,
-                                         AMD,
-                                         NVOF };
+enum class MotionSourceVk : uint8_t { NONE,
+                                      AMD,
+                                      NVOF,
+                                      NATIVE };
 
 struct StatusVk {
   ResultVk result = ResultVk::FAILED;
@@ -344,7 +345,7 @@ struct FrameVk {
   float jitter_x = 0.f, jitter_y = 0.f;
   float pre_exposure = 1.f, exposure_scale = 1.f, delta_ms = 0.f;
   bool reset = false;
-  EstimatedMotionVk estimated_motion = EstimatedMotionVk::NONE;
+  MotionSourceVk motion_source = MotionSourceVk::NONE;
   // Owns resources, command pool and source slot through the final consumer.
   std::shared_ptr<void> lifetime;
 };
@@ -469,7 +470,7 @@ struct ContextVk {
     if (frame.device != runtime->device.device || frame.queue != runtime->device.queue
         || frame.commands == VK_NULL_HANDLE || frame.lifetime == nullptr || frame.generation == 0
         || frame.sequence == 0 || frame.recording == 0
-        || (frame.estimated_motion != EstimatedMotionVk::AMD && frame.estimated_motion != EstimatedMotionVk::NVOF)
+        || frame.motion_source == MotionSourceVk::NONE
         || !std::isfinite(frame.motion_scale_x) || !std::isfinite(frame.motion_scale_y)
         || frame.motion_scale_x == 0.f || frame.motion_scale_y == 0.f
         || !std::isfinite(frame.jitter_x) || !std::isfinite(frame.jitter_y)

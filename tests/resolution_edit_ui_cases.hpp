@@ -22,7 +22,7 @@
   runtime::native_fg_owns = true;
   runtime::stage_telemetry[2].width = 1920;
   runtime::stage_telemetry[2].height = 1080;
-  runtime::ui_menu_page = 0;
+  runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING);
   runtime::ui_selected_pass = 0;
   panel_width = 1000.f;
   panel_height = 2400.f;

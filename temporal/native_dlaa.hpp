@@ -23,6 +23,7 @@
 #include "../sr/frame_dx12.hpp"
 #include "../sr/ngx_report.hpp"
 #include "../sr/policy.hpp"
+#include "ngx_dx12_lease.hpp"
 
 namespace renodx::addons::dlss5::native_dlaa {
 
@@ -251,7 +252,7 @@ struct RuntimeDx12 {
       } else {
         if (runtime->initialized_here) {
           progress("official_sr_releasing_failed_startup");
-          api.shutdown_device(input.device);
+          if (!ngx_serial::Dx12CoreLease::UsesStreamline(input.device)) api.shutdown_device(input.device);
         }
         delete runtime;
       }
@@ -268,8 +269,8 @@ struct RuntimeDx12 {
     if (!turn.owns()) return {.result = Result::BUSY, .reason = "ngx_busy"};
     const DirectCallScope direct;
     if (runtime->outputs != 0) return {.result = Result::BUSY, .reason = "outputs_still_owned"};
-    const auto result = (runtime->initialized_here ? runtime->api.shutdown_device(runtime->device.Get())
-                                                   : NVSDK_NGX_Result_Success);
+    const bool shutdown = runtime->initialized_here && !ngx_serial::Dx12CoreLease::UsesStreamline(runtime->device.Get());
+    const auto result = shutdown ? runtime->api.shutdown_device(runtime->device.Get()) : NVSDK_NGX_Result_Success;
     if (NVSDK_NGX_FAILED(result)) return {.sdk = result, .reason = "device_shutdown_failed"};
     delete runtime;
     *value = nullptr;
@@ -376,8 +377,8 @@ struct ContextDx12 {
     const bool upscale = target.width != 0 || target.height != 0;
     if (runtime == nullptr || output == nullptr || *output != nullptr
         || configuration.width == 0 || configuration.height == 0
-        || (upscale && (target.width <= configuration.width || target.height <= configuration.height
-                        || !sr::ValidPreset(static_cast<uint32_t>(target.preset))))) {
+        || !sr::ValidSdkPreset(static_cast<uint32_t>(target.preset))
+        || (upscale && (target.width <= configuration.width || target.height <= configuration.height))) {
       return {.result = Result::INVALID_INPUT, .reason = "invalid_output_request"};
     }
     const ngx_serial::PresentTurn turn(true);
@@ -401,7 +402,7 @@ struct ContextDx12 {
     parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, upscale
         ? sr::QualityFromDimensions(configuration.width, configuration.height, target.width, target.height)
         : int(NVSDK_NGX_PerfQuality_Value_DLAA));
-    if (upscale) sr::ApplySettings(parameters, {.enabled = true, .preset = target.preset});
+    sr::ApplySettings(parameters, {.enabled = true, .preset = target.preset});
     parameters->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
     parameters->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 1);

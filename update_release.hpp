@@ -16,6 +16,8 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <map>
+#include <vector>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -40,6 +42,8 @@ struct Asset {
   uint64_t id = 0;
 };
 
+using Highlights = std::map<std::string, std::vector<std::string>, std::less<>>;
+
 struct Release {
   std::string version;
   std::string tag;
@@ -47,6 +51,8 @@ struct Release {
   std::string body;
   std::string html_url;
   std::optional<Asset> asset;
+  std::optional<Asset> highlights_asset;
+  Highlights highlights;
 };
 
 enum class CheckState { IDLE, CHECKING, UPDATE_AVAILABLE, UP_TO_DATE, AHEAD, FAILED };
@@ -202,6 +208,31 @@ inline bool TrustedUrl(std::string_view url, const Origin& origin, UrlUse use, h
   return http::ParseUrl(std::wstring(url.begin(), url.end()), parts) && origin.Allows(*parts, use);
 }
 
+inline Highlights ParseHighlights(std::string_view input, std::string_view version) {
+  using Json = nlohmann::json;
+  const auto doc = Json::parse(input, nullptr, false);
+  if (!doc.is_object() || !doc.contains("schema") || doc["schema"] != 1
+      || !doc.contains("version") || !doc["version"].is_string()
+      || std::string_view(doc["version"].get_ref<const std::string&>()) != version
+      || !doc.contains("locales") || !doc["locales"].is_object()) return {};
+  Highlights result;
+  for (const auto& [language, lines] : doc["locales"].items()) {
+    if (language.empty() || language.size() > 32 || !lines.is_array() || lines.empty() || lines.size() > 5) continue;
+    std::vector<std::string> bullets;
+    for (const auto& line : lines) {
+      const auto* text = line.get_ptr<const std::string*>();
+      if (text == nullptr || text->empty() || text->size() > 1024
+          || text->find_first_of("\r\n\0", 0, 3) != std::string::npos) {
+        bullets.clear();
+        break;
+      }
+      bullets.emplace_back(*text);
+    }
+    if (!bullets.empty()) result.emplace(language, std::move(bullets));
+  }
+  return result;
+}
+
 inline std::optional<Release> ParseRelease(std::string_view input, const Origin& origin) {
   using Json = nlohmann::json;
   const auto json = Json::parse(input, nullptr, false);
@@ -239,6 +270,29 @@ inline std::optional<Release> ParseRelease(std::string_view input, const Origin&
   const auto prefix = std::string("NR-Nexus-v") + release.version + "-";
   constexpr std::string_view suffix = "-windows-x64.zip";
   bool matched_name = false;
+  bool matched_highlights = false;
+  const auto highlights_name = std::string("NR-Nexus-v") + release.version + "-highlights.json";
+  for (const auto& entry : *assets) {
+    if (!entry.is_object()) continue;
+    const auto* name = read_string(entry, "name");
+    const auto* state = read_string(entry, "state");
+    if (name == nullptr || state == nullptr || *state != "uploaded" || *name != highlights_name) continue;
+    if (matched_highlights) {
+      release.highlights_asset.reset();
+      break;
+    }
+    matched_highlights = true;
+    const auto* url = read_string(entry, "browser_download_url");
+    const auto size = entry.find("size");
+    const auto id = entry.find("id");
+    http::Url download;
+    if (url == nullptr || size == entry.end() || id == entry.end()
+        || !size->is_number_unsigned() || !id->is_number_unsigned()
+        || !TrustedUrl(*url, origin, UrlUse::ASSET, &download)) continue;
+    if (size->get<uint64_t>() > 0 && size->get<uint64_t>() <= 65536 && id->get<uint64_t>() != 0) {
+      release.highlights_asset = Asset{.name = *name, .size = size->get<uint64_t>(), .url = *url, .id = id->get<uint64_t>()};
+    }
+  }
   for (const auto& entry : *assets) {
     if (!entry.is_object()) continue;
     const auto* name = read_string(entry, "name");

@@ -45,7 +45,8 @@ try {
             throw "Incorrect WGL component record for $name."
         }
         $exports = @(& dumpbin.exe /nologo /exports $module | Where-Object { $_ -match '^\s*\d+\s+\w+\s+\w+\s+((?:gl|wgl|NexusWgl)[A-Z]\w+)' } | ForEach-Object { $Matches[1] })
-        if ($LASTEXITCODE -or $exports.Count -ne 362 -or @($exports | Sort-Object -Unique -CaseSensitive).Count -ne 362) {
+        if ($LASTEXITCODE -or $exports.Count -ne 363 -or @($exports | Sort-Object -Unique -CaseSensitive).Count -ne 363 -or
+            $exports -cnotcontains 'NexusWglExclusiveV1') {
             throw "Missing GL/WGL exports for $arch."
         }
         $dependencies = & dumpbin.exe /nologo /dependents $module

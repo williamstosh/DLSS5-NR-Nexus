@@ -37,6 +37,8 @@ inline std::filesystem::path CarrierDirectory(const std::filesystem::path& addon
   return root / L"NR-Nexus-Carrier";
 }
 
+class DepthSend12;
+
 struct Channel {
   template <class T>
   using ComPtr = Microsoft::WRL::ComPtr<T>;
@@ -52,15 +54,18 @@ struct Channel {
     uint64_t value = 0;
   };
 
-  OwnedHandle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Session), nullptr)};
+  OwnedHandle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LayoutSession), nullptr)};
   OwnedHandle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
   OwnedHandle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
   OwnedHandle processor;
   std::atomic<HANDLE> depth_recipient{nullptr};
   MappedSession session;
+  SceneSlot* extra = nullptr;  // Part of the same mapping, same slot owner.
+  SceneLayout* layouts = nullptr;
   HMODULE module = nullptr;
   std::array<OwnedHandle, 2 * SLOT_COUNT> exports;
   std::array<Copy12, SLOT_COUNT> copies;
+  std::shared_ptr<DepthSend12> depth12;
   std::atomic<bool> retired{false};
   // Reserve before starting a thread. During a resize storm, a slow exit
   // must not queue a worker and another set of textures for every generation.
@@ -211,7 +216,7 @@ struct Channel {
             CloseHandle(child.hThread);
             auto& process = self.processor;
             process.reset(child.hProcess);
-            if (route.depth_enabled) self.depth_recipient.store(process.get(), std::memory_order_release);
+            if (SceneChannel(route)) self.depth_recipient.store(process.get(), std::memory_order_release);
             InterlockedExchange(&page.processor_pid, child.dwProcessId);
             const HANDLE watching[] = {process.get(), self.stop.get()};
             LONG previous = page.heartbeat;
@@ -219,6 +224,7 @@ struct Channel {
             LONG presented = page.presented;
             ULONGLONG changed = GetTickCount64();
             ULONGLONG progress = changed;
+            bool foreground_granted = false;
             for (;;) {
               const DWORD wait = WaitForMultipleObjects(2, watching, FALSE, 500);
               if (wait == WAIT_OBJECT_0) {
@@ -240,6 +246,18 @@ struct Channel {
               // the foreground game, not a paused game or menu redraws.
               const auto source = reinterpret_cast<HWND>(static_cast<uintptr_t>(route.source_window));
               const auto foreground = GetForegroundWindow();
+              if (!page.editing) {
+                foreground_granted = false;
+              } else if (!foreground_granted && foreground == GetAncestor(source, GA_ROOT)
+                         && !IsIconic(foreground) && IsWindowVisible(source)) {
+                // The Carrier has an explicit editing request from its
+                // menu. The foreground source permits only its own child.
+                foreground_granted = AllowSetForegroundWindow(child.dwProcessId) != FALSE;
+              } else if (!foreground_granted && foreground) {
+                // The editor already received focus, or the user left the
+                // session. Never arrange a later transfer on their behalf.
+                foreground_granted = true;
+              }
               const LONG next_attempts = page.attempted;
               const LONG next_presented = page.presented;
               if (page.status != static_cast<LONG>(Status::RUNNING) || page.editing
@@ -283,9 +301,12 @@ struct Channel {
                                        Initialize initialize) {
     auto channel = std::make_shared<Channel>();
     if (!channel->mapping || !channel->stop || !channel->wake) return {};
-    auto* address = MapViewOfFile(channel->mapping.get(), FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, sizeof(Session));
+    auto* address = MapViewOfFile(channel->mapping.get(), FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, sizeof(LayoutSession));
     if (!address) return {};
-    channel->session.reset(::new (address) Session{});
+    auto* mapped = ::new (address) LayoutSession{};
+    channel->session.reset(&mapped->shared.base);
+    channel->extra = mapped->shared.extra.data();
+    channel->layouts = mapped->layouts.data();
     channel->session->route = description;
     initialize(channel->session->source_tuning);
     channel->session->fullscreen.preference = static_cast<LONG>(fullscreen_mode.load(std::memory_order_relaxed));

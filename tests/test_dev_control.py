@@ -55,6 +55,45 @@ class ClientTests(unittest.TestCase):
         client.status()
         self.assertNotIn('spatial', self.transport.requests[-1])
 
+    def test_scene_feed_comparison_is_a_dedicated_mutation_with_no_setting_write(self):
+        client = self.client(lambda r: response(r, scene_feed=dict(comparison=r['source'])))
+        for source in ('auto', 'estimated', 'native'):
+            self.assertEqual(client.scene_feed('compare', source=source)['scene_feed']['comparison'], source)
+            sent = self.transport.requests[-1]
+            self.assertEqual(sent, dict(op='scene_feed', action='compare', id=sent['id'], source=source))
+        for action, args in [('compare', {}), ('compare', dict(source=1)), ('compare', dict(source='both')),
+                             ('read', dict(source='native')), ('compare', dict(source='auto', frames=8)),
+                             ('arm', dict(source='auto', output_directory='test', frames=1))]:
+            with self.subTest(action=action, args=args), self.assertRaises(ValueError):
+                client.scene_feed(action, **args)
+        self.assertEqual(len(self.transport.requests), 3)
+
+    def test_layer_pixel_pair_is_an_explicit_scene_request(self):
+        client = self.client()
+        client.scene_feed('layer_pixels', layer_pixels=(0, 8192))
+        sent = self.transport.requests[-1]
+        self.assertEqual(sent, dict(op='scene_feed', action='layer_pixels', id=sent['id'], left=0, top=8192))
+        client.scene_feed('layer_cancel')
+        self.assertEqual(self.transport.requests[-1]['action'], 'layer_cancel')
+        for action, patch in [('read', [0, 0]), ('layer_pixels', [-1, 0]), ('layer_pixels', [0, 16321]),
+                              ('layer_pixels', [True, 0]), ('layer_pixels', None)]:
+            with self.assertRaises(ValueError):
+                client.scene_feed(action, layer_pixels=patch)
+        self.assertEqual(len(self.transport.requests), 2)
+
+    def test_scene_feed_lost_comparison_queries_only_the_original_receipt(self):
+        def handle(request):
+            if request['op'] == 'scene_feed':
+                raise TimeoutError()
+            return response(request, receipt=response(self.transport.requests[0], scene_feed=dict(comparison='auto')))
+
+        client = self.client(handle)
+        reply = client.scene_feed('compare', source='auto')
+        self.assertEqual(reply['scene_feed']['comparison'], 'auto')
+        original, query = self.transport.requests
+        self.assertEqual((query['op'], query['query_id']), ('status', original['id']))
+        self.assertEqual(*self.transport.deadlines)
+
     def test_status_and_typed_single_setting_have_distinct_ids_and_bound_deadlines(self):
         client = self.client()
         client.status()
@@ -107,6 +146,17 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.hdr_roi_capture('status', roi=(0, 0, 1, 1))
         self.assertEqual(len(self.transport.requests), 2)
+
+    def test_native_ui_alpha_preflight_uses_existing_transport(self):
+        client = self.client()
+        client.native_ui_alpha_preflight()
+        for action in ('arm', 'stop'):
+            client.native_ui_alpha_preflight(action)
+        with self.assertRaises(ValueError):
+            client.native_ui_alpha_preflight('enable')
+        self.assertEqual([r['action'] for r in self.transport.requests], ['status', 'arm', 'stop'])
+        self.assertTrue(all(r['op'] == 'native_ui_alpha_preflight' and set(r) == {'id', 'op', 'action'}
+                            for r in self.transport.requests))
 
     def test_sr_output_marker_has_explicit_stage_and_read_only_default(self):
         client = self.client()
@@ -346,6 +396,38 @@ class ClientTests(unittest.TestCase):
         self.assertNotEqual(initial['id'], confirmed['id'])
         self.assertEqual(confirmed['confirm'], dict(identity=response(initial)['identity'], changes={'NRPasses': 2}))
         self.assertEqual(self.transport.deadlines[-2], self.transport.deadlines[-1])
+
+    def test_profile_slot_cli_and_confirmation(self):
+        def handle(request):
+            reply = response(request, profile=dict(active=4, pending=False, saved=True))
+            if request.get('action') == 'restore' and 'confirm' not in request:
+                reply.update(ok=False, status='confirmation_required',
+                             changes=dict(restore_official_slot=request['slot'], serial=12, revision=7))
+            return reply
+
+        client = self.client(handle)
+        self.assertTrue(client.profile_slot()['profile']['saved'])
+        for slot in range(1, 7):
+            client.profile_slot('switch', slot)
+        self.assertEqual([r.get('slot') for r in self.transport.requests], [None, 1, 2, 3, 4, 5, 6])
+        self.assertTrue(all(r['op'] == 'profile_slot' for r in self.transport.requests))
+        self.assertEqual(client.profile_slot('restore', 1)['status'], 'confirmation_required')
+        argv = ['dev_control.py', '--pid', '42', '--process-created', '123', 'profile-slot', 'restore', '3', '--confirm']
+        with (mock.patch.object(dev, 'Client', return_value=client),
+              mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO())):
+            self.assertEqual(dev.main(), 0)
+        proposal, confirmed = self.transport.requests[-2:]
+        self.assertEqual((proposal['action'], proposal['slot']), ('restore', 3))
+        self.assertNotEqual(proposal['id'], confirmed['id'])
+        self.assertEqual(confirmed['confirm'], {k: handle(proposal)[k] for k in ('identity', 'changes')})
+        self.assertEqual(*self.transport.deadlines[-2:])
+        count = len(self.transport.requests)
+        for action, slot, confirm in [('switch', 0, False), ('switch', 7, False), ('switch', True, False),
+                                      ('restore', 4, True), ('switch', 1, True), ('status', 1, False),
+                                      ('clear', 4, False), ('restore', 1, 1)]:
+            with self.subTest(action=action, slot=slot), self.assertRaises(ValueError):
+                client.profile_slot(action, slot, confirm=confirm)
+        self.assertEqual(len(self.transport.requests), count)
 
     def test_reset_nr_has_no_setting_or_confirmation_parameters(self):
         client = self.client()

@@ -40,6 +40,7 @@ void RunMonitorPerformanceCases(const Check& check) {
             : scene == 7 ? "passive_detailed" : scene == 8 ? "passive_trends" : "menu_trends";
         runtime::monitor_requested = hud;
         runtime::hud_overlay_open = menu;
+        runtime::ui_monitor_edit_requested = scene == 4 || scene == 5;
         runtime::monitor_snapshot = {};
         runtime::monitor_observation_epoch.fetch_add(1);
         runtime::ui_runtime_monitor_state = {.open = hud, .detailed = scene == 7};
@@ -111,5 +112,6 @@ void RunMonitorPerformanceCases(const Check& check) {
   }
   runtime::monitor_requested = false;
   runtime::hud_overlay_open = false;
+  runtime::ui_monitor_edit_requested = false;
   std::puts("Monitor CPU benchmark passed; synthetic host/model inputs, no GPU timings or game P95/P99 claim.");
 }

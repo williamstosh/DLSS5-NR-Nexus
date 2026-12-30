@@ -71,3 +71,90 @@ foreach ($case in $lfCases) {
     }
 }
 "PASS VFG release source-form scope: $($lfCases.Count) trailing-LF and changed-content checks."
+
+# Standard test retention may remove the binary that was produced and tested,
+# but it must not make a missing true input or changed receipt acceptable.
+. (Join-Path $PSScriptRoot 'test-support.ps1')
+$cleanupRoot = Join-Path (Split-Path -Parent $PSScriptRoot) ('tmp/release-fixture-receipt-' + [guid]::NewGuid().ToString('N'))
+$fixtureDirectory = Join-Path $cleanupRoot 'scene-fixture'
+Assert-TestArtifactPath $fixtureDirectory
+[void][IO.Directory]::CreateDirectory($fixtureDirectory)
+$manifest = Join-Path $fixtureDirectory 'inputs.json'
+$statePath = Join-Path $fixtureDirectory 'artifact-lifecycle.json'
+$resultPath = Join-Path $fixtureDirectory 'result.json'
+$fixture = Join-Path $fixtureDirectory 'fixture.exe'
+$commit = 'a' * 40
+$entry = @{path=$fixture;sha256='B' * 64}
+$entries = @($entry)
+$manifestText = ConvertTo-Json -InputObject $entries
+[IO.File]::WriteAllText($manifest, $manifestText)
+[IO.File]::WriteAllText((Join-Path $fixtureDirectory 'test.stdout.log'), 'PASS fixture')
+$state = @{schema='nr-nexus-test-output/1';entry='run-tests.ps1';status='Passed';sourceCommit=$commit;
+    mode='Standard';keepRawArtifacts=$false;cleanupErrors=@();fixtureExecutable='fixture.exe';
+    cleanup=@(@{kind='fixture-executable';path='fixture.exe';bytes=128})}
+$result = @{suite='scene-fixture';build='passed';run='passed';buildIdentity=@{
+    source=@{commit=$commit};mode='Off';softwareOnly=$true;executable='fixture.exe';
+    inputsSha256=(Get-FileHash -LiteralPath $manifest).Hash;executableSha256=$entry.sha256}}
+[IO.File]::WriteAllText($statePath, (ConvertTo-Json $state -Depth 6))
+[IO.File]::WriteAllText($resultPath, (ConvertTo-Json $result -Depth 6))
+if (!(Get-ReleaseAllCleanedFixtureOutput $manifest $entry $commit) -or
+    !(Test-ReleaseAllManifestInputs $entries @{} @{commit=$commit;runnerPath='';runnerHashes=@();supportPath='';supportHashes=@()} $manifest)) {
+    throw 'A legitimately cleaned fixture output was not accepted.'
+}
+if ((Get-ReleaseAllCleanedFixtureOutput $manifest @{path=$fixture;sha256='C' * 64} $commit) -or
+    (Get-ReleaseAllCleanedFixtureOutput $manifest @{path=(Join-Path $fixtureDirectory 'missing-source.hpp');sha256=$entry.sha256} $commit) -or
+    (Get-ReleaseAllCleanedFixtureOutput $manifest $entry ('d' * 40))) {
+    throw 'An incorrect output identity or missing source input was accepted.'
+}
+[IO.File]::WriteAllText($manifest, $manifestText + "`n")
+if (Get-ReleaseAllCleanedFixtureOutput $manifest $entry $commit) { throw 'A changed manifest was accepted.' }
+[IO.File]::WriteAllText($manifest, $manifestText)
+$state.cleanup = @()
+[IO.File]::WriteAllText($statePath, (ConvertTo-Json $state -Depth 6))
+if (Get-ReleaseAllCleanedFixtureOutput $manifest $entry $commit) { throw 'A missing cleanup receipt was accepted.' }
+$state.cleanup = @(@{kind='fixture-executable';path='fixture.exe';bytes=128})
+[IO.File]::WriteAllText($statePath, (ConvertTo-Json $state -Depth 6))
+$result.run = 'failed'
+[IO.File]::WriteAllText($resultPath, (ConvertTo-Json $result -Depth 6))
+if (Get-ReleaseAllCleanedFixtureOutput $manifest $entry $commit) { throw 'A failed test receipt was accepted.' }
+$result.run = 'passed'
+[IO.File]::WriteAllText($resultPath, (ConvertTo-Json $result -Depth 6))
+[IO.File]::WriteAllText($fixture, 'different executable')
+if ((Get-ReleaseAllCleanedFixtureOutput $manifest $entry $commit) -or
+    (Test-ReleaseAllManifestInputs $entries @{} @{commit=$commit;runnerPath='';runnerHashes=@();supportPath='';supportHashes=@()} $manifest)) {
+    throw 'A present executable with different bytes bypassed normal input validation.'
+}
+'PASS cleaned fixture evidence: exact receipt accepted; incorrect source, identity, manifest, cleanup, test result and present bytes rejected.'
+
+# Dependency-level proof: normalized output location only; actual compile
+# switches, include search order and source identity are not normalized away.
+$oldDir=Join-Path $cleanupRoot 'old'
+$newDir=Join-Path $cleanupRoot 'new'
+if (!(Test-ReleaseAllArguments @('/DTEST=1',"/Fo$oldDir/a.obj","/Fe$oldDir/a.exe") $oldDir @('/DTEST=1',"/Fo$newDir/a.obj","/Fe$newDir/a.exe") $newDir)) {
+    throw 'Equivalent actual compile invocations were rejected.'
+}
+if (Test-ReleaseAllArguments @('/DTEST=1',"/Fo$oldDir/a.obj") $oldDir @('/DTEST=2',"/Fo$newDir/a.obj") $newDir) {
+    throw 'Changed compile definition accepted.'
+}
+$inc=Join-Path $cleanupRoot 'include'
+$other=Join-Path $cleanupRoot 'other'
+[void][IO.Directory]::CreateDirectory($inc)
+[void][IO.Directory]::CreateDirectory($other)
+$translation=Join-Path $other 'test.cpp'
+[IO.File]::WriteAllText($translation, "#include <same.hpp> `n#if __has_include(<maybe.hpp>)`n#endif")
+if (!(Test-ReleaseAllAddedInclude @((Join-Path $inc 'same.hpp')) @($translation) @("/I$inc")) -or
+    !(Test-ReleaseAllAddedInclude @((Join-Path $inc 'maybe.hpp')) @($translation) @("/I$inc")) -or
+    (Test-ReleaseAllAddedInclude @((Join-Path $inc 'unrelated.hpp')) @($translation) @("/I$inc")) -or
+    (Test-ReleaseAllAddedInclude @((Join-Path $cleanupRoot 'foreign/same.hpp')) @($translation) @("/I$inc"))) {
+    throw 'Added/shadow include search did not follow actual source and include roots.'
+}
+'PASS dependency-level argument identity and include shadowing: 6 positive/negative controls.'
+$sysLib='C:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/um/x64/user32.lib'
+$sdkHeader='C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um/windows.h'
+if (!(Test-ReleaseAllHistoricalSystemLibrary $sysLib @('user32.lib') @($sdkHeader)) -or
+    (Test-ReleaseAllHistoricalSystemLibrary $sysLib @($sysLib) @($sdkHeader)) -or
+    (Test-ReleaseAllHistoricalSystemLibrary $sysLib @('user32.lib') @($sdkHeader.Replace('26100','22000'))) -or
+    (Test-ReleaseAllHistoricalSystemLibrary 'D:/vendor/user32.lib' @('user32.lib') @($sdkHeader))) {
+    throw 'Historical named MSVC SDK provenance accepted a different or explicit vendor input.'
+}
+'PASS historical named system-library provenance: 4 scoped controls.'

@@ -17,6 +17,7 @@
 #include <cstdio>
 #endif
 
+#include "../temporal/scene_depth_direction.hpp"
 #include "depth_gl_source.hpp"
 #include "gl_api.hpp"
 
@@ -86,6 +87,14 @@ struct State {
   GLuint framebuffer = 0;
   bool whole = false;
   GLenum comparison = GL_NEVER;
+  bool local_write = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Only the first failing check. Later GL queries may never run.
+  struct Limit {
+    const char* kind = "none";
+    double a = 0, b = 0, c = 0, d = 0;
+  } limit;
+#endif
 };
 
 struct Target {
@@ -94,6 +103,11 @@ struct Target {
   uint64_t birth = 0, frame = 0;
   GLuint framebuffer = 0;
   int direction = 0;
+  bool undirected_clear = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const char* clear_issue = "no_clear";
+  State::Limit clear_limit;
+#endif
 };
 
 // Per-device CPU evidence. No GL call, allocation or search over all
@@ -107,10 +121,10 @@ class Selection {
   Scope previous_scope_;
   bool pending_ = false;
 
-  Target* Match(uint64_t handle) {
+  Target* Match(uint64_t handle, const State& state) {
     const auto it = targets_.find(handle);
     if (it == targets_.end()) {
-      invalid_ = true;
+      Reject("unknown_target", handle, &state);
       return nullptr;
     }
     auto& target = it->second;
@@ -120,6 +134,17 @@ class Selection {
   }
 
  public:
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct FrameEvidence {
+    uint32_t clears = 0, writes = 0;
+    const char* reject = "none";
+    uint64_t handle = 0;
+    int64_t fbo = -1;
+    GLenum comparison = 0;
+    int expected = 0;
+    State::Limit limit;
+  } observed;
+#endif
   Scope scope;
   uint64_t frame = 0;
 
@@ -128,6 +153,9 @@ class Selection {
     pending_ = false;
     frame = chosen_ = previous_birth_ = 0;
     invalid_ = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    observed = {};
+#endif
   }
   bool Watching() const noexcept { return frame && !invalid_; }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -147,11 +175,26 @@ class Selection {
     return e;
   }
 #endif
-  void Reject() noexcept { if (frame) invalid_ = true; }
+  void Reject([[maybe_unused]] const char* reason = "other", [[maybe_unused]] uint64_t handle = 0,
+              [[maybe_unused]] const State* state = nullptr, [[maybe_unused]] int expected = 0) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (Watching()) {
+      observed.reject = reason;
+      observed.handle = handle;
+      observed.expected = expected;
+      if (state) {
+        if (state->handle) observed.fbo = state->framebuffer;
+        if (state->comparison != GL_NEVER) observed.comparison = state->comparison;
+        observed.limit = state->limit;
+      }
+    }
+#endif
+    if (frame) invalid_ = true;
+  }
   void Destroy(uint64_t handle) {
     const auto it = targets_.find(InvalidationKey(handle));
     if (it == targets_.end()) return;
-    if (frame && it->second.frame == frame) Reject();
+    if (frame && it->second.frame == frame) Reject("destroy", it->first);
     targets_.erase(it);
   }
 
@@ -172,36 +215,70 @@ class Selection {
     if (!Watching()) return;
     handle = InvalidationKey(handle);
     if (const auto it = targets_.find(handle); it != targets_.end()) {
-      if (handle == chosen_) Reject();
+      if (handle == chosen_) Reject("overwrite", handle);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (it->second.frame == frame) it->second.clear_issue = "overwritten_clear";
+#endif
       // A copy after the clear also invalidates an as-yet unwritten target.
-      if (it->second.frame == frame) it->second.direction = 0;
+      if (it->second.frame == frame) {
+        it->second.direction = 0;
+        it->second.undirected_clear = false;
+      }
     }
   }
 
   void Clear(uint64_t view, const State& state, float value) {
     if (!Watching()) return;
-    auto* target = Match(view);
+    auto* target = Match(view, state);
     if (!target) return;
     const bool first = target->frame != frame;
     target->frame = frame;
     target->framebuffer = state.framebuffer;
     const bool consistent = (view == DEFAULT_DEPTH) == (state.framebuffer == 0);
-    target->direction = first && consistent && state.whole && state.handle == view
-        ? (value == 1.f ? 1 : value == 0.f ? -1 : 0) : 0;
-    if (chosen_ == view) Reject();
+    const bool full = first && consistent && state.whole && state.handle == view;
+    const auto reversed = scene_depth::FromClear(value);
+    target->direction = full && reversed ? (*reversed ? -1 : 1) : 0;
+    target->undirected_clear = full && !reversed;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++observed.clears;
+    target->clear_limit = state.limit;
+    target->clear_issue = !first ? "repeat_clear" : !consistent || state.handle != view ? "clear_target"
+        : !state.whole ? "partial_clear" : "clear_value";
+#endif
+    if (chosen_ == view) Reject("late_clear", view, &state);
   }
 
   bool Draw(const State& state) {
     if (!Watching() || !state.handle || state.comparison == GL_NEVER) return false;
-    auto* target = Match(state.handle);
+    // Scissored surfaces and foreground depth slices are not competing
+    // full scenes. They still write device Z into an already chosen image.
+    if (state.local_write && chosen_ != state.handle) return false;
+    auto* target = Match(state.handle, state);
     if (!target) return false;
     const int direction = state.comparison == GL_LESS || state.comparison == GL_LEQUAL ? 1
         : state.comparison == GL_GREATER || state.comparison == GL_GEQUAL ? -1 : 0;
+    if (target->undirected_clear && direction) {
+      target->direction = direction;
+      target->undirected_clear = false;
+    }
     if (!target->supported || target->frame != frame || !direction || target->direction != direction
-        || target->framebuffer != state.framebuffer || !state.whole || (chosen_ && chosen_ != state.handle)) {
+        || target->framebuffer != state.framebuffer || (!state.whole && !state.local_write)
+        || (chosen_ && chosen_ != state.handle)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const bool current = target->frame == frame;
+      const char* reason = !target->supported ? "unsupported" : !current ? "no_clear" : !direction ? "comparison"
+          : !target->direction ? target->clear_issue : target->direction != direction ? "direction"
+          : target->framebuffer != state.framebuffer ? "framebuffer" : !state.whole ? "partial_draw" : "competing";
+      Reject(reason, state.handle, &state, current ? target->direction : 0);
+      if (target->supported && current && direction && !target->direction) observed.limit = target->clear_limit;
+#else
       Reject();
+#endif
       return false;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++observed.writes;
+#endif
     return std::exchange(chosen_, state.handle) == 0;
   }
 
@@ -229,6 +306,9 @@ class Selection {
     frame = chosen_ = 0;
     pending_ = true;
     invalid_ = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    observed = {};
+#endif
     return result;
   }
 
@@ -252,7 +332,6 @@ struct Native {
   Status status = nullptr;
   ReadDC read_dc = nullptr;
   HGLRC context = nullptr;
-  bool clip_control = false;
 
   bool Load(HGLRC rc) {
     // Official ReShade creates OpenGL add-on queues only on 4.3+.
@@ -264,20 +343,6 @@ struct Native {
     status = gl::Proc<Status>("glCheckFramebufferStatus");
     read_dc = gl::Proc<ReadDC>("wglGetCurrentReadDCARB");
     if (!attachment || !status) return false;
-    clip_control = major > 4 || minor >= 5;
-    if (!clip_control) {
-      const auto get = gl::Proc<const GLubyte*(APIENTRY*)(GLenum, GLuint)>("glGetStringi");
-      if (!get) return false;
-      GLint count = 0;
-      glGetIntegerv(0x821D /* GL_NUM_EXTENSIONS */, &count);
-      for (GLint i = 0; i < count; ++i) {
-        const auto* name = reinterpret_cast<const char*>(get(GL_EXTENSIONS, i));
-        if (name && !std::strcmp(name, "GL_ARB_clip_control")) {
-          clip_control = true;
-          break;
-        }
-      }
-    }
     context = rc;
     return true;
   }
@@ -319,15 +384,27 @@ struct Native {
         GLint level = -1, layered = GL_TRUE;
         attachment(gl::DRAW_FRAMEBUFFER, DEPTH_ATTACHMENT, 0x8CD2 /* TEXTURE_LEVEL */, &level);
         attachment(gl::DRAW_FRAMEBUFFER, DEPTH_ATTACHMENT, 0x8DA7 /* LAYERED */, &layered);
-        if (level != 0 || layered) return true;
+        if (level != 0 || layered) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          state.limit = {"subresource", double(level), double(layered)};
+#endif
+          return true;
+        }
       }
       if (clear && status(gl::DRAW_FRAMEBUFFER) != gl::FRAMEBUFFER_COMPLETE) return true;
     }
+    bool local = false;
     if (glIsEnabled(GL_SCISSOR_TEST)) {
       GLint box[4]{};
       glGetIntegerv(GL_SCISSOR_BOX, box);
       if (box[0] || box[1] || box[2] != static_cast<GLint>(scope.width)
-          || box[3] != static_cast<GLint>(scope.height)) return true;
+          || box[3] != static_cast<GLint>(scope.height)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        state.limit = {"scissor", double(box[0]), double(box[1]), double(box[2]), double(box[3])};
+#endif
+        if (clear) return true;
+        local = true;
+      }
     }
     // glClear ignores the viewport and depth range.
     if (!clear) {
@@ -335,16 +412,22 @@ struct Native {
       GLdouble range[2]{};
       glGetFloatv(GL_VIEWPORT, vp);
       glGetDoublev(GL_DEPTH_RANGE, range);
-      if (vp[0] != 0 || vp[1] != 0 || vp[2] != static_cast<float>(scope.width)
-          || vp[3] != static_cast<float>(scope.height) || range[0] != 0 || range[1] != 1) return true;
-      if (clip_control) {
-        GLint origin = 0, mode = 0;
-        glGetIntegerv(0x935C /* GL_CLIP_ORIGIN */, &origin);
-        glGetIntegerv(0x935D /* GL_CLIP_DEPTH_MODE */, &mode);
-        if (origin != 0x8CA1 /* GL_LOWER_LEFT */ || mode != 0x935E /* GL_NEGATIVE_ONE_TO_ONE */) return true;
+      const bool partial = vp[0] != 0 || vp[1] != 0 || vp[2] != static_cast<float>(scope.width)
+          || vp[3] != static_cast<float>(scope.height);
+      // The comparison and clear describe stored device Z after all clip
+      // and range transforms. Both full ranges can cover the scene.
+      const bool full = (range[0] == 0 && range[1] == 1) || (range[0] == 1 && range[1] == 0);
+      if (partial || !full) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        state.limit = partial
+            ? State::Limit{"viewport", vp[0], vp[1], vp[2], vp[3]}
+            : State::Limit{"range", range[0], range[1]};
+#endif
+        local = true;
       }
     }
-    state.whole = true;
+    state.local_write = local;
+    state.whole = !local;
     return true;
   }
 };
@@ -495,7 +578,7 @@ inline void Inspect(api::command_list* list, api::resource_view view, const floa
   Visit(device, [&](Device& owner) {
     if (!owner.pick.Watching()) return;
     if (owner.pick.scope.list != list) {
-      owner.pick.Reject();
+      owner.pick.Reject("list");
       return;
     }
     frame = owner.pick.frame;
@@ -523,7 +606,7 @@ inline void Inspect(api::command_list* list, api::resource_view view, const floa
     }
     owner.rejected_reads += !valid;
 #endif
-    if (!valid || owner.pick.frame != frame) owner.pick.Reject();
+    if (!valid || owner.pick.frame != frame) owner.pick.Reject(valid ? "frame" : "read");
     else if (clear) {
       state.whole &= rects == 0;
       owner.pick.Clear(view.handle, state, *clear);
@@ -561,35 +644,54 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
   if (depth) Inspect(list, view, depth, count);
   return false;
 }
-inline void Invalidate(api::command_list* list) noexcept {
+inline void Invalidate(api::command_list* list, const char* reason) noexcept {
   if (!observing.load(std::memory_order_acquire) || ScopedIgnore::Active()) return;
-  Visit(list->get_device(), [](Device& owner) { owner.pick.Reject(); });
+  Visit(list->get_device(), [reason](Device& owner) { owner.pick.Reject(reason); });
 }
 inline bool Indirect(api::command_list* list, api::indirect_command type, api::resource, uint64_t,
                       uint32_t, uint32_t) noexcept {
-  if (type == api::indirect_command::draw || type == api::indirect_command::draw_indexed) Invalidate(list);
+  if (type == api::indirect_command::draw || type == api::indirect_command::draw_indexed) Invalidate(list, "indirect");
   return false;
 }
 inline void Viewport(api::command_list* list, uint32_t first, uint32_t count, const api::viewport*) noexcept {
-  if (first || count != 1) Invalidate(list);
+  if (first || count != 1) Invalidate(list, "viewports");
 }
 
 inline void Overwrite(api::device* device, api::resource dest) noexcept {
   if (!observing.load(std::memory_order_acquire) || ScopedIgnore::Active()) return;
   Visit(device, [&](Device& owner) { owner.pick.Overwrite(dest.handle); });
 }
+// Texture-copy callbacks are shared by every ReShade backend. Resolve a
+// GL command list through its existing queue registration, not by dereferencing
+// a foreign (or absent) command list before checking that GL is observing.
+inline void Overwrite(api::command_list* list, api::resource dest) noexcept {
+  if (!observing.load(std::memory_order_acquire) || !list || ScopedIgnore::Active()) return;
+  std::lock_guard lock(gate);
+  for (auto& [device, owner] : devices) {
+    const auto registered = std::any_of(owner.queues.begin(), owner.queues.end(),
+        [list](const auto& queue) { return queue.second == list; });
+    if (!registered) continue;
+    try {
+      owner.pick.Overwrite(dest.handle);
+    } catch (...) {
+      owner.pick.Reset();
+      Refresh();
+    }
+    return;
+  }
+}
 inline bool Copy(api::command_list* list, api::resource, api::resource dest) noexcept {
-  Overwrite(list->get_device(), dest);
+  Overwrite(list, dest);
   return false;
 }
 inline bool Region(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
                    api::resource dest, uint32_t, const api::subresource_box*, api::filter_mode) noexcept {
-  Overwrite(list->get_device(), dest);
+  Overwrite(list, dest);
   return false;
 }
 inline bool Resolve(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
                     api::resource dest, uint32_t, uint32_t, uint32_t, uint32_t, api::format) noexcept {
-  Overwrite(list->get_device(), dest);
+  Overwrite(list, dest);
   return false;
 }
 inline bool Upload(api::device* device, const api::subresource_data&, api::resource dest,
@@ -599,7 +701,7 @@ inline bool Upload(api::device* device, const api::subresource_data&, api::resou
 }
 inline bool BufferUpload(api::command_list* list, api::resource, uint64_t, uint32_t, uint32_t,
                          api::resource dest, uint32_t, const api::subresource_box*) noexcept {
-  Overwrite(list->get_device(), dest);
+  Overwrite(list, dest);
   return false;
 }
 
@@ -623,7 +725,7 @@ inline Source Seal(api::command_queue* queue, api::swapchain* chain) noexcept {
   Source result;
 #if defined(NR_NEXUS_DEV_CONTROL)
   internal::ColorHint hint;
-  char diagnostic[512]{};
+  char diagnostic[1024]{};
 #endif
   internal::Visit(queue->get_device(), [&](internal::Device& owner) {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -632,17 +734,22 @@ inline Source Seal(api::command_queue* queue, api::swapchain* chain) noexcept {
     if (now >= owner.next_report) {
       owner.next_report = now + 1000;
       const auto e = owner.pick.InspectCurrent();
+      const auto& sample = owner.pick.observed;
       std::snprintf(diagnostic, sizeof(diagnostic),
           "NR-BRIDGE depth_gl evidence=cpu_events identified=%u owner=%u queues=%zu chains=%zu frame=%llu "
           "pending=%u invalid=%u targets=%zu default_known=%u default_supported=%u default_direction=%d "
           "chosen=0x%llx clears=%u whole_clears=%u draws=%u whole_draws=%u failed_reads=%u "
-          "clear_handle=0x%llx draw_handle=0x%llx size=%ux%u",
+          "clear_handle=0x%llx draw_handle=0x%llx size=%ux%u frame_clears=%u frame_writes=%u "
+          "first_reject=%s reject_target=0x%llx same_target=%u fbo=%lld compare=0x%x expected=%d "
+          "limit=%s values=%.9g,%.9g,%.9g,%.9g",
           static_cast<unsigned>(scope.context != nullptr), static_cast<unsigned>(owner.Owns(scope)),
           owner.queues.size(), owner.chains.size(), owner.pick.frame,
           static_cast<unsigned>(e.pending), static_cast<unsigned>(e.invalid), e.targets, static_cast<unsigned>(e.known),
           static_cast<unsigned>(e.supported), e.direction, e.chosen, owner.clear_events, owner.whole_clears,
           owner.draw_events, owner.whole_draws, owner.rejected_reads, owner.last_clear, owner.last_draw,
-          scope.width, scope.height);
+          scope.width, scope.height, sample.clears, sample.writes, sample.reject, sample.handle,
+          static_cast<unsigned>(sample.handle && sample.handle == e.chosen), sample.fbo, sample.comparison,
+          sample.expected, sample.limit.kind, sample.limit.a, sample.limit.b, sample.limit.c, sample.limit.d);
       owner.clear_events = owner.whole_clears = owner.draw_events = owner.whole_draws = owner.rejected_reads = 0;
     }
 #endif
@@ -657,8 +764,8 @@ inline Source Seal(api::command_queue* queue, api::swapchain* chain) noexcept {
   return result;
 }
 
-// Only the active same-frame consumer renews evidence for the next interval.
-// Do not call this from delayed relay paths or when the SR request is absent.
+// Capture is armed for the next source interval. A delayed keyed relay
+// keeps the sealed result with its own color and never renews it here.
 inline bool Request(api::command_queue* queue, api::swapchain* chain) noexcept {
   if (!enabled || !queue || ScopedIgnore::Active()) return false;
   const auto scope = internal::Identify(queue, chain);

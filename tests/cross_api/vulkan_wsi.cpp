@@ -6,21 +6,30 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan_test_api_stubs.hpp>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <vector>
+#include <tuple>
 
 #include "../../bridge/vk_fullscreen.hpp"
 #include "../../bridge/vulkan.hpp"
+#include "../../temporal/scene_rule.hpp"
+#include "../../third_party/mfg-unlocker/tests/scene_feed/vulkan_camera_truth.h"
 #include "parity_receipt.hpp"
 
 namespace {
 using namespace reshade::api;
 namespace bridge = renodx::addons::dlss5::bridge;
 namespace wsi = bridge::vulkan_wsi;
+namespace rules = renodx::addons::dlss5::scene_feed::database;
 using Fse = bridge::VulkanFullscreen;
 using Request = wsi::Request;
+
+bool rule_route = true, rule_located = false, rule_retired = false;
 
 void Check(bool condition, const char* label) {
   if (!condition) throw std::runtime_error(label);
@@ -37,6 +46,7 @@ VkDevice device1 = reinterpret_cast<VkDevice>(&device_key);
 VkDevice device2 = reinterpret_cast<VkDevice>(&other_key);
 VkQueue queue1 = reinterpret_cast<VkQueue>(&queue_key);
 VkDevice output_device = device1;
+uint32_t expected_extensions = 0;
 VkLayerInstanceLink instance_tail{};
 VkLayerDeviceLink device_tail{};
 const HWND WINDOW = static_cast<HWND>(ULongToHandle(123));
@@ -83,7 +93,7 @@ VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDeviceCreateInfo*
                                  const VkAllocationCallbacks*, VkDevice* out) {
   Check(gpu == physical && static_cast<const VkLayerDeviceCreateInfo*>(info->pNext)->u.pLayerInfo == &device_tail,
         "device link");
-  Check(info->enabledExtensionCount == 3, "do not force extra extensions");
+  Check(info->enabledExtensionCount == expected_extensions, "do not force extra extensions");
   *out = output_device;
   return VK_SUCCESS;
 }
@@ -158,6 +168,8 @@ VkResult VKAPI_CALL WaitForPresentKHR(VkDevice, VkSwapchainKHR, uint64_t, uint64
 void VKAPI_CALL SetHdrMetadataEXT(VkDevice, uint32_t, const VkSwapchainKHR*, const VkHdrMetadataEXT*) { ++hdr_calls; }
 void VKAPI_CALL OtherCommand() {}
 
+#include "vulkan_wsi_depth.hpp"
+
 PFN_vkVoidFunction VKAPI_CALL NextDevice(VkDevice, const char* name) {
 #define ENTRY(fn) if (!std::strcmp(name, "vk" #fn)) return std::bit_cast<PFN_vkVoidFunction>(&fn)
   ENTRY(DestroyDevice);
@@ -169,7 +181,7 @@ PFN_vkVoidFunction VKAPI_CALL NextDevice(VkDevice, const char* name) {
   ENTRY(SetHdrMetadataEXT);
   ENTRY(WaitForPresentKHR);
   ENTRY(OtherCommand);
-  return nullptr;
+  return depth_mock::Resolve(name);
 }
 
 PFN_vkVoidFunction VKAPI_CALL NextInstance(VkInstance, const char* name) {
@@ -200,7 +212,9 @@ void Exercise(HMODULE module, bool mock_window) {
   VkLayerInstanceLink link{&instance_tail, NextInstance, NextInstance};
   VkLayerInstanceCreateInfo il{.sType = VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO, .function = VK_LAYER_LINK_INFO};
   il.u.pLayerInfo = &link;
-  const VkInstanceCreateInfo ii{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pNext = &il};
+  const VkApplicationInfo app{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .apiVersion = mock_window ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1};
+  const VkInstanceCreateInfo ii{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pNext = &il, .pApplicationInfo = &app};
   VkInstance current{};
   Check(std::bit_cast<PFN_vkCreateInstance>(gi(nullptr, "vkCreateInstance"))(&ii, nullptr, &current) == VK_SUCCESS,
         "instance create");
@@ -208,13 +222,26 @@ void Exercise(HMODULE module, bool mock_window) {
 #define I(fn) std::bit_cast<PFN_vk##fn>(gi(instance, "vk" #fn))
 #define D(fn) std::bit_cast<PFN_vk##fn>(gd(device1, "vk" #fn))
   const char* extensions[]{VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME,
-                           VK_EXT_HDR_METADATA_EXTENSION_NAME};
+                           VK_EXT_HDR_METADATA_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
+                           VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME};
+  expected_extensions = mock_window ? 3u : 5u;
   for (auto device : {device1, device2}) {
     output_device = device;
     VkLayerDeviceLink next{&device_tail, NextInstance, NextDevice};
     VkLayerDeviceCreateInfo dl{.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, .function = VK_LAYER_LINK_INFO};
     dl.u.pLayerInfo = &next;
-    VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &dl, .enabledExtensionCount = 3,
+    VkLayerDeviceCreateInfo child{.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, .function = VK_LOADER_DATA_CALLBACK};
+    child.u.pfnSetDeviceLoaderData = depth_mock::LoaderData;
+    dl.pNext = &child;
+    constexpr float priorities[]{1.f, 1.f};
+    const VkDeviceQueueCreateInfo families[]{
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = priorities},
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 1, .queueCount = 2, .pQueuePriorities = priorities},
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 2, .queueCount = 1, .pQueuePriorities = priorities},
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT,
+         .queueFamilyIndex = 2, .queueCount = 1, .pQueuePriorities = priorities}};
+    VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &dl,
+                          .queueCreateInfoCount = 4, .pQueueCreateInfos = families, .enabledExtensionCount = expected_extensions,
                           .ppEnabledExtensionNames = extensions};
     VkDevice created{};
     Check(I(CreateDevice)(physical, &di, nullptr, &created) == VK_SUCCESS && created == device, "device create");
@@ -254,6 +281,10 @@ void Exercise(HMODULE module, bool mock_window) {
             && (support.fullScreenExclusiveSupported != VK_FALSE) == !mock_window && protection.supportsProtected
             && protection.pNext == &support && caps.surfaceCapabilities.minImageCount == 2,
         "only withdraw physical exclusive support on a bound, forced source");
+  policy.mode = 2;
+  Check(query(&policy, sizeof(policy)) && from_physical(physical, &info, &caps) == VK_SUCCESS
+            && support.fullScreenExclusiveSupported, "Auto preserves physical exclusive capability");
+  policy.mode = 1;
   ++policy.window;
   Check(query(&policy, sizeof(policy)) && capabilities(physical, &info, &caps) == VK_SUCCESS
             && support.fullScreenExclusiveSupported, "preserve capability for conflicting windows");
@@ -270,6 +301,11 @@ void Exercise(HMODULE module, bool mock_window) {
   VkSwapchainKHR first{}, second{};
   next_chain = std::bit_cast<VkSwapchainKHR>(FIRST);
   Check(D(CreateSwapchainKHR)(device1, &ci, nullptr, &first) == VK_SUCCESS, "first create");
+  wsi::BindSceneRules(GetModuleHandleW(nullptr), true);
+  wsi::BindSceneRules(module, false);  // A stale owner's detach cannot withdraw this front end.
+  depth_mock::Exercise(module, gd, gi, first);
+  Check(rule_located && rule_retired && rule_route,
+        "submitted Vulkan depth reaches the Bridge rule owner and stops on detach");
   Check(observed == (mock_window ? VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT : VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT)
             && fse.fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT && latency.pNext == &fse,
         "DXVK typed pNext copied only on override");
@@ -318,6 +354,7 @@ void Exercise(HMODULE module, bool mock_window) {
   other.Attach(&chain);
   Check(other.Read(PQ).value.MaxMasteringLuminance == 602, "complete 64-bit swapchain identity");
   if (mock_window) {
+    Check(Fse::SetPolicy(&chain.owner, true, 2, WINDOW), "Auto accepted by the official WSI layer");
     Check(D(AcquireFullScreenExclusiveModeEXT)(device1, second) == VK_ERROR_INITIALIZATION_FAILED && !entered
               && Fse::Read(&chain).blocked && !Fse::Read(&chain).acquired, "owned window blocks acquire without false success");
   }
@@ -375,6 +412,9 @@ void Exercise(HMODULE module, bool mock_window) {
   Check(!Fse::Read(&chain).available, "retired");
   D(DestroyDevice)(device2, nullptr);
   D(DestroyDevice)(device1, nullptr);
+  Check(depth_mock::valid && depth_mock::msaa_images.empty() && depth_mock::msaa_views.empty()
+            && depth_mock::msaa_framebuffers.empty() && depth_mock::msaa_passes.empty(),
+        "all private resolve objects retire with the device");
   I(DestroySurfaceKHR)(instance, surface, nullptr);
   I(DestroyInstance)(instance, nullptr);
   Check(destroyed == 7 && !Fse::SetPolicy(&chain.owner, true, 1), "lifetime cleanup");
@@ -384,11 +424,37 @@ void Exercise(HMODULE module, bool mock_window) {
 
 }  // namespace
 
+extern "C" void WINAPI NexusSceneRulesV1(uint32_t size, const rules::Key* key, rules::Evidence evidence,
+                                        const rules::Recipe* recipe, rules::Reading* reading) noexcept {
+  rule_route &= !rule_retired && size == sizeof(rules::Reading) && key->api == rules::Api::VULKAN
+                && key->route == rules::Route::BRIDGE && key->layout;
+  if (evidence == rules::Evidence::LOOKUP) {
+    rule_route &= !recipe && reading;
+    if (reading && std::strcmp(key->method, "vk.depth.clear") == 0) {
+      // The submitted scene actually clears to zero (reversed).
+      reading->state = rules::State::CONFIRMED;
+      reading->recipe = {.value = "clear", .words = {0}, .count = 1};
+    }
+  } else if (evidence == rules::Evidence::LOCATED) {
+    rule_route &= recipe && !reading;
+    rule_located |= key->field == rules::Field::DEPTH;
+  } else {
+    rule_route &= recipe && !reading && evidence == rules::Evidence::CONTRADICTION
+                  && std::strcmp(key->method, "vk.depth.clear") == 0 && recipe->count == 1 && !recipe->words[0];
+    rule_retired = true;
+    // A real callback may finish while unbinding. No layer lock may
+    // span the call, and all later observations must stay local.
+    wsi::BindSceneRules(GetModuleHandleW(nullptr), false);
+  }
+}
+
 extern "C" void WINAPI ReShadeNexusSetFullscreenPolicyV1(BOOL) {}
 #ifdef _WIN64
 #pragma comment(linker, "/EXPORT:ReShadeNexusSetFullscreenPolicyV1")
+#pragma comment(linker, "/EXPORT:NexusSceneRulesV1")
 #else
 #pragma comment(linker, "/EXPORT:ReShadeNexusSetFullscreenPolicyV1=_ReShadeNexusSetFullscreenPolicyV1@4")
+#pragma comment(linker, "/EXPORT:NexusSceneRulesV1=_NexusSceneRulesV1@20")
 #endif
 
 int wmain(int argc, wchar_t** argv) {
@@ -398,6 +464,8 @@ int wmain(int argc, wchar_t** argv) {
     Check(module != nullptr, "layer load");
     Exercise(module, argv[2][0] == L'1');
     Check(FreeLibrary(module) && !wsi::Resolve(), "loader teardown");
+    wsi::BindSceneRules(GetModuleHandleW(nullptr), true);
+    Check(!wsi::Resolve(), "asynchronous notification never loads a missing layer");
     nr::test::cross_api::Receipt("vulkan-wsi");
     return 0;
   } catch (const std::exception& error) {

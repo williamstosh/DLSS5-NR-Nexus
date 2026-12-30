@@ -63,6 +63,76 @@ struct HdrDelivery : Delivery {
   backend::WindowFrameDx12 delivered;
 };
 
+void CheckHdrTransport12(dxgi::CreateFrontendDx12 create, HdrDelivery& delivery) {
+  using d3d12_test::Check;
+  constexpr auto R8 = DXGI_FORMAT_R8G8B8A8_UNORM;
+  constexpr auto R10 = DXGI_FORMAT_R10G10B10A2_UNORM;
+  constexpr auto FP16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  constexpr auto PQ = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  constexpr auto LINEAR = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+  auto application = *create.window.description;
+  application.Format = R8;
+  create.window.description = &application;
+  create.abi_version = backend::HDR_TRANSPORT_FRONTEND_ABI_VERSION;
+  create.transport_only = true;
+  auto& hdr = delivery.output;
+  const auto records = hdr.records;
+  ComPtr<IDXGISwapChain4> frontend;
+  void* owner = nullptr;
+  Check(NexusTemporalCreateFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::READY,
+        "DX12 standby HDR transport");
+  backend::HdrTargetDx12 target;
+  UINT size = sizeof(target);
+  const auto attached = [&] { return frontend->GetPrivateData(backend::HDR_OUTPUT_DXGI, &size, &target); };
+  DXGI_SWAP_CHAIN_DESC1 source{}, physical{};
+  Check(attached() == DXGI_ERROR_NOT_FOUND && frontend->Present(0, 0) == S_OK && hdr.records == records
+            && frontend->ResizeBuffers(0, 8, 8, R10, 0) == S_OK && frontend->SetColorSpace1(PQ) == S_OK
+            && frontend->Present(0, 0) == S_OK && delivery.source_space == PQ && hdr.records == records,
+        "DX12 compatible SDR and native PQ stay direct");
+  DXGI_HDR_METADATA_HDR10 metadata{.MaxMasteringLuminance = 1000};
+  backend::HdrMetadataOutputDxgi direct{}, converted{};
+  const auto read_metadata = [&](backend::HdrMetadataOutputDxgi& state) {
+    UINT bytes = sizeof(state);
+    return frontend->GetPrivateData(backend::HDR_METADATA_OUTPUT_DXGI, &bytes, &state);
+  };
+  Check(frontend->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(metadata), &metadata) == S_OK
+            && read_metadata(direct) == S_OK && direct.color_space == PQ && direct.accepted == 1
+            && frontend->ResizeBuffers(0, 8, 8, FP16, 0) == S_OK && attached() == S_OK
+            && frontend->GetDesc1(&source) == S_OK && source.Format == FP16
+            && delivery.physical->GetDesc1(&physical) == S_OK && physical.Format == R10
+            && frontend->Present(0, 0) == S_OK && hdr.records == records + 1 && hdr.last.color_space == LINEAR
+            && delivery.resized_space == PQ && delivery.result == backend::WindowResult::READY,
+        "DX12 FP16 activates one linear-to-PQ pass on the ten-bit receiver");
+  Check(frontend->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(metadata), &metadata) == S_OK
+            && read_metadata(converted) == S_OK && converted.color_space == PQ && converted.format == R10
+            && converted.generation != direct.generation && converted.accepted == direct.accepted,
+        "DX12 scRGB metadata is not credited as delivered native PQ metadata");
+  ComPtr<ID3D12Resource> held;
+  Check(SUCCEEDED(frontend->GetBuffer(0, IID_PPV_ARGS(&held))) && held->GetDesc().Format == FP16
+            && frontend->ResizeBuffers(0, 8, 8, R8, 0) == DXGI_ERROR_INVALID_CALL && attached() == S_OK,
+        "DX12 rejected resize keeps the previous transport");
+  held.Reset();
+  Check(frontend->SetColorSpace1(PQ) == S_OK && frontend->ResizeBuffers(0, 8, 8, R10, 0) == S_OK
+            && attached() == DXGI_ERROR_NOT_FOUND && frontend->Present(0, 0) == S_OK && delivery.source_space == PQ
+            && hdr.records == records + 1 && frontend->ResizeBuffers(0, 8, 8, R8, 0) == S_OK
+            && delivery.resized_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        "DX12 restores direct pre-signalled PQ then SDR");
+  frontend.Reset();
+  create.hdr = nullptr;
+  create.resolve_fsr_hudless = +[](IDXGISwapChain4*, const backend::WindowFrameDx12*, backend::FsrHudlessDx12*) noexcept {
+    return false;
+  };
+  Check(NexusTemporalCreateFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::INVALID_INPUT,
+        "DX12 transport requires an output owner");
+  create.transport_only = false;
+  application.Format = FP16;
+  Check(NexusTemporalCreateFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::READY
+            && attached() == DXGI_ERROR_NOT_FOUND && frontend->Present(0, 0) == S_OK
+            && delivery.source_space == LINEAR && delivery.physical->GetDesc1(&physical) == S_OK
+            && physical.Format == FP16 && hdr.references == 1, "DX12 resolver-only ABI retains native scRGB");
+  std::printf("hdr_transport12 standby=1 fp16_pq=1 rollback=1 native_pq=1 native_fp16=1\n");
+}
+
 // Real frontend/capture/fence test; the renderer substitute records one known
 // HDR draw, then copies marker colors into its three caller-owned resources.
 void CheckHdrHostGuiFrontend12(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 create) {
@@ -344,5 +414,8 @@ void CheckHdrFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 cre
   Check(hdr.references == 1 && hdr.retirements >= 2, "HDR release follows actual queue completion");
   std::printf("hdr_frontend12 format=%u paced=%u records=%u submitted=%u presented=%u\n",
               static_cast<unsigned>(physical.Format), static_cast<unsigned>(paced), hdr.records, hdr.submissions, hdr.presentations);
-  if (!paced) CheckHdrHostGuiFrontend12(gpu, create);
+  if (!paced) {
+    CheckHdrHostGuiFrontend12(gpu, create);
+    CheckHdrTransport12(create, delivery);
+  }
 }

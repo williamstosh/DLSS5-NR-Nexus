@@ -133,6 +133,61 @@ class UpdatePreferencesFixtureTests(unittest.TestCase):
                 self.fail('Fixture with a changed backup reached launch')
 
 
+class ExternalAddonFixtureTests(unittest.TestCase):
+    def test_re4_keeps_prepared_external_addon_settings(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            ini = root / 'ReShade.ini'
+            original = b'[ADDON]\r\nAddonPath=fixture\r\n[RenoDX.DLSS5]\r\nNRIndependentFG=0\r\n'
+            ini.write_bytes(original)
+            cfg = dict(game='re4-dx12', executable=str(root / 're4.exe'),
+                       external_addon_path=str(root / 'fixture/addon.addon64'))
+            with runner.bg3_external_addon_config(cfg, root):
+                self.assertEqual(ini.read_bytes(), original)
+            self.assertFalse((root / 'external-addon-original.ini').exists())
+
+    def test_bg3_stages_scene_feed_without_changing_retired_controls_and_restores_on_failure(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            ini = root / 'ReShade.ini'
+            original = (b'[ADDON]\r\nAddonPath=old\r\n[RenoDX.DLSS5]\r\n'
+                        b'NRSceneFeed=0\r\nNRTemporalGuideEstimation=0\r\n')
+            ini.write_bytes(original)
+            cfg = dict(executable=str(root / 'bg3.exe'), external_addon_path=str(root / 'fixture/addon.addon64'))
+            with (mock.patch.object(runner, 'process_inventory', return_value=[]),
+                  mock.patch.object(runner, 'wait_for_fixture_exit') as exited,
+                  self.assertRaisesRegex(RuntimeError, 'fixture failure')):
+                with runner.bg3_external_addon_config(cfg, root):
+                    staged = ini.read_bytes()
+                    self.assertIn(b'NRSceneFeed=1\r\n', staged)
+                    self.assertIn(b'NRTemporalGuideEstimation=0\r\n', staged)
+                    self.assertIn(b'NRIndependentFG=1\r\n', staged)
+                    self.assertIn(b'NRIndependentFGBackend=3\r\n', staged)
+                    raise RuntimeError('fixture failure')
+            exited.assert_called_once_with(cfg, root)
+            self.assertEqual(ini.read_bytes(), original)
+
+
+    def test_bg3_external_fixture_selects_native_ffx_and_restores_original(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            ini = root / 'ReShade.ini'
+            original = (b'[ADDON]\r\nAddonPath=old\r\n[RenoDX.DLSS5]\r\n'
+                        b'NRIndependentFGBackend=3\r\n')
+            ini.write_bytes(original)
+            cfg = dict(game='bg3-vulkan', executable=str(root / 'bg3.exe'),
+                       external_addon_path=str(root / 'fixture/addon.addon64'),
+                       bg3_external_fg_backend='amd-fsr')
+            with (mock.patch.object(runner, 'process_inventory', return_value=[]),
+                  mock.patch.object(runner, 'wait_for_fixture_exit') as exited):
+                with runner.bg3_external_addon_config(cfg, root):
+                    staged = ini.read_bytes()
+                    self.assertIn(b'NRIndependentFGBackend=0\r\n', staged)
+                    self.assertNotIn(b'NRIndependentFGBackend=3\r\n', staged)
+            exited.assert_called_once_with(cfg, root)
+            self.assertEqual(ini.read_bytes(), original)
+
+
 class DumpTests(unittest.TestCase):
     def setUp(self):
         (runner.ROOT / 'tmp').mkdir(exist_ok=True)

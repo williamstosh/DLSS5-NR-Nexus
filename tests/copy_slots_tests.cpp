@@ -26,9 +26,15 @@ static_assert(offsetof(ID3D12DeviceVtbl, CreateConstantBufferView) / sizeof(void
 static_assert(offsetof(ID3D12DeviceVtbl, CreateShaderResourceView) / sizeof(void*) == slots::DEVICE_SRV);
 static_assert(offsetof(ID3D12DeviceVtbl, CreateUnorderedAccessView) / sizeof(void*) == slots::DEVICE_UAV);
 static_assert(offsetof(ID3D12DeviceVtbl, CreateRenderTargetView) / sizeof(void*) == slots::DEVICE_RTV);
+static_assert(offsetof(ID3D12DeviceVtbl, CreateDepthStencilView) / sizeof(void*) == slots::DEVICE_DSV);
+static_assert(offsetof(ID3D12DeviceVtbl, CreateSampler) / sizeof(void*) == slots::DEVICE_SAMPLER);
+static_assert(offsetof(ID3D12Device11Vtbl, CreateSampler2) / sizeof(void*) == slots::DEVICE11_SAMPLER2);
 static_assert(offsetof(ID3D12DeviceVtbl, CopyDescriptors) / sizeof(void*) == slots::DEVICE_COPY_BATCH);
 static_assert(offsetof(ID3D12DeviceVtbl, CopyDescriptorsSimple) / sizeof(void*) == slots::DEVICE_COPY);
+static_assert(offsetof(ID3D12DeviceVtbl, CreatePlacedResource) / sizeof(void*) == slots::DEVICE_PLACED);
 static_assert(offsetof(ID3D12Device2Vtbl, CreatePipelineState) / sizeof(void*) == slots::DEVICE2_STREAM_PSO);
+static_assert(offsetof(ID3D12Device8Vtbl, CreatePlacedResource1) / sizeof(void*) == slots::DEVICE8_PLACED1);
+static_assert(offsetof(ID3D12Device10Vtbl, CreatePlacedResource2) / sizeof(void*) == slots::DEVICE10_PLACED2);
 static_assert(offsetof(ID3D12GraphicsCommandListVtbl, IASetPrimitiveTopology) / sizeof(void*) == slots::LIST_TOPOLOGY);
 static_assert(offsetof(ID3D12GraphicsCommandListVtbl, RSSetViewports) / sizeof(void*) == slots::LIST_VIEWPORT);
 static_assert(offsetof(ID3D12GraphicsCommandListVtbl, RSSetScissorRects) / sizeof(void*) == slots::LIST_SCISSOR);

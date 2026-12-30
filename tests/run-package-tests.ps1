@@ -19,13 +19,21 @@ $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
 $taskHost = (Resolve-Path -LiteralPath $HostRoot).Path
 $taskVersion = & (Join-Path $taskRoot 'tools/check-version.ps1') -BinaryPath $taskBinary
 $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
-$taskTemporalRuntimes = @($taskTemporalLock.redistributables) + @($taskTemporalLock.depth.runtime_files | Where-Object package -clike '*.dll')
+$taskTemporalRuntimes = @($taskTemporalLock.redistributables) + @($taskTemporalLock.inference_runtime.runtime_files)
 $taskReShadeNotices = Get-Content -LiteralPath (Join-Path $taskRoot 'host/reshade-notices.lock.json') -Raw | ConvertFrom-Json
 $taskCompanionName = 'NR-Nexus/nexus-temporal.dll'
 $taskCompanionPath = Join-Path (Split-Path $taskBinary -Parent) $taskCompanionName
 $taskMonitorLock = Get-Content -LiteralPath (Join-Path $taskRoot 'tools/presentmon/upstream.lock.json') -Raw | ConvertFrom-Json
 $taskMonitorExe = 'NR-Nexus/monitor/nexus-presentmon.exe'
 $taskMonitorLicense = 'NR-Nexus/monitor/LICENSE-PresentMon.txt'
+$taskMonitorProviderLock = Get-Content -LiteralPath (Join-Path $taskRoot 'tools/presentmon/provider-sources.json') -Raw | ConvertFrom-Json
+$taskMonitorProviderLicenses = @{}
+foreach ($entry in $taskMonitorProviderLock.files | Where-Object { $_.path -match '^vendor/([^/]+)/LICENSE$' }) {
+    $name = 'NR-Nexus/monitor/licenses/' + $entry.path.Split('/')[1].ToUpperInvariant() + '.txt'
+    $taskMonitorProviderLicenses[$name] = $entry.sha256
+}
+$taskDatabasePaths = @(Get-Content -LiteralPath (Join-Path $taskRoot 'tools/scene-database-files.txt') |
+    ForEach-Object { "NR-Nexus/Database/$_" })
 $taskFrayxelLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/frayxel-lock.json') -Raw | ConvertFrom-Json
 $taskFrayxelDll = 'NR-Nexus/frayxel/frayxel_d3d12.dll'
 . (Join-Path $taskRoot 'tools/frayxel-build-identity.ps1')
@@ -164,6 +172,8 @@ if ($RhiCore) {
     Assert-Test (-not (Compare-Object $taskMaxineCache @($taskMaxine.path) -CaseSensitive) -and
         $taskManifest.sources.maxine.archiveSha256 -ceq $taskVfgLock.wheel.sha256) 'Maxine cache changed while adding TrueHDR.'
     Assert-Test (-not ($taskManifest.files | Where-Object { $_.destination -clike 'NR-Nexus/licenses/*' -and $_.PSObject.Properties['source'] })) 'RHI license documents must ship in Core.'
+    $databaseCore = @($taskManifest.files | Where-Object { $_.path -clike 'NR-Nexus/Database/*' -and -not $_.PSObject.Properties['source'] })
+    Assert-Test (-not (Compare-Object $taskDatabasePaths @($databaseCore.path) -CaseSensitive)) 'Scene Feed database and notices must ship in Core.'
     $expectedWorkerCore = @($taskVfgWorkerPaths) + @('NR-Nexus/onnxruntime.dll','NR-Nexus/DirectML.dll')
     $workerCore = @($taskManifest.files | Where-Object { $_.path -cin $expectedWorkerCore -and -not $_.PSObject.Properties['source'] })
     Assert-Test (-not (Compare-Object $expectedWorkerCore @($workerCore.path) -CaseSensitive)) 'VFG worker, corresponding source and shared DirectML/ORT runtimes must travel in RHI Core.'
@@ -182,7 +192,10 @@ try {
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
         'licenses/NVIDIA-DLSS/LICENSE.txt')
+    $taskExpected += @($taskMonitorProviderLicenses.Keys)
     $taskExpected += @($taskCompanionName, $taskMonitorExe, $taskMonitorLicense, 'NR-Nexus/DEPENDENCIES.json', 'dxgi.dll', 'reshade-shaders/Shaders/NR Nexus.fx', 'licenses/ReShade/SOURCE.json')
+    $taskExpected += $taskDatabasePaths
+    $taskExpected += @('mfg-unlocker','visage-dlss','stray-dlss','reno-mfg-unlock' | ForEach-Object { "NR-Nexus/licenses/$_/LICENSE" })
     $taskVulkanEntries = @('Install.cmd','Uninstall.cmd','Manage.ps1','GameFiles.ps1','Layer.ps1','FindLayer.ps1')
     $taskExpected += @('Vulkan/Compatibility.ini')
     $taskExpected += @('Vulkan/ReShade64.json','Vulkan/PAYLOAD.json') + @($taskVulkanEntries | ForEach-Object { "Vulkan/$_" })
@@ -239,6 +252,10 @@ try {
         try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
         finally { $stream.Dispose() }
         Assert-Test ($hash -ceq $entry.sha256) "Wrong Vulkan game payload hash: $($entry.path)"
+        if ($entry.path -cin $taskDatabasePaths) {
+            $source = Join-Path $taskRoot ('database/' + $entry.path.Substring('NR-Nexus/Database/'.Length))
+            Assert-Test ($hash -ceq (Get-FileHash -LiteralPath $source).Hash) "Scene Feed database input changed: $($entry.path)"
+        }
     }
     $taskManifest = Read-ZipText 'Vulkan/ReShade64.json' | ConvertFrom-Json
     Assert-Test ($taskReShadeReceipt.vulkanManifest.sha256 -ceq $taskReShadeNotices.vulkanManifest.sha256 -and
@@ -294,17 +311,19 @@ try {
         Assert-Test ($hash -ieq $row.sha256) "VFG Performance worker asset identity mismatch: $entry"
     }
     $taskMonitorSummary = $taskTemporalSummary.PresentMon
+    $taskMonitorPackages = @($taskMonitorExe, $taskMonitorLicense) + @($taskMonitorProviderLicenses.Keys)
     Assert-Test ($taskMonitorSummary.Version -ceq $taskMonitorLock.version -and
         $taskMonitorSummary.Commit -ceq $taskMonitorLock.commit -and
-        $taskMonitorSummary.Inputs.Count -eq 2 -and
-        -not (Compare-Object @($taskMonitorExe, $taskMonitorLicense) @($taskMonitorSummary.Inputs.package) -CaseSensitive)) 'PresentMon package receipt mismatch.'
+        $taskMonitorSummary.Inputs.Count -eq $taskMonitorPackages.Count -and
+        -not (Compare-Object $taskMonitorPackages @($taskMonitorSummary.Inputs.package) -CaseSensitive)) 'PresentMon package receipt mismatch.'
     foreach ($taskMonitorInput in $taskMonitorSummary.Inputs) {
         $taskActualMonitorInput = $taskZip.GetEntry($taskMonitorInput.package).Open()
         try { $taskActualMonitorHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskActualMonitorInput)) }
         finally { $taskActualMonitorInput.Dispose() }
         $taskExpectedMonitorHash = if ($taskMonitorInput.package -ceq $taskMonitorExe) {
             (Get-FileHash -LiteralPath $taskMonitorExePath -Algorithm SHA256).Hash
-        } else { $taskMonitorLock.files.'LICENSE.txt' }
+        } elseif ($taskMonitorInput.package -ceq $taskMonitorLicense) { $taskMonitorLock.files.'LICENSE.txt' }
+        else { $taskMonitorProviderLicenses[$taskMonitorInput.package] }
         Assert-Test ($taskActualMonitorHash -ieq $taskExpectedMonitorHash -and
             $taskActualMonitorHash -ieq $taskMonitorInput.sha256) "PresentMon bytes or receipt differ: $($taskMonitorInput.package)"
     }

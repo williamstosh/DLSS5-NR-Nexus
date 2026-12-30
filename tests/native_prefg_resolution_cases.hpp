@@ -64,7 +64,6 @@ int Run(bool hardware) {
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);
     native::present_pre_fg.store(1);
-    native::present_guides.store(native::kPresentGuidesRequired);
     native::OnNativeFgOptions(true);
     native::present_fg_multiplier.store(2);
     native::dedupe_mode.store(addon::kDedupePerEvaluate);
@@ -446,6 +445,7 @@ int Run(bool hardware) {
     Check(!replaced && pair::evaluations.empty(), "mixed Upscaled/Present plan cannot enter prototype");
     native::pass_stage[0].store(0);
     uint32_t successful = 0;
+    const auto& stage = native::stage_telemetry[static_cast<size_t>(addon::stage_plan::Stage::PRESENT)];
     const auto mature = [&] {
       uint32_t steady = 0;
       for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 40 && steady < 2; ++attempt) {
@@ -469,8 +469,12 @@ int Run(bool hardware) {
             || second.input.width != static_cast<uint32_t>(std::lround(16 * native::pass_resolution_scale[0].load()))) continue;
         Check(first.input.height == first.input.width && second.input.height == second.input.width,
             "PreFG actual per-model GPU input dimensions");
-        Check(first.motion != nullptr && first.depth != nullptr && second.motion != nullptr && second.depth != nullptr,
-            "both PreFG layers receive actual guides");
+        const auto& last = stage.last_evaluate;
+        Check(first.motion == motion.Get() && first.depth == depth.Get()
+                && second.motion == motion.Get() && second.depth == depth.Get()
+                && last.pass == 1 && last.scene.usable && last.scene.motion == addon::scene_feed::Source::GAME
+                && last.scene.depth == addon::scene_feed::Source::GAME,
+            "both PreFG layers bind the current SDK pair and the accepted second pass reports those sources");
         Check(mean(consumed) > 0.f, "FG real consumer output is nonblack");
         if (first.reset == 0 && second.reset == 0) ++steady;
         ++successful;
@@ -884,6 +888,9 @@ int Run(bool hardware) {
     fail_call = model_calls + 2;
     record(); submit();
     Check(!replaced && pair::evaluations.size() == 2, "second model failure declines entire pair"); raw();
+    Check(stage.last_evaluate.pass == 1 && stage.last_evaluate.api_returned
+            && NVSDK_NGX_FAILED(stage.last_evaluate.result) && !stage.last_evaluate.scene.usable,
+        "failed PreFG tail cannot report the previous pass's accepted inputs");
     const auto failed_calls = model_calls;
     record(false); submit(); raw();
     Check(!replaced && model_calls == failed_calls, "failed FrameID cannot retry NR before next actual frame");

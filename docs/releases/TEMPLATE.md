@@ -5,6 +5,7 @@
 <!-- 有实际画质、性能或兼容变化的版本，优先采用同条件对照图、真实测量图表或兼容矩阵，配简短双语图注（基线、条件、单位、实测／待验范围）。无有效对照不凑图。 / Prefer matched-input image crops, measured performance charts or compatibility matrices for material quality, performance or compatibility changes. Keep bilingual captions concise and identify baseline, conditions, units and measured/unverified scope. Omit decorative comparisons without usable evidence. -->
 <!-- 首发 Previous 为 none；生成器只统一追加 Source / 源码和 Full Changelog。正文只链接有实际价值的关键 Issue、PR 和社区贡献，不逐条罗列内部提交；完整提交记录由 GitHub 变更链接提供。 -->
 <!-- Security Notice / 安全提醒 由 tools/get-release-notes.ps1 统一添加至发布页；正文无需重复填写。 -->
+<!-- 有明确版本新功能时，在本目录创建 NR-Nexus-v<version>-highlights.json（schema=1，version不含v，locales至少en／zh-Hans，建议3–5条简短事实），运行 tools/release-highlights.ps1 -Mode Generate；本模板 Highlights／版本亮点由同一JSON生成，详细技术说明独立填写。无速览的小版本照常写本模板，不额外创建JSON。Discord草稿用 -Mode Discord，人工核对后按发布授权发送。 -->
 <!-- 如本版本需要监视器采集器可选核验说明，在双语正文对应位置写明 [RHI](https://github.com/RankFTW/RHI/releases/latest) 与 [GitHub Releases](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) 正常安装无需额外核验；需要核验时指向 Wiki User-Guide。VirusTotal 报告仅在对应本版本官方采集器时链接。 -->
 <!-- Previous: vPREVIOUS -->
 <!-- 源文件使用标题跳转；发布生成器自动添加包含 Tag 的显式 name 锚点及对应 user-content- 跳转，避免 Releases 列表冲突。 -->

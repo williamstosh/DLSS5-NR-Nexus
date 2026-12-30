@@ -97,6 +97,15 @@ struct SdkApi {
 };
 using QuerySdkApi = bool (*)(SdkApi*) noexcept;
 
+// Optional diagnostics are recorded only against the SDK's actual physical
+// output, after its final composition and before native WSI delivery.
+struct PhysicalDiagnosticObserver {
+  void* (*record)(const Device*, VkSwapchainKHR, VkQueue, VkImage, VkFormat, VkExtent2D,
+                  VkColorSpaceKHR, VkCommandBuffer*, SdkDependency*) noexcept;
+  void (*retire)(void*, bool) noexcept;
+};
+using SetPhysicalDiagnosticObserver = void (*)(const PhysicalDiagnosticObserver*) noexcept;
+
 // Registration copies the function table. Calls remain within the registered
 // module lifetime; returning false leaves the original WSI call untouched.
 struct Services {

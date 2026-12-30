@@ -14,6 +14,7 @@
 
 namespace {
 namespace sr = renodx::addons::dlss5::sr;
+namespace rate = renodx::addons::dlss5::output_framerate;
 namespace provider = sr::fsr3::dx11;
 using Microsoft::WRL::ComPtr;
 
@@ -161,6 +162,23 @@ __declspec(dllexport) __declspec(noinline) int ffxFsr3UpscalerContextDestroy(int
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FSR3 DX11 failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
 
 int main() {
+  static sr::FrameDx11 upstream;
+  static int observations = 0;
+  static sr::provider_activity::OriginalCall ticket;
+  static int packets = 0;
+  static constexpr sr::provider_activity::OriginalReader11 reader{
+      .requested = []() noexcept -> uint64_t { return 45; },
+      .observe = [](const sr::FrameDx11& frame, const sr::provider_activity::OriginalCall& current) noexcept {
+        ticket = current;
+        upstream = frame;
+        ++observations;
+        ++packets;
+      }};
+  sr::provider_activity::original_reader11.store(&reader);
+  sr::provider_activity::fallback<sr::FrameDx11> = [](const sr::FrameDx11& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> commands, deferred;
   CHECK(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
@@ -252,10 +270,21 @@ int main() {
   CHECK(destroy(&context) == 0 && retirements == 0 && replacements == 0);
 
   CHECK(create(&context, &info) == 0 && info.shared.device == device.Get());
+  const uintptr_t buffers[]{reinterpret_cast<uintptr_t>(output.Get()),
+                            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.Get()))};
+  rate::RegisterPresentOutput(1, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())), 1, buffers);
+  const auto owner = rate::MatchPresentOutput(1, buffers[0]);
+  sr::scene_dx11::OnPresent(commands.Get(), 1, owner.generation, false, true, Evaluate, Retire, owner, rate::NowNs());
+  const auto observed = [] {
+    auto& window = sr::scene_dx11::internal::window;
+    std::shared_lock lock(window.mutex);
+    return window.upstream_ns != 0;
+  };
   CHECK(ratio(1) == 2.f);
   CHECK(dispatch(&context, &opaque) == 0 && combined_calls == 7);
   opaque.inputs.commands = deferred.Get();
   CHECK(dispatch(&context, &opaque) == 0 && combined_calls == 8);
+  CHECK(!observed());
   CHECK(dispatch(&context, &frame) == 0 && replacements == 1 && combined_calls == 8);
   CHECK(accepted.source == sr::Source::FFX && accepted.context && accepted.immediate == commands.Get());
   CHECK(accepted.color.resource == color.Get() && accepted.motion.resource == motion.Get()
@@ -289,11 +318,25 @@ int main() {
   fixture_enabled = false;
   combined_status = 17;
   CHECK(dispatch(&context, &frame) == 17 && last_combined.options.reset && retirements == 0);
+  CHECK(!observed());
+  CHECK(observations == 0 && packets == 0);
   combined_status = 0;
   CHECK(dispatch(&context, &frame) == 0 && last_combined.options.reset && retirements == 1);
+  CHECK(observed());
+  CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.context == first
+        && upstream.immediate == commands.Get() && upstream.output.resource == output.Get()
+        && upstream.output_width == 144 && upstream.output_height == 81);
+  CHECK(packets == 1 && ticket.configuration == 45 && ticket.Current() && upstream.reset
+        && upstream.color.resource == color.Get() && upstream.motion.resource == motion.Get()
+        && upstream.depth.resource == depth.Get() && upstream.motion_jittered && upstream.depth_inverted);
+  const auto reset_ticket = ticket;
+  rate::DestroyPresentOutput(1);
+  sr::scene_dx11::Reset();
   last_combined.options.reset = false;
   CHECK(!frame.options.reset && std::memcmp(&last_combined, &frame, sizeof(frame)) == 0);
   CHECK(dispatch(&context, &frame) == 0 && !last_combined.options.reset && combined_calls == 11);
+  CHECK(!reset_ticket.Current() && ticket.Current() && packets == 2 && !upstream.reset
+        && upstream.jitter_x == .25f && upstream.jitter_y == -.125f && upstream.mv_scale_y == 54.f);
   fixture_enabled = true;
 
   sdk_version = 0x401004;
@@ -305,12 +348,17 @@ int main() {
   request.options.pre_exposure = 0.f;
   CHECK(direct_create(&direct, &standalone) == 0);
   CHECK(direct_ratio(1) == 2.f);
+  const auto combined_ticket = ticket;
   CHECK(direct_dispatch(&direct, &request) == 0 && direct_calls == 1);
+  CHECK(packets == 3 && ticket.Current() && !upstream.motion.resource && upstream.depth.resource == depth.Get());
+  CHECK(observations == 3 && upstream.context != first && upstream.output_width == 128 && upstream.output_height == 72);
   request.inputs.motion = bind(high.Get());
   nested_context = &direct;
   nested_frame = &request;
   frame.options.flags = 1;
   CHECK(dispatch(&context, &frame) == 0 && combined_calls == 12 && direct_calls == 2 && replacements == 3);
+  CHECK(!combined_ticket.Current() && ticket.Current() && packets == 3 && !upstream.motion.resource && !upstream.depth.resource);
+  CHECK(observations == 4 && upstream.context == first);  // The outer SDK owns the nested dispatch.
   nested_context = nullptr;
   CHECK(direct_dispatch(&direct, &request) == 0 && replacements == 4 && accepted.reset);
   CHECK(accepted.context && accepted.context != first && !accepted.motion_low_res && accepted.auto_exposure
@@ -330,6 +378,9 @@ int main() {
   request.options.output_width = request.options.output_height = 0;
   mode = sr::DispatchResult::FAILED;
   CHECK(direct_dispatch(&direct, &request) == static_cast<int>(0x8000000du) && failures == 1 && direct_calls == 5);
+  CHECK(observations == 7 && upstream.context == accepted.context && upstream.output_width == 128);
+  sr::provider_activity::original_reader11.store(nullptr);
+  sr::provider_activity::fallback<sr::FrameDx11> = nullptr;
   CHECK(accepted.output_width == 144 && accepted.output_height == 81);
   mode = sr::DispatchResult::BYPASS;
   CHECK(direct_dispatch(&direct, &request) == 0 && direct_calls == 6 && last_direct.options.reset && accepted.reset);

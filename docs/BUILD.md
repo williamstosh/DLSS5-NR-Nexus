@@ -32,7 +32,7 @@ match. It rebuilds Detours when an input changes or a required output is
 missing or damaged. Run builds against the same host sequentially. The targeted
 incremental-build regression is `pwsh ./tests/run-detours-build-tests.ps1`.
 
-The first ordinary or DEV build also prepares the MIT Frayxel 0.8.3 D3D12 runtime from [locked upstream files](../host/frayxel-source-lock.json) and the [device-identity compatibility patch](../host/frayxel-device-identity.patch) and [HUD-protection shader patch](../host/frayxel-hud-protection.patch). This replaces neither ReShade nor NVIDIA runtime code. Subsequent builds reuse the verified local SDK. The ZIP includes only the resulting DLL and its original MIT license, in both full and Core downloads. Packaging verifies the candidate's source/build receipt and DLL digest; compiler-dependent binary bytes need not match another developer's build. The upstream 0.8.1 release binary is available for comparison via `pwsh ./tools/setup-frayxel.ps1 -Official`.
+The first ordinary or DEV build also prepares the MIT Frayxel 0.9.1 D3D12 runtime from [locked upstream files](../host/frayxel-source-lock.json) and the [device-identity compatibility patch](../host/frayxel-device-identity.patch) and [HUD-protection shader patch](../host/frayxel-hud-protection.patch). This replaces neither ReShade nor NVIDIA runtime code. Subsequent builds reuse the verified local SDK. The ZIP includes only the resulting DLL and its original MIT license, in both full and Core downloads. Packaging verifies the candidate's source/build receipt and DLL digest; compiler-dependent binary bytes need not match another developer's build. The upstream 0.8.1 release binary is available for comparison via `pwsh ./tools/setup-frayxel.ps1 -Official`.
 
 The Windows ZIP includes the XeSS-FG Tensor Core component and the NVIDIA Streamline runtime. Tensor Core acceleration is on by default for compatible NVIDIA RTX systems, and Nexus recommends Streamline output where supported. The following steps are for local builds. Standard XeSS-FG uses the bundled Intel runtime and needs neither component. From your source checkout, run the setup for the mode you want. Tensor builds `xefg_cuda_layers.fatbin` locally from the project's CUDA source. Streamline extracts the **NVIDIA Streamline SDK 2.14.16** runtime (including DLSS-G and Reflex) and preserves its notices. To use an existing official Streamline ZIP, pass `-Archive <path>`.
 
@@ -69,9 +69,10 @@ pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive -NvidiaVfgWheelPath $whee
 
 For a local build without a ZIP, the wheel is optional at compile time. To stage VSR, extract `nvvfx/libs/nvngx_vsr.dll` from that wheel under `.local/temporal/nvidia-vfx-python-<wheel.version>/`, preserving the subfolders. Rerun `tools/build.ps1` as above. It checks the DLL's SHA-256 before copying it to `build/Release/NR-Nexus/`.
 
-The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. If the lock changes, run setup with a fresh `-WorkDirectory` and pass its `stage` subfolder to `tools/package.ps1` via `-ReShadePackageDirectory`. Keep companion files in their package layout when testing. The package includes the FG provider. DA2 is retained for source research only. `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` prepares its separately pinned test inputs.
+The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. If the lock changes, run setup with a fresh `-WorkDirectory` and pass its `stage` subfolder to `tools/package.ps1` via `-ReShadePackageDirectory`. Keep companion files in their package layout when testing. The package includes the FG provider. The [DA2 research archive](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/archive/depth-estimation/docs/DEPTH_ESTIMATION_ARCHIVE.md) preserves the retired depth-estimation source and measurements. Current builds do not require the model.
 
 Run software regressions with `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`.
+For controller input isolation and return, use `pwsh ./tools/run-tests.ps1 -Suite ui-controller-input -SoftwareOnly -UiPreview None`. It uses real Win32 Detours with deterministic mock XInput devices, without launching a game or attaching a physical controller. Core CI compares ordinary and DEV results.
 Vulkan tests prepare pinned, SHA-256-checked public headers under `.local/`.
 `SoftwareOnly` compiles this native GPU case without running it; omit that switch
 to execute it. Software tests need no NGX SDK library; explicit native NGX cases
@@ -150,12 +151,12 @@ pwsh ./tools/setup-temporal.ps1
 pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 ```
 
-开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](../host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
+开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](../host/temporal-lock.json) 固定帧生成和光流依赖的版本。
 当前源码的产物为 **`build/Release/renodx-dlss5.addon64`**，配套 DLL 和资源位于 **`build/Release/NR-Nexus/`**。开发版也会从固定版本的 PresentMon 源码编译便携采集器及其许可，放在 `NR-Nexus/monitor/`；首次构建下载并校验上游源文件，无需安装 PresentMon 服务。
 
 普通和 DEV 构建共用固定宿主的 Detours 静态库。构建脚本核对记录的源码、编译器传递依赖、工具链、构建参数及产物哈希；一致时复用静态库、PDB 和生成头，输入变化或必要产物缺失、损坏时才重编。同一宿主的构建仍须串行。可运行 `pwsh ./tests/run-detours-build-tests.ps1` 定向回归增量构建。
 
-首次普通或 DEV 构建还会从[锁定的上游源码](../host/frayxel-source-lock.json)及[设备身份兼容补丁](../host/frayxel-device-identity.patch)、[HUD 保护着色器补丁](../host/frayxel-hud-protection.patch)编译 MIT 许可的 Frayxel 0.8.3 D3D12 运行库，不修改 ReShade 或 NVIDIA 运行库代码。后续构建复用已校验的本地 SDK。完整包和 Core 包只分发生成的 DLL 及原版 MIT 许可。打包校验该候选的源码构建凭据及 DLL 哈希，不要求不同机器编译得到相同 PE 字节。需要上游 0.8.1 发布包原版对照时运行 `pwsh ./tools/setup-frayxel.ps1 -Official`。
+首次普通或 DEV 构建还会从[锁定的上游源码](../host/frayxel-source-lock.json)及[设备身份兼容补丁](../host/frayxel-device-identity.patch)、[HUD 保护着色器补丁](../host/frayxel-hud-protection.patch)编译 MIT 许可的 Frayxel 0.9.1 D3D12 运行库，不修改 ReShade 或 NVIDIA 运行库代码。后续构建复用已校验的本地 SDK。完整包和 Core 包只分发生成的 DLL 及原版 MIT 许可。打包校验该候选的源码构建凭据及 DLL 哈希，不要求不同机器编译得到相同 PE 字节。需要上游 0.8.1 发布包原版对照时运行 `pwsh ./tools/setup-frayxel.ps1 -Official`。
 
 Windows 主包已包含 XeSS-FG 的 Tensor Core 组件和 NVIDIA Streamline 运行库。在兼容的 NVIDIA RTX 显卡上默认开启 Tensor Core 加速；支持 NVIDIA Streamline 输出时会优先推荐。下列步骤用于本地构建。普通 XeSS-FG 使用随包的 Intel 运行库，两者都不需要。在相应版本的源码目录按所需功能准备。Tensor 脚本从项目 CUDA 源码在本地编译 `xefg_cuda_layers.fatbin`。Streamline 脚本从 **NVIDIA Streamline SDK 2.14.16** 提取运行库（含 DLSS-G 和 Reflex）并保留许可文件。若已有官方 Streamline ZIP，可用 `-Archive <路径>` 指定。
 
@@ -192,9 +193,10 @@ pwsh ./tools/package.ps1 -DlssNrArchivePath $nrArchive -NvidiaVfgWheelPath $whee
 
 只在本地编译时无需 wheel。如要直接在构建目录部署 VSR，请从上述 wheel 中将 `nvvfx/libs/nvngx_vsr.dll` 按原有子目录解压到 `.local/temporal/nvidia-vfx-python-<wheel.version>/`，再按前文命令运行 `tools/build.ps1`。脚本核对 DLL 的 SHA-256 后，将它放入 `build/Release/NR-Nexus/`。
 
-准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。锁定输入变化时，可用 `-WorkDirectory` 指定新目录运行准备命令，再通过 `-ReShadePackageDirectory` 将其 `stage` 子目录传给 `tools/package.ps1`。测试时保持包内伴随文件布局。包内含 FG 组件。DA2 仅保留源码供研究，可用 `tools/setup-temporal.ps1 -IncludeDa2ResearchInputs` 准备独立锁定的测试输入。
+准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。锁定输入变化时，可用 `-WorkDirectory` 指定新目录运行准备命令，再通过 `-ReShadePackageDirectory` 将其 `stage` 子目录传给 `tools/package.ps1`。测试时保持包内伴随文件布局。包内含 FG 组件。已退役的 DA2 深度估算源码和实测数据见[研究归档](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/archive/depth-estimation/docs/DEPTH_ESTIMATION_ARCHIVE.md)，当前构建无需准备该模型。
 
 软件回归入口为 `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`。
+手柄输入隔离及归还使用 `pwsh ./tools/run-tests.ps1 -Suite ui-controller-input -SoftwareOnly -UiPreview None`。该离屏测试使用真实 Win32 Detours 及合成 XInput 数据，不启动游戏或连接实体手柄。Core CI 对照普通／DEV 结果。
 Vulkan 测试会在 `.local/` 准备固定且校验 SHA-256 的公开头文件；`SoftwareOnly`
 只编译该原生 GPU 用例，省略此开关才能运行。软件测试不需要 NGX SDK 库，
 显式原生 NGX 用例才需要指定 SDK 库及 Runtime。D3D11 最终 Present 画面回归用例

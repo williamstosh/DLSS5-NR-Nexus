@@ -30,9 +30,11 @@
 #include <vector>
 
 #include "../driver_game_settings.hpp"
+#include "../ngx_serial.hpp"
 #include "../version.h"
 #include "dlss_mfg_live_rate.hpp"
 #include "dlss_mfg_reflex_sync.hpp"
+#include "ngx_dx12_lease.hpp"
 #include "reflex_input.hpp"
 #include "standalone_camera_geometry.hpp"
 #include "standalone_vfg_display_vrr.hpp"
@@ -49,6 +51,13 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline {
 
 using Microsoft::WRL::ComPtr;
+
+// Private Streamline pacing requires Reflex; only the independent Boost
+// preference changes. A game's accepted mode remains authoritative.
+inline std::atomic_bool private_reflex_boost{false};
+inline std::atomic_uint32_t reflex_receipt{0};
+inline constexpr uint32_t REFLEX_OFF = 1, REFLEX_ON = 2, REFLEX_BOOST = 3, REFLEX_GAME_MODE = 4;
+
 
 struct Texture {
   ID3D12Resource* texture = nullptr;
@@ -73,6 +82,26 @@ struct Frame {
   // Only an external provider which owns all generation can opt in.
   bool color_only = false;
   dlss_mfg::DynamicOptions dynamic{};
+  std::optional<std::array<float, 16>> clip_to_previous;
+
+  void SetReprojection(sl::Constants& values, const sl::float4x4& camera_world,
+                       const sl::float4x4& previous_world, const sl::float4x4& previous_projection) const noexcept {
+    constexpr auto& identity = standalone_xefg_camera::VirtualCamera::VIEW;
+    std::memcpy(&values.clipToLensClip, identity.data(), sizeof(values.clipToLensClip));
+    if (values.reset == sl::eTrue) {
+      values.clipToPrevClip = values.prevClipToClip = values.clipToLensClip;
+      return;
+    }
+    if (clip_to_previous) {
+      std::memcpy(&values.clipToPrevClip, clip_to_previous->data(), sizeof(values.clipToPrevClip));
+    } else {
+      sl::float4x4 camera_to_previous{}, clip_to_previous_view{};
+      sl::calcCameraToPrevCamera(camera_to_previous, camera_world, previous_world);
+      sl::matrixMul(clip_to_previous_view, values.clipToCameraView, camera_to_previous);
+      sl::matrixMul(values.clipToPrevClip, clip_to_previous_view, previous_projection);
+    }
+    sl::matrixFullInvert(values.prevClipToClip, values.clipToPrevClip);
+  }
 };
 
 struct Receipt {
@@ -94,6 +123,9 @@ struct Receipt {
   standalone_vfg::DriverSleepStatus driver;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t submitted_token = 0;
+  sl::float2 guide_jitter{0.f, 0.f};
+  bool guide_motion_jittered = false, guide_clip_to_previous = false;
+  float guide_clip_8 = 0.f;
   bool vsync_supported = false;
   UINT proxy_interval = 0, proxy_flags = 0;
   int64_t sleep_begin_qpc = 0, sleep_end_qpc = 0, submit_start_qpc = 0;
@@ -109,7 +141,7 @@ struct Receipt {
 
 // Reserve a single Nexus-owned Streamline instance. The window owner
 // serializes Present, resize and teardown, and releases the proxy before Close.
-class Host {
+class Host : public ngx_serial::Dx12CoreLease::Streamline {
  public:
   Host() = default;
   Host(const Host&) = delete;
@@ -123,8 +155,9 @@ class Host {
   // slSetD3DDevice initializes NGX on this exact D3D12 interface. Only
   // compare pointers here: the session, not a caller, owns this reference.
   static bool UsesNgxDevice(ID3D12Device* device) noexcept {
-    return device != nullptr && ngx_device_.load(std::memory_order_acquire) == device;
+    return ngx_serial::Dx12CoreLease::UsesStreamline(device);
   }
+  ID3D12Device* RecordingDevice() const noexcept { return device_.Get(); }
   bool Initialized() const noexcept { return initialized_; }
 #if defined(NR_NEXUS_DEV_CONTROL)
   using CarrierTiming = void (*)(const char*, uint64_t, uint64_t, int32_t) noexcept;
@@ -238,7 +271,7 @@ class Host {
       // NGX retains the first device's descriptor-heap ABI. A game that
       // initialized its core on a wrapped D3D12 device needs SL to create
       // its internal lists on that same face, including the async worker.
-      if (interposer != nullptr && game_recording_device != nullptr) device_ = game_recording_device;
+      if (game_recording_device != nullptr) device_ = game_recording_device;
       stage_ = "streamline_runtime";
       // Pin the entry DLL to the signed build in host/xefg-streamline-lock.json.
       // The interposer verifies its own feature plugins, including driver updates.
@@ -320,8 +353,12 @@ class Host {
       sl::Result device_result{};
       const void* consumer = nullptr;
       {
+        // Serialize the SDK's NGX binding and publication with an older
+        // device session's async Shutdown1 (a forced NGX turn).
+        const ngx_serial::Call binding;
         const driver_game_settings::StreamlineStartupScope startup(startup_maximum);
         device_result = Measure("slSetD3DDevice", [&] { return set_device(device_.Get()); });
+        if (device_result == sl::Result::eOk) ngx_serial::Dx12CoreLease::BindStreamline(device_.Get());
         consumer = startup.Consumer();
       }
       if (!Check("slSetD3DDevice", device_result)) {
@@ -329,7 +366,6 @@ class Host {
           return initial->Exclude(InitialXeSSAdmission::Reason::DEVICE_OR_RUNTIME);
         return fail(E_FAIL);
       }
-      ngx_device_.store(device_.Get(), std::memory_order_release);
       for (const auto feature : features) {
         bool active = false;
         const auto result = loaded(feature, active);
@@ -795,17 +831,14 @@ class Host {
           || presented_epoch_ != frame.source_epoch || frame.source_sequence != previous_sequence_ + 1
           || frame.color_space != previous_color_space_;
       constants.reset = (receipt->reset ? sl::eTrue : sl::eFalse);
-      constexpr auto& identity = standalone_xefg_camera::VirtualCamera::VIEW;
-      std::memcpy(&constants.clipToLensClip, identity.data(), sizeof(constants.clipToLensClip));
-      if (receipt->reset) {
-        constants.clipToPrevClip = constants.prevClipToClip = constants.clipToLensClip;
-      } else {
-        sl::float4x4 camera_to_previous{}, clip_to_previous{};
-        sl::calcCameraToPrevCamera(camera_to_previous, camera_world, previous_world_);
-        sl::matrixMul(clip_to_previous, constants.clipToCameraView, camera_to_previous);
-        sl::matrixMul(constants.clipToPrevClip, clip_to_previous, previous_projection_);
-        sl::matrixFullInvert(constants.prevClipToClip, constants.clipToPrevClip);
-      }
+      frame.SetReprojection(constants, camera_world, previous_world_, previous_projection_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      // The trace also records whether the constants and resources were accepted.
+      receipt->guide_jitter = constants.jitterOffset;
+      receipt->guide_motion_jittered = constants.motionVectorsJittered == sl::eTrue;
+      receipt->guide_clip_to_previous = !receipt->reset && frame.clip_to_previous.has_value();
+      if (receipt->guide_clip_to_previous) receipt->guide_clip_8 = constants.clipToPrevClip[2].x;
+#endif
       sl::Resource depth_resource{sl::ResourceType::eTex2d, depth_input.texture, static_cast<uint32_t>(depth_input.state)};
       sl::Resource motion_resource{sl::ResourceType::eTex2d, motion_input.texture, static_cast<uint32_t>(motion_input.state)};
       sl::Resource hudless{sl::ResourceType::eTex2d, frame.hudless.texture, static_cast<uint32_t>(frame.hudless.state)};
@@ -952,14 +985,17 @@ class Host {
     return hr;
   }
 
-  HRESULT Close() noexcept {
+  HRESULT Close() noexcept override {
     std::unique_lock lifetime(lifetime_);
     if (!reserved_) return S_OK;
     input_.Detach();
     const auto hr = ReleasePacing();
     factory_.Reset();
     if (initialized_) {
+      if (!BeginShutdown()) return hr;
       const auto result = Measure("slShutdown", [&] { return shutdown_(); });
+      if (result == sl::Result::eOk) ngx_serial::Dx12CoreLease::BindStreamline(nullptr);
+      EndShutdown();
       if (result != sl::Result::eOk) {
         Check("slShutdown", result);
         return E_FAIL;
@@ -969,7 +1005,6 @@ class Host {
     input_.StopReceiver();
     pcl_options_ = nullptr;
     attempted_receiver_ = 0;
-    ngx_device_.store(nullptr, std::memory_order_release);
     color_tags_.Reset();
     tag_motion_.Reset();
     tag_depth_.Reset();
@@ -985,6 +1020,8 @@ class Host {
     refused_limit_.reset();
     supports_dynamic_ = false;
     reflex_state_ = ReflexState::OFF;
+    reflex_receipt.store(0, std::memory_order_release);
+    local_boost_refused_ = false;
     color_only_pacing_ = false;
     game_reflex_yielded_ = false;
     game_reflex_through_ = {};
@@ -1087,7 +1124,10 @@ class Host {
     if (game_reflex_) update.emplace(reflex_options_);
     const auto original = (enabled && game_reflex_ ? sl_game::game_limit_us.load(std::memory_order_acquire) : 0u);
     const auto requested = dlss_mfg::AdditionalLimit(original, configured);
-    const auto boost = enabled && game_reflex_ && sl_game::game_boost.load(std::memory_order_acquire);
+    const bool requested_boost = private_reflex_boost.load(std::memory_order_acquire);
+    if (!requested_boost) local_boost_refused_ = false;
+    bool boost = enabled && (game_reflex_ ? sl_game::game_boost.load(std::memory_order_acquire)
+                                        : requested_boost && !local_boost_refused_);
     if (requested != refused_limit_ || boost != boost_) refused_limit_.reset();
     const auto limit = (refused_limit_ ? original : requested.value_or(original));
     const auto state = (enabled ? ReflexState::ACTIVE : ReflexState::OFF);
@@ -1114,6 +1154,14 @@ class Host {
       return update ? update->ApplyOutput(options, extra_us()) : reflex_options_(options);
     };
     auto result = apply();
+    if (result != sl::Result::eOk && boost && !game_reflex_) {
+      // The optional Boost request is not a generation or frame-pacing gate.
+      // Keep the already usable ordinary Reflex mode and the existing cap.
+      local_boost_refused_ = true;
+      options.mode = sl::ReflexMode::eLowLatency;
+      boost = false;
+      result = apply();
+    }
     if (result != sl::Result::eOk && requested && limit != original) {
       // A rejected cap must not disable simulation markers or generation.
       refused_limit_ = requested;
@@ -1123,6 +1171,8 @@ class Host {
     if (result == sl::Result::eOk) {
       reflex_state_ = state;
       boost_ = boost;
+      reflex_receipt.store((enabled ? (boost ? REFLEX_BOOST : REFLEX_ON) : REFLEX_OFF)
+          | (game_reflex_ ? REFLEX_GAME_MODE : 0), std::memory_order_release);
       limit_us_ = options.frameLimitUs;
       publish();
       // Reconfiguring a yielded device on a late source cannot take a
@@ -1377,7 +1427,7 @@ class Host {
   static inline std::atomic<AdapterLimit> queried_limit_{};
   static inline std::atomic_bool owned_{false};
   static inline std::atomic_bool game_interposer_{false};
-  bool game_reflex_ = false, boost_ = false;
+  bool game_reflex_ = false, boost_ = false, local_boost_refused_ = false;
   WindowInput input_;
   UINT ping_message_ = 0;
   DWORD attempted_receiver_ = 0;
@@ -1400,7 +1450,6 @@ class Host {
     bool dynamic = false, can_enter = false;
   };
   std::atomic<VrrPolicy> vrr_{};
-  static inline std::atomic<ID3D12Device*> ngx_device_{nullptr};
   HMODULE module_ = nullptr;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12Resource> tag_motion_, tag_depth_;

@@ -13,6 +13,7 @@
 
 #include "game_xefg_recording_dx12.hpp"
 #include "standalone_xefg_dx12.hpp"
+#include "../ui/layer_view_owned_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dlss_mfg {
 
@@ -70,6 +71,7 @@ struct XeFgModel {
 // The presenter owns these snapshots, not the NGX worker. The previous
 // frame remains pinned through the current pair's last consuming list.
 struct GuideSlot : sdk::GuideSlot {
+  ui::layer_view::OwnedGuideCapture layer_view;
   std::array<ComPtr<ID3D12Resource>, 5> snapshots;
   recording::Source source;
   sdk::FrameHistory history;

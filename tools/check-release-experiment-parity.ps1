@@ -38,7 +38,10 @@ function Get-ReleaseParityBuildContext([string]$SourceRoot, [string]$HostRoot) {
         $dependencies[$dependency.path] = $commit
     }
     $patterns = @('*.hpp','*.h','*.cpp','shaders/*.hlsl','shaders/*.hlsli','shaders/*.slang','shaders/*.cu',
-        'tools/*.ps1','tools/release-experiment-parity.json','tests/run-ui-layout-tests.ps1','tests/cross_api/parity.ps1',
+        'tools/*.ps1','tools/release-experiment-parity.json','tests/run-ui-layout-tests.ps1','tests/run-ui-controller-input-tests.ps1','tests/cross_api/parity.ps1',
+        'tests/run-scene-feed-*.ps1','tests/scene_database*.ps1','tests/scene_database*.py','tests/scene_motion_rule_tests.ps1',
+        'tests/nnm_database_tests.cs','distribution/installer/Nnm*.cs','distribution/installer/data/NnmStrings.tsv','database/scene-feed.json',
+        'third_party/mfg-unlocker/upstream.lock.json','third_party/mfg-unlocker/source/native/scene_feed/shaders/*',
         'tests/cross_api/pipeline*.ps1','tests/cross_api/legacy-pipeline.ps1','tests/cross_api/stage.ps1','tests/cross_api/official_dx*.ps1',
         'tests/cross_api/embedded_dx9.ps1','tests/cross_api/wgl_host.ps1','tests/cross_api/vulkan_wsi.ps1','bridge/*.def','bridge/*.rc',
         'tests/cross_api/depth_events.ps1','tests/cross_api/depth_observer.ps1','tests/cross_api/depth_observer_dx10.ps1',
@@ -76,7 +79,15 @@ function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [s
         foreach ($file in @{ 'arguments.json'=$identity.argumentsSha256; 'inputs.json'=$identity.inputsSha256;
                 'dependencies.json'=$identity.dependenciesSha256;
                 $identity.executable=$identity.executableSha256 }.GetEnumerator()) {
-            if ((Get-FileHash -LiteralPath (Join-Path $directory $file.Key)).Hash -cne $file.Value) {
+            $path = Join-Path $directory $file.Key
+            if ($file.Key -ceq $identity.executable -and !(Test-Path -LiteralPath $path -PathType Leaf)) {
+                if (!(Get-Command Get-ReleaseAllCleanedFixtureOutput -ErrorAction SilentlyContinue)) {
+                    . (Join-Path $PSScriptRoot 'release-all-resume.ps1')
+                }
+                if (Get-ReleaseAllCleanedFixtureOutput (Join-Path $directory 'inputs.json') @{
+                    path=$path;sha256=$file.Value } $identity.source.commit $mode) { continue }
+            }
+            if ((Get-FileHash -LiteralPath $path).Hash -cne $file.Value) {
                 throw "$Suite $mode evidence changed: $($file.Key)"
             }
         }
@@ -99,32 +110,72 @@ function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [s
         foreach ($input in $inputs) {
             $pairReader = ($input.path -ieq (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1') -and
                 $input.sha256 -in $PriorPairReaderHashes)
-            if (!$pairReader -and (Get-FileHash -LiteralPath $input.path).Hash -cne $input.sha256) { throw "Test input changed: $($input.path)" }
-            $currentInputs.Add($input.path, $input.sha256)
+            $currentHash = if (!(Test-Path -LiteralPath $input.path -PathType Leaf) -and
+                (Get-Command Get-ReleaseAllCleanedFixtureOutput -ErrorAction SilentlyContinue) -and
+                (Get-ReleaseAllCleanedFixtureOutput (Join-Path $directory 'inputs.json') @{
+                    path=$input.path;sha256=$input.sha256 } $identity.source.commit $mode)) {
+                $input.sha256
+            } else { (Get-FileHash -LiteralPath $input.path).Hash }
+            if (!$pairReader -and $currentHash -cne $input.sha256 -and
+                $input.path -ieq (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1')) {
+                if (!(Get-Command Get-ReleasePairReaderHashes -ErrorAction SilentlyContinue)) {
+                    . (Join-Path $PSScriptRoot 'release-all-resume.ps1')
+                }
+                $pairReader = $input.sha256 -in @(Get-ReleasePairReaderHashes (Split-Path $PSScriptRoot -Parent) $identity.source.commit)
+            }
+            $sameRunnerExecution = $false
+            if ($currentHash -cne $input.sha256 -and $input.path -ieq (Join-Path $PSScriptRoot 'run-tests.ps1')) {
+                if (!(Get-Command Test-ReleaseAllRunnerExecution -ErrorAction SilentlyContinue)) {
+                    . (Join-Path $PSScriptRoot 'release-all-resume.ps1')
+                }
+                # Raw receipt hashes above stay bound to the actual build.
+                # Reused ordinary/DEV inputs only share the verified invocation,
+                # not a rewritten source identity.
+                $sameRunnerExecution = Test-ReleaseAllRunnerExecution @{
+                    repository=(Split-Path $PSScriptRoot -Parent);commit=$identity.source.commit;allowRunnerExecution=$true
+                } $input.path $input.sha256
+            }
+            if (!$pairReader -and !$sameRunnerExecution -and $currentHash -cne $input.sha256) {
+                throw "Test input changed: $($input.path)"
+            }
+            $currentInputs.Add($input.path, $(if ($pairReader -or $sameRunnerExecution) { $currentHash } else { $input.sha256 }))
         }
         $closure = (Get-Content -LiteralPath $dependenciesPath -Raw | ConvertFrom-Json).Data
         foreach ($file in @($closure.Source) + @($closure.Includes)) {
             if (-not $currentInputs.ContainsKey($file)) { throw "Compiler input has no hash: $file" }
         }
-        if ($Suite -ceq 'update-lifecycle') {
-            $harness = $identity.harness
-            if (-not $harness) { throw 'Update lifecycle evidence requires its actual loader harness.' }
+        if ($Suite -cin 'scene-audit-dx11','scene-taa-dx11','sr-fsr2-dx11','sr-fsr2-dx12','sr-fsr2-vk','sr-fsr3-dx11') {
+            # Only the test's private header root may vary. Compare all three actual compiler inputs by name.
+            $rootArgument = '/I' + [IO.Path]::GetFullPath($directory)
+            if (@($arguments | Where-Object { $_ -ceq $rootArgument }).Count -ne 1) { throw "Missing $mode audit include directory." }
+            $arguments = @($arguments | ForEach-Object { if ($_ -ceq $rootArgument) { '/I<audit-output>' } else { $_ } })
+            foreach ($shader in 'scene_audit_decode','scene_audit_luma','scene_audit_motion') {
+                $header = Join-Path $directory "embed/$shader.h"
+                if ($closure.Includes -inotcontains $header) { throw "Missing $mode audit shader input: $shader" }
+                $currentInputs.Add("embed/$shader.h", $currentInputs[$header])
+            }
+        }
+        $fixtureComponents = if ($Suite -ceq 'update-lifecycle') { @('harness') }
+            elseif ($Suite -ceq 'ui-controller-input') { @('harness','mock') }
+        foreach ($component in $fixtureComponents) {
+            $fixture = $identity[$component]
+            if (-not $fixture) { throw "$Suite evidence requires its $component fixture." }
             foreach ($file in @{
-                    $harness.executable=$harness.sha256; 'harness-inputs.json'=$harness.inputsSha256;
-                    'harness-arguments.json'=$harness.argumentsSha256; 'harness-dependencies.json'=$harness.dependenciesSha256
+                    $fixture.executable=$fixture.sha256; "$component-inputs.json"=$fixture.inputsSha256;
+                    "$component-arguments.json"=$fixture.argumentsSha256; "$component-dependencies.json"=$fixture.dependenciesSha256
                 }.GetEnumerator()) {
                 if ((Get-FileHash -LiteralPath (Join-Path $directory $file.Key)).Hash -cne $file.Value) {
-                    throw "$Suite $mode harness evidence changed: $($file.Key)"
+                    throw "$Suite $mode $component evidence changed: $($file.Key)"
                 }
             }
-            $harnessInputs = @{}
-            foreach ($input in @(Get-Content -LiteralPath (Join-Path $directory 'harness-inputs.json') -Raw | ConvertFrom-Json)) {
-                if ((Get-FileHash -LiteralPath $input.path).Hash -cne $input.sha256) { throw "Harness input changed: $($input.path)" }
-                $harnessInputs[$input.path] = $input.sha256
+            $fixtureInputs = @{}
+            foreach ($input in @(Get-Content -LiteralPath (Join-Path $directory "$component-inputs.json") -Raw | ConvertFrom-Json)) {
+                if ((Get-FileHash -LiteralPath $input.path).Hash -cne $input.sha256) { throw "$component input changed: $($input.path)" }
+                $fixtureInputs[$input.path] = $input.sha256
             }
-            $harnessClosure = (Get-Content -LiteralPath (Join-Path $directory 'harness-dependencies.json') -Raw | ConvertFrom-Json).Data
-            foreach ($file in @($harnessClosure.Source) + @($harnessClosure.Includes)) {
-                if (-not $harnessInputs.ContainsKey($file)) { throw "Harness compiler input has no hash: $file" }
+            $fixtureClosure = (Get-Content -LiteralPath (Join-Path $directory "$component-dependencies.json") -Raw | ConvertFrom-Json).Data
+            foreach ($file in @($fixtureClosure.Source) + @($fixtureClosure.Includes)) {
+                if (-not $fixtureInputs.ContainsKey($file)) { throw "$component compiler input has no hash: $file" }
             }
         }
         $expectedContext = if ($mode -ceq 'Off' -and $OrdinaryContext) { $OrdinaryContext } else { $BuildContext }
@@ -282,6 +333,16 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
         $symbol = $reader.Groups[1].Value
         if ($configSymbols.ContainsKey($symbol)) { $configSymbols[$symbol] }
     })
+    # Range-based loaders dereference a table of Setting pointers.
+    foreach ($loader in [regex]::Matches($Config, '\bfor\s*\(const auto\* setting : (\w+)\)\s*\{([^{}]*)\}')) {
+        if ($loader.Groups[2].Value -cnotmatch '\bconfiguration::Get\(nullptr, kConfigSection, setting->key,') { continue }
+        $tableName = $loader.Groups[1].Value
+        $members = [regex]::Match($Config, "\bstd::array\s+$tableName\s*(?:=\s*)?\{([^{}]+)\};").Groups[1].Value
+        $iniKeys += @(foreach ($entry in [regex]::Matches($members, '&(\w+)')) {
+            $symbol = $entry.Groups[1].Value
+            if ($configSymbols.ContainsKey($symbol)) { $configSymbols[$symbol] }
+        })
+    }
     # Hotkeys are read through the actual Settings table, while the old cycle flags are INI-only aliases.
     $bindingLoader = [regex]::Match($Config,
         '(?s)\bfor\s*\(size_t i = 0; i < binding_settings\.size\(\); \+\+i\)\s*\{(?<body>.*?)\r?\n  \}')
@@ -398,6 +459,12 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
 function Get-ReleaseParityCatalogHash([string[]]$Keys) {
     [Array]::Sort($Keys, [StringComparer]::Ordinal)
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($Keys -join "`n"))))
+}
+
+function Get-SceneFeedParitySuites {
+    'scene-rule-dx11','scene-database-report','scene-database-report-flow','scene-vulkan-cpu'
+    'scene-legacy-graph','scene-legacy-camera','scene-legacy-snapshot','scene-legacy-layers','scene-legacy-controls','scene-legacy-dx10'
+    'scene-engine','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11'
 }
 
 function Get-CrossApiParitySuites {
@@ -557,9 +624,12 @@ function Test-CrossApiComponentPairs([string]$OutputDirectory, $Registration) {
 function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPending) {
     $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release-experiment-parity.json') -Raw | ConvertFrom-Json -AsHashtable
     $crossApiSuites = @(Get-CrossApiParitySuites)
+    $sceneSuites = @(Get-SceneFeedParitySuites)
     $requiredRows = @('cross-api-bridge','cross-api-color','carrier-present-sr','cross-api-fullscreen','cross-api-source-tuning',
+        'scene-database','scene-directed-readers',
+        'scene-feed','scene-legacy','scene-engine','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-discovery-dx11','scene-taa-dx11','pipeline-preset','unified-dlss-sr','native-rr-observation',
         'bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
-        'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg')
+        'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg','layer-view','ui-controller-input')
     $rows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $settings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $globalSettings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -588,7 +658,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         }
         $caseNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($case in $row.cases) {
-            if ($case.suite -cnotin $crossApiSuites -and $case.suite -cnotin @('fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk') -or
+            if ($case.suite -cnotin $crossApiSuites -and $case.suite -cnotin $sceneSuites -and $case.suite -cnotin @('layer-view','layer-view-native','layer-view-consumed','layer-view-fg-observation','fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','ui-controller-input','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk') -or
                 -not $caseNames.Add("$($case.suite)/$($case.name)") -or $case.log -cnotmatch '^[a-z0-9-]+$' -or
                 -not $case.receipt.StartsWith('^') -or @($case.scenarios).Count -eq 0 -or
                 @($case.scenarios | Sort-Object -Unique).Count -ne $case.scenarios.Count -or
@@ -606,8 +676,8 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         if (-not $rows.Contains($row)) { throw "Missing release parity registration: $row" }
     }
     $caseSuites = @($manifest.rows | ForEach-Object { $_.cases | ForEach-Object suite })
-    foreach ($suite in $crossApiSuites) {
-        if ($suite -cnotin $caseSuites) { throw "Missing cross-API parity case: $suite" }
+    foreach ($suite in $crossApiSuites + $sceneSuites) {
+        if ($suite -cnotin $caseSuites) { throw "Missing release parity case: $suite" }
     }
     foreach ($category in 'diagnosticCommands','testCommands','sharedOperationAdapters') {
         foreach ($command in $manifest[$category].Keys) {
@@ -678,6 +748,10 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     $dispatch = Get-Content -LiteralPath (Join-Path $SourceRoot 'dev_control.hpp') -Raw
     $actualCommands = @([regex]::Matches($dispatch, '\*operation\s*(?:==|!=)\s*"([a-z0-9_]+)"') |
         ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    # Capture is dispatched on the pipe worker, outside the render-thread command queue.
+    $pipe = Get-Content -LiteralPath (Join-Path $SourceRoot 'dev_control_pipe.hpp') -Raw
+    $actualCommands += @([regex]::Matches($pipe, 'request->payload\["op"\]\s*==\s*"([a-z0-9_]+)"') |
+        ForEach-Object { $_.Groups[1].Value })
     foreach ($command in $actualCommands) {
         if (-not $commands.Contains($command)) { throw "Unclassified DEV command: $command" }
     }

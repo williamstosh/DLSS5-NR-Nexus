@@ -2,6 +2,7 @@
 #pragma once
 
 #include <windows.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -9,9 +10,11 @@
 #include <cstdint>
 #include <cstring>
 #include <shared_mutex>
+#include <type_traits>
 #include <utility>
 
 #include "../../utils/data.hpp"
+#include "../../utils/directx.hpp"
 #include "frame_dx11.hpp"
 #include "frame_dx12.hpp"
 #include "fsr2_abi.hpp"
@@ -20,7 +23,12 @@
 #include "fsr2_dx12.hpp"
 #include "fsr2_vk.hpp"
 #include "module_hooks.hpp"
+#include "original_dx11.hpp"
+#include "original_dx12.hpp"
+#include "provider_activity.hpp"
+#include "original_vk.hpp"
 #include "provider_resolution.hpp"
+#include "scene_dx11.hpp"
 
 namespace renodx::addons::dlss5::sr::fsr2 {
 
@@ -46,8 +54,12 @@ using Key = std::pair<uint64_t, void*>;
 struct Context {
   provider_resolution::Factory factory{};
   uintptr_t lifetime = 0;
+  std::shared_ptr<provider_activity::OriginalContext12> original12;
   uintptr_t device = 0;
+  std::shared_ptr<provider_activity::OriginalContext> original11;
   DispatchFnDx11 dispatch11 = nullptr;
+  ID3D11DeviceContext* immediate11 = nullptr;
+  ID3D11DeviceContext* native11 = nullptr;
   vk::Binding vulkan;
   RetireFn retire = nullptr;
   uint32_t flags = 0;
@@ -99,6 +111,7 @@ int32_t Create(void* context, const void* description) {
   uint64_t factory = 0;
   if (const auto device = dx12::Lookup(request, &factory); device != 0) {
     entry.factory = {provider_resolution::Factory::DX12, factory};
+    entry.original12 = provider_activity::OriginalContext12::Create();
     entry.device = device;
     entry.retire = slot.retire;
   } else if (vk::Lookup(request, &entry.vulkan, &entry.retire, &factory)) {
@@ -108,6 +121,14 @@ int32_t Create(void* context, const void* description) {
     // Unrecognized backends may supply opaque handles instead of GPU objects.
     if (dx11::Lookup(request, &entry.device, &entry.dispatch11, &entry.retire, &factory)) {
       entry.factory = {provider_resolution::Factory::DX11, factory};
+      // Only the verified factory establishes a COM device. Keep the two
+      // borrowed addresses to recognize a pass even when its guides are absent.
+      Microsoft::WRL::ComPtr<ID3D11DeviceContext> immediate;
+      static_cast<ID3D11Device*>(request.device)->GetImmediateContext(&immediate);
+      entry.immediate11 = immediate.Get();
+      entry.native11 = immediate.Get();
+      if (entry.native11) entry.original11 = provider_activity::OriginalContext::Create();
+      if (entry.native11) utils::directx::NativeFromReShadeProxy(&entry.native11);
     }
   }
   entry.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed);
@@ -161,17 +182,129 @@ int32_t Dispatch(void* context, const void* description) {
   }
   hooks.Count(&ProviderCounters::seen_dispatch);
   hooks.Count(&ProviderCounters::calls);
+  Context entry;
+  provider_activity::OriginalCall12 ticket;
+  provider_activity::OriginalCall ticket11;
+  // Original-only dispatches bypass the translator's layout cache below.
+  // An absent guide on a later call cannot identify the wire layout by
+  // itself. Retain it only after a successful, observed SDK call, on the
+  // exact context lifetime that supplied the unambiguous descriptor pair.
+  const auto remember = [&](size_t stride) {
+    if (entry.stride || !stride) return;
+    contexts.modify_if(Key{slot.generation, context}, [&](auto& pair) {
+      auto& live = pair.second;
+      if (live.lifetime == entry.lifetime && !live.stride) live.stride = stride;
+    });
+  };
   const auto forward = [&](const void* input) {
     hooks.Count(&ProviderCounters::forwarded);
-    return original(context, input);
+    const void* commands = nullptr;
+    if (entry.native11) std::memcpy(&commands, input, sizeof(commands));
+    const bool immediate = entry.native11 && (commands == entry.immediate11 || commands == entry.native11);
+    const provider_activity::OriginalScope11 section(ticket11, immediate ? entry.native11 : nullptr);
+    provider_activity::FinishVk finish;
+    if (entry.vulkan.dispatch && entry.device) {
+      if (const auto* reader = provider_activity::OriginalReaderVk()) {
+        const auto stride = entry.stride ? entry.stride : abi::Request::Identify(input);
+        // The compact resource ABI has no name field. Never read it as the larger wire type.
+        if (stride == abi::NAMED) {
+          game_inputs::abi::fsr2::DispatchDescription sdk;
+          static_assert(sizeof(sdk) == sizeof(void*) + abi::IMAGE_COUNT * abi::NAMED + sizeof(abi::Parameters));
+          std::memcpy(&sdk, input, sizeof(sdk));
+          game_inputs::CallVk guides;
+          const abi::Request request{static_cast<const std::byte*>(input), stride};
+          const auto values = request.Values();
+          auto frame = Describe<FrameVk>(entry, values);
+          frame.physical_device = entry.vulkan.physical;
+          frame.get_device_proc_addr = entry.vulkan.proc;
+          if (abi::ValidExtent(values, entry.maximum, entry.display)
+              && vk::MapInputs(request, values, entry.device, &frame, false, true)) {
+            if (game_inputs::ReadFsr2Vk(sdk, {true, entry.flags, entry.display.width, entry.display.height}, guides)) {
+              guides = provider_activity::IndependentInputsVk(frame, game_inputs::Runtime::eFsr2);
+            }
+            finish = reader->prepare(frame, guides);
+          }
+        }
+      }
+    }
+    const auto status = original(context, input);
+    if (finish) {
+      finish(status == 0);
+      if (status == 0) remember(abi::NAMED);
+      return status;
+    }
+    if (status != 0 || !entry.device) return status;
+    const auto observe = [&](auto frame, auto map) {
+      const auto notify = provider_activity::fallback<decltype(frame)>.load();
+      if ((!notify && !entry.dispatch11) || !entry.display.width || !entry.display.height) return;
+      const auto stride = entry.stride ? entry.stride : abi::Request::Identify(input);
+      if (!stride) return;
+      const abi::Request submitted{static_cast<const std::byte*>(input), stride};
+      if constexpr (std::is_same_v<decltype(frame), FrameDx12>) {
+        if (ticket.configuration) {
+          const auto values = submitted.Values();
+          auto original_frame = Describe<FrameDx12>(entry, values);
+          original_frame.reset = values.reset != 0;
+          if (abi::ValidExtent(values, entry.maximum, entry.display)
+              && dx12::MapOriginalFrame(submitted, values.render, entry.device, &original_frame)
+              && provider_activity::ObserveOriginal12(original_frame, ticket)) {
+            remember(stride);
+            return;
+          }
+        }
+      }
+      if constexpr (std::is_same_v<decltype(frame), FrameDx11>) {
+        if (section.Ready()) {
+          const auto values = submitted.Values();
+          auto original_frame = Describe<FrameDx11>(entry, values);
+          original_frame.reset = values.reset != 0;
+          if (abi::ValidExtent(values, entry.maximum, entry.display)
+              && dx11::MapOriginal(submitted, values, entry.device, &original_frame)
+              && section.Observe(original_frame)) {
+            scene_dx11::ObserveUpstream(entry.native11, Source::FFX, original_frame.output.resource);
+            remember(stride);
+            return;
+          }
+        }
+      }
+      if (!map(submitted, abi::Parameters{}, entry.device, &frame, true)) return;
+      if constexpr (std::is_same_v<decltype(frame), FrameDx11>) {
+        scene_dx11::ObserveUpstream(entry.native11, Source::FFX, frame.output.resource);
+      }
+      const auto values = submitted.Values();
+      if constexpr (std::is_same_v<decltype(frame), FrameVk>) {
+        frame.OriginalPhase(values.reset != 0, values.jitter_x, values.jitter_y);
+      }
+      const auto render = values.render;
+      const auto color = submitted.Read(0);
+      if (render.width && render.height && render.width <= entry.display.width && render.height <= entry.display.height
+          && render.width <= entry.maximum.width && render.height <= entry.maximum.height
+          && color.resource && render.width <= color.width && render.height <= color.height) {
+        frame.render_width = render.width;
+        frame.render_height = render.height;
+      }
+      if (notify) notify(frame);
+    };
+    if (entry.dispatch11) {
+      if (immediate) observe(Describe<FrameDx11>(entry, {}), dx11::MapFrame);
+    } else if (entry.vulkan.dispatch) {
+      auto frame = Describe<FrameVk>(entry, {});
+      frame.physical_device = entry.vulkan.physical;
+      frame.get_device_proc_addr = entry.vulkan.proc;
+      observe(frame, vk::MapFrame);
+    } else {
+      observe(Describe<FrameDx12>(entry, {}), dx12::MapFrame);
+    }
+    return status;
   };
   const Key key{slot.generation, context};
-  Context entry;
   if (!contexts.if_contains(key, [&](const auto& pair) { entry = pair.second; })) {
     hooks.Count(&ProviderCounters::unknown_context);
     return forward(description);
   }
   if (!entry.device) return forward(description);
+  ticket = provider_activity::BeginOriginal12(entry.original12);
+  ticket11 = provider_activity::BeginOriginal11(entry.original11);
   const bool requested = slot.enabled();
   if (!requested && entry.previous == DispatchResult::BYPASS) return forward(description);
   const size_t stride = entry.stride == 0 ? abi::Request::Identify(description) : entry.stride;
@@ -204,7 +337,7 @@ int32_t Dispatch(void* context, const void* description) {
   DispatchResult result = DispatchResult::BYPASS;
   if (requested) {
     const auto submit = [&](auto frame, auto map, auto evaluate) {
-      if (!abi::Valid(values, entry.maximum, entry.display) || !map(request, values, entry.device, &frame)) {
+      if (!abi::Valid(values, entry.maximum, entry.display) || !map(request, values, entry.device, &frame, false)) {
         hooks.Count(&ProviderCounters::invalid_input);
         return DispatchResult::BYPASS;
       }

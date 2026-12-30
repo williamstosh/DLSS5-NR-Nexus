@@ -167,8 +167,10 @@ int wmain(int argc, wchar_t** argv) {
     toggle();
     Check(display.Editing() && !passive() && fixture_focus == output && activation_attempts == 1
               && SendMessageW(output, WM_NCHITTEST, 0, 0) == HTCLIENT, "explicit interactive activation");
+    Check(display.TakeLegacyToggle() && !display.TakeLegacyToggle(), "old edit chord emits one compatibility event");
     toggle();
     Check(!display.Editing() && passive() && fixture_focus == source && activation_attempts == 2, "return focus");
+    Check(display.TakeLegacyToggle() && !display.TakeLegacyToggle(), "old close chord emits one compatibility event");
     deny_activation = true;
     toggle();
     Check(display.Editing() && fixture_focus == source, "brief manual activation opportunity");
@@ -180,8 +182,24 @@ int wmain(int argc, wchar_t** argv) {
     const auto attempts = activation_attempts;
     Check(display.Update(true) && !display.Visible() && !display.Editing() && activation_attempts == attempts,
           "Alt+Tab during editing does not reclaim foreground");
+    Check(!display.RequestEditing(true) && activation_attempts == attempts,
+          "menu request cannot activate a hidden or unrelated foreground");
     fixture_focus = source;
-    Check(display.Update(true) && display.Visible() && display.Update(false) && !display.Visible(), "stale image hidden");
+    Check(display.Update(true) && display.Visible(), "source focus recovers passive display");
+    deny_activation = true;
+    Check(display.RequestEditing(true) && display.Editing() && fixture_focus == source && !display.TakeLegacyToggle(),
+          "the add-on menu request enters the existing editing path without another hotkey");
+    const auto first_attempt = activation_attempts;
+    clock_ms += 199;
+    Check(display.Update(true) && activation_attempts == first_attempt, "pending activation waits for the existing edit interval");
+    deny_activation = false;
+    ++clock_ms;
+    Check(display.Update(true) && display.Editing() && fixture_focus == output && activation_attempts == first_attempt + 1,
+          "a normal source foreground grant completes the same explicit menu request");
+    Check(display.Update(true) && activation_attempts == first_attempt + 1, "actual editor ownership needs no further activation");
+    Check(display.RequestEditing(false) && !display.Editing() && passive() && fixture_focus == source && !display.TakeLegacyToggle(),
+          "closing the add-on menu returns focus in the same ownership transaction");
+    Check(display.Update(false) && !display.Visible(), "stale image hidden");
     Check(SetWindowPos(source, nullptr, 85, 110, 68, 52, SWP_NOACTIVATE | SWP_NOZORDER)
               && display.Update(false) && !display.Visible() && GetWindowRect(source, &game)
               && GetWindowRect(output, &carrier) && EqualRect(&game, &carrier), "hidden move before first new frame");
@@ -256,6 +274,7 @@ int wmain(int argc, wchar_t** argv) {
   }).join();
   Check(CloseDesktop(private_desktop) != FALSE, "retire fixture desktop");
   std::puts("MOCK input, real cross-process HWND: geometry, hit testing, focus, timeout, loss and retirement passed");
+  if (argc == 2 && std::wcscmp(argv[1], L"--window-only") == 0) return 0;
 
   // Only hidden windows on the active desktop. A completed flip and queue
   // signal are not evidence of a visible frame, display HDR mode or latency.

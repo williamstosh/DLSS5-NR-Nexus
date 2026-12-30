@@ -11,15 +11,19 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "../scene_feed.hpp"
 #include "../temporal/vk_device.hpp"
 #include "../temporal/vk_present_wait.hpp"
 #include "../temporal/vk_window_teardown.hpp"
 #include "../temporal/vk_interop.hpp"
 #include "../temporal/vk_native_depth_layout.hpp"
 #include "../temporal/vk_native_render_pass_depth.hpp"
-#include "../temporal/vk_native_guides.hpp"
+#include "../temporal/vk_attachment_depth.hpp"
+#include "../temporal/vk_raster.hpp"
+#include "../temporal/vk_estimator.hpp"
 
 namespace {
 using renodx::addons::dlss5::temporal_backend::vulkan::D24S8Transfer;
@@ -50,12 +54,296 @@ constexpr VkImageSubresourceRange kNativeWrongMip{kJoint, 1, 1, 0, 1};
 constexpr auto kNativeD24 = VK_FORMAT_D24_UNORM_S8_UINT;
 constexpr auto kNativeFinal = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 static_assert(NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeD24Range, false, true).layout == kNativeFinal);
-static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeDepthOnly, false, true));
+constexpr auto kDepthOnlyViewEnd = NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeDepthOnly, false, true);
+static_assert(kDepthOnlyViewEnd.layout == kNativeFinal && kDepthOnlyViewEnd.aspects == kJoint);
+static_assert(AttachmentDepthLayout(kNativeD24, kDepthOnlyViewEnd.layout, kDepthOnlyViewEnd.aspects));
+static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeDepthOnly, true, true));
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeD24Range, true, true));
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeD24Range, false, false));
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, VK_IMAGE_LAYOUT_UNDEFINED, kNativeD24Range, false, true));
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeWrongMip, false, true));
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, VK_FORMAT_D32_SFLOAT, kNativeFinal, kNativeD24Range, false, true));
+static_assert(AttachmentDepthLayout(VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_LAYOUT_GENERAL, kJoint));
+static_assert(!AttachmentDepthLayout(VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_LAYOUT_GENERAL, kDepth));
+static_assert(AttachmentDepthLayout(VK_FORMAT_D16_UNORM, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, kDepth));
+static_assert(AttachmentDepthLayout(VK_FORMAT_D32_SFLOAT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, kDepth));
+static_assert(!AttachmentDepthLayout(VK_FORMAT_D32_SFLOAT, VK_IMAGE_LAYOUT_UNDEFINED, kDepth));
+
+// Policy cases from RenoDX MFG Unlock 069406c5 vulkan_observer_tests.cpp.
+// Copyright (c) 2026 ImDreamt and Michael Robles, MIT.
+void CheckDxvkRaster() {
+  using namespace ::scene_feed::vulkan_observer;
+  const auto check = [](bool ok) {
+    if (!ok) throw std::runtime_error("DXVK depth rotation or viewport jitter mismatch");
+  };
+  {
+    using Use = ::scene_feed::live_policy::DepthUse;
+    TargetsInTurn turns;
+    // One target, and a second drawn into in every frame: no turns.
+    for (int i = 0; i < 40; ++i) {
+      const Use uses[] = {{1, 500}, {2, uint32_t(i % 2 ? 600 : 400)}};
+      turns.Update(uses, 2, 1);
+      check(!turns.Count());
+    }
+    // In turns, with a few draws into the one that rests and part of the next frame counted already.
+    for (int i = 0; i < 40; ++i) {
+      const Use uses[] = {{uint64_t(1 + i % 2), 1100}, {uint64_t(2 - i % 2), uint32_t(i % 3 ? 11 : 200)}};
+      turns.Update(uses, 2, 1);
+      if (i > 20) check(turns.Count() == 2 && turns.Has(1) && turns.Has(2) && !turns.Has(3) && !turns.Has(0) && turns.Name() == 1);
+    }
+    // One of them stays: over, within a few frames.
+    for (int i = 0; i < 20; ++i) {
+      const Use uses[] = {{2, 1100}};
+      turns.Update(uses, 1, 2);
+    }
+    check(!turns.Count() && !turns.Name());
+    // The scene moves once: no turns.
+    for (int i = 0; i < 40; ++i) {
+      const Use uses[] = {{uint64_t(i < 20 ? 2 : 3), 900}};
+      turns.Update(uses, 1, 2);
+      check(!turns.Count());
+    }
+  }
+  {
+    check(!JitterOf(0).x && !JitterOf(0).y);
+    for (uint32_t step = 1; step <= kJitterSteps; ++step) {
+      const auto offset = JitterOf(step);
+      check((offset.x || offset.y) && std::fabs(offset.x) < 0.5f && std::fabs(offset.y) < 0.5f);
+    }
+    // The scene's draws: compared with the depth, by the pipeline or by what was set last.
+    check(ComparesDepth(eDepthTest, false, true) && !ComparesDepth(0, true, false) && !ComparesDepth(eDepthTest | eAnyDepth, true, false));
+    check(ComparesDepth(eDynamicTest, true, false) && !ComparesDepth(eDynamicTest | eDepthTest, false, false));
+    check(!ComparesDepth(eDepthTest | eDynamicCompare, true, true) && ComparesDepth(eDepthTest | eDynamicCompare | eAnyDepth, true, false));
+    // Y up as Vulkan writes it, DXVK's half a pixel, and what is not the whole target.
+    check(CoversTarget(0, 0, 1280, 720, 1280, 720) && CoversTarget(0.5f, 720.5f, 1280, -720, 1280, 720));
+    check(!CoversTarget(0, 0, 640, 720, 1280, 720) && !CoversTarget(640, 720, 1280, -720, 1280, 720) && !CoversTarget(0, 720, 1280, 720, 1280, 720));
+    JitterUse use;
+    use.Add(0, 3, 2);
+    check(!use.Mixed() && !use.step);
+    use.Add(100, 0, 2);
+    check(!use.Mixed() && use.step == 2);
+    use.Add(0, 60, 2);
+    check(use.Mixed());
+    use = {};
+    use.Add(100, 0, 2);
+    use.Add(1, 0, 3);
+    check(use.Mixed());
+    // One step a frame, by the pass into the window's image: a second run of the scene's depth keeps the offset.
+    FrameStep step;
+    check(step.Take() && !step.Take());
+    for (int frame = 0; frame < 20; ++frame) {
+      step.Back();
+      step.Back();
+      step.Present();
+      check(step.Take() && !step.Take());
+    }
+    // Presents of frames recorded before do not start one in the middle; without such a pass they do.
+    for (int present = 0; present < 3; ++present) step.Present();
+    check(!step.Take());
+    for (uint32_t present = 0; present <= FrameStep::kWithout; ++present) step.Present();
+    check(step.Take() && !step.Take());
+    step.Present();
+    check(step.Take());
+  }
+
+  AttachmentDepthCensus census;
+  constexpr VkExtent2D extent{1280, 720};
+  census.Advance(extent, false);
+  for (uint64_t i = 0; i < 20; ++i) {
+    const AttachmentDepthUse active{.key = 1 + i % 2, .extent = extent, .draws = 520, .clear = 0.f, .format = VK_FORMAT_D32_SFLOAT};
+    census.Advance(extent, false, std::span{&active, 1});
+  }
+  check(census.Selected(1) && census.Selected(2) && census.Identity(2) == census.Identity(1));
+  check(!census.BeginRaster(2));
+  census.PlanRaster(true, true, false);
+  check(!census.BeginRaster(2));
+  census.PlanRaster(true, false, false);
+  const auto phase = census.BeginRaster(2);
+  check(phase == 1 && census.BeginRaster(2) == phase);
+  raster::Recording recording;
+  struct Trace {
+    uint32_t sets = 0;
+    VkViewport main{}, inset{};
+  } trace;
+  const auto command = reinterpret_cast<VkCommandBuffer>(&trace);
+  const auto set = +[](VkCommandBuffer cmd, uint32_t count, const VkViewport* values) {
+    if (count != 2) throw std::runtime_error("viewport count changed");
+    auto& result = *reinterpret_cast<Trace*>(cmd);
+    ++result.sets;
+    result.main = values[0];
+    result.inset = values[1];
+  };
+  constexpr VkViewport values[] = {{.5f, 720.5f, 1280.f, -720.f, 0.f, 1.f}, {20.f, 400.f, 200.f, -200.f, 0.f, 1.f}};
+  recording.Viewports(0, 2, values, nullptr, set);
+  AttachmentDepthUse draw{.key = 2, .extent = extent, .draws = 480, .clear = 0.f, .format = VK_FORMAT_D32_SFLOAT};
+  recording.Drawing(command, extent, phase, 400, draw.jitter);
+  recording.Drawing(command, extent, phase, 80, draw.jitter);
+  const auto jitter = JitterOf(phase);
+  check(trace.sets == 1 && trace.main.x == values[0].x + jitter.x && trace.main.y == values[0].y + jitter.y
+        && trace.inset.x == values[1].x && trace.inset.y == values[1].y);
+  recording.pipeline = eDynamicTest | eDynamicCompare | eDynamicViewportCount;
+  recording.any_depth = true;
+  recording.Drawing(command, extent, phase, 40, draw.jitter);
+  check(trace.sets == 2 && trace.main.x == values[0].x && trace.main.y == values[0].y);
+  SubmittedRaster measured;
+  check(!measured.Known());
+  measured.Observe(draw);
+  check(measured.Known() && measured.Uv() == std::array{jitter.x / extent.width, jitter.y / extent.height});
+  measured.Observe({.key = 80, .extent = extent, .clear = 1.f});
+  check(measured.Known());
+  AttachmentDepthUse still{.key = 2, .extent = extent, .draws = 256};
+  recording.pipeline = eDepthTest;  // No dynamic viewport. These scene draws were not shifted.
+  recording.Drawing(command, extent, phase, still.draws, still.jitter);
+  measured.Observe(still);
+  check(measured.draws.Mixed() && !measured.Known());
+  still.clear = 0.f;
+  measured.Observe(still);
+  check(measured.Known() && !measured.draws.Mixed() && measured.Uv() == std::array<float, 2>{});
+  const auto copy = census.End(draw);
+  check(copy.wanted && copy.jitter.step == phase && !copy.jitter.Mixed() && copy.jitter.moved == 480);
+  census.Back();
+  check(census.BeginRaster(1) == 2);
+  census.PlanRaster(false, false, false);
+  check(!census.BeginRaster(1));
+  census.Forget(2);
+  check(!census.Selected(2));
+}
+
+void CheckVulkanAttachmentRules() {
+  struct Rule {
+    vk_rules::Key key;
+    vk_rules::Recipe recipe;
+  };
+  static std::array<Rule, 4> records;
+  static unsigned reads = 0, located = 0, proven = 0, conflicts = 0;
+  static vk_rules::State state = vk_rules::State::UNKNOWN;
+  vk_rules::exchange.store(+[](uint32_t, const vk_rules::Key* key, vk_rules::Evidence evidence,
+                              const vk_rules::Recipe* recipe, vk_rules::Reading* reading) noexcept {
+    if (evidence == vk_rules::Evidence::LOOKUP) {
+      ++reads;
+      for (const auto& record : records) {
+        if (record.key.layout == key->layout && record.key.field == key->field && record.key.format == key->format
+            && std::strcmp(record.key.method, key->method) == 0) {
+          reading->state = state;
+          reading->recipe = record.recipe;
+        }
+      }
+    } else if (evidence == vk_rules::Evidence::LOCATED) {
+      if (located < records.size()) records[located] = {*key, *recipe};
+      ++located;
+    } else if (evidence == vk_rules::Evidence::PROVEN) {
+      ++proven;
+    } else if (evidence == vk_rules::Evidence::CONTRADICTION) {
+      ++conflicts;
+    }
+  });
+  constexpr VkExtent2D output{1920, 1080};
+  AttachmentDepthUse scene{.key = 31, .extent = {1280, 720}, .draws = 180, .clear = 0.f,
+      .format = VK_FORMAT_D32_SFLOAT, .site = {.index = 2, .count = 3, .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL},
+      .peer_format = VK_FORMAT_R16G16_SFLOAT, .peer_index = 1};
+  AttachmentDepthCensus census;
+  census.Advance(output, false, std::span{&scene, 1});
+  census.Review({.sequence = 1, .accepted_depth = scene.key});
+  census.Review({.sequence = 1, .accepted_depth = scene.key});
+  if (reads != 4 || located != 4 || proven != 3 || records[0].key.api != vk_rules::Api::VULKAN
+      || records[0].key.format != scene.format || !records[0].key.layout)
+    throw std::runtime_error("submitted Vulkan attachment learning lost the binding or credited a comparison twice");
+
+  state = vk_rules::State::CONFIRMED;
+  census = {};
+  scene.key = 72;
+  scene.clear.reset();
+  auto other = scene;
+  other.key = 73;
+  other.draws *= 2;
+  other.peer_index = 0;
+  other.extent = output;
+  const std::array candidates{other, scene};
+  for (unsigned frame = 0; frame < 300; ++frame) {
+    census.Advance(output, false, candidates);
+    if (!census.Selected(scene.key) || census.OtherDepth(other.key))
+      throw std::runtime_error("a matching scene attachment should not periodically sample another pass");
+  }
+  if (reads != 12 || !census.End(scene).reversed.value_or(false))
+    throw std::runtime_error("a stable Vulkan binding repeated lookup or lost its known clear direction");
+  scene.clear = 1.f;
+  if (census.End(scene).reversed != false) throw std::runtime_error("actual Vulkan clear must override a rule immediately");
+  census.Advance(output, false, std::span{&scene, 1});
+  census.Advance(output, false, std::span{&scene, 1});
+  if (conflicts != 1) throw std::runtime_error("depth polarity conflict must retire only the stale field");
+  census.Advance(output, true, candidates);
+  if (census.Ready() || census.End(scene).wanted || reads != 12)
+    throw std::runtime_error("scene bindings must not override an active Vulkan SDK depth");
+
+  other = scene;
+  other.key = 73;
+  other.draws *= 2;
+  census = {};  // Start in the existing discovery warm-up window.
+  census.Advance(output, false, std::array{other, scene});
+  if (!census.Selected(other.key) || !census.OtherDepth(scene.key))
+    throw std::runtime_error("identical attachment layouts still require the original comparison");
+  state = vk_rules::State::LEARNING;
+  census = {};
+  census.Advance(output, false, candidates);
+  if (!census.Selected(other.key) || !census.OtherDepth(scene.key))
+    throw std::runtime_error("an unconfirmed attachment must preserve discovery");
+  vk_rules::exchange.store(nullptr);
+}
+
+void CheckAttachmentDepthCensus() {
+  AttachmentDepthCensus census;
+  constexpr VkExtent2D output{1920, 1080};
+  const AttachmentDepthUse depth{.key = 1, .extent = {1280, 720}, .draws = 180, .clear = 0.f};
+  const AttachmentDepthUse shadow{.key = 2, .extent = {1024, 1024}, .draws = 800, .clear = 1.f};
+  census.Prepare(output);
+  if (!census.Ready() || census.End(depth).wanted) {
+    throw std::runtime_error("attachment discovery needs a presented recording before copying");
+  }
+  census.Advance(output, false);
+  if (census.End(depth).wanted) {
+    throw std::runtime_error("draws recorded but unsubmitted cannot train the picker");
+  }
+  const std::array submitted{depth, shadow};
+  census.Advance(output, false, submitted);
+  if (census.End(shadow).wanted || !census.End(depth).reversed.value_or(false)) {
+    throw std::runtime_error("the selected scene depth must have the output's shape and preserve reversed depth");
+  }
+  auto ambiguous_clear = depth;
+  ambiguous_clear.clear = .5f;
+  if (const auto copy = census.End(ambiguous_clear); !copy.wanted || copy.reversed != true) {
+    throw std::runtime_error("an intermediate clear preserves the direction of this submitted image");
+  }
+  census.Forget(depth.key);
+  if (census.End(depth).wanted) {
+    throw std::runtime_error("a reused image handle cannot inherit the prior scene attachment");
+  }
+  census.Advance(output, false, std::span{&ambiguous_clear, 1});
+  if (const auto copy = census.End(ambiguous_clear); !copy.wanted || copy.reversed.has_value()) {
+    throw std::runtime_error("a new image remains copyable without inheriting the old direction");
+  }
+  census.Advance(output, true, submitted);
+  if (census.Ready() || census.End(depth).wanted) throw std::runtime_error("the SDK supplies depth");
+  census.Advance(output, false);
+  if (!census.Ready() || census.End(depth).wanted) {
+    throw std::runtime_error("the first missing SDK depth reopens discovery without inheriting stale selection");
+  }
+  census.Advance(output, false, submitted);
+  if (!census.End(depth).wanted) throw std::runtime_error("the first new submitted scene can supply depth");
+  auto alternative = depth;
+  ++alternative.key;
+  const std::array candidates{depth, alternative};
+  census.Advance(output, false, candidates);
+  if (!census.End(depth).wanted || !census.OtherDepth(alternative.key) || !census.End(alternative).wanted)
+    throw std::runtime_error("the same acquisition can carry the runner-up depth for comparison");
+  census.Review({.accepted_depth = alternative.key});
+  census.Advance(output, false, candidates);
+  if (!census.Selected(alternative.key) || census.End(depth).wanted)
+    throw std::runtime_error("verified alternate depth wins and suspends duplicate copies");
+  census.Advance(output, true, submitted);
+  if (census.Ready() || census.End(depth).wanted || census.End(alternative).wanted)
+    throw std::runtime_error("a returning SDK depth stops redundant copies");
+}
+
 void CheckNativeDepthBarrierLifetime() {
   NativeDepthPassState state;
   const auto image = reinterpret_cast<VkImage>(uintptr_t{1});
@@ -212,8 +500,81 @@ int wmain(int argument_count, wchar_t** arguments) {
   };
   try {
     CheckNativeDepthBarrierLifetime();
+    CheckAttachmentDepthCensus();
+    CheckVulkanAttachmentRules();
+    CheckDxvkRaster();
     CheckDirectPresentWait();
     CheckMfgWindowTeardown();
+    namespace scene = renodx::addons::dlss5::scene_feed;
+    namespace guides = renodx::addons::dlss5::temporal_guides;
+    guides::Frame source{.output = {.swapchain = 1, .device = 2, .generation = 3},
+        .source = {.kind = guides::frame_policy::SourceKind::APPLICATION, .source = 1, .generation = 3, .sequence = 4},
+        .region = {.width = 1280, .height = 720}};
+    const NativeGuides pair{
+        .motion = {.buffer = reinterpret_cast<VkBuffer>(uintptr_t{1})},
+        .depth = {.buffer = reinterpret_cast<VkBuffer>(uintptr_t{2})},
+        .motion_to_uv_x = -1.f / 1280.f, .motion_to_uv_y = 1.f / 720.f,
+        .jitter_u = .25f / 1280.f, .jitter_known = true, .motion_jittered = true};
+    const scene::Demand readers{.nr = true, .fg = true, .allow_estimation = true};
+    auto selected = pair;
+    const auto intermediate = selected.Select(source, readers, false);
+    require(!intermediate.reliable_pair && selected.HasMotion() && selected.depth.buffer == pair.depth.buffer,
+            "an associated intermediate does not prove direct delivery");
+    selected = pair;
+    selected.jitter_known = false;
+    require(selected.Select(source, readers, true).estimate_motion && !selected.motion.buffer
+            && selected.depth.buffer == pair.depth.buffer, "unresolved jitter excludes only motion");
+    selected = pair;
+    selected.motion_to_uv_y = 0.f;
+    require(!selected.HasMotion(), "motion without a valid scale cannot be imported");
+    selected = pair;
+    const scene::Demand present{.sr = true, .allow_estimation = true, .sr_at_present = true};
+    const auto dlaa = selected.Select(source, present, true);
+    require(dlaa.native_motion && dlaa.native_depth && !dlaa.estimate_motion
+            && selected.motion.buffer == pair.motion.buffer && selected.depth.buffer == pair.depth.buffer,
+            "Present SR alone imports both game fields without a second motion estimate");
+    selected = pair;
+    selected.motion = {};
+    const auto depth_only = selected.Select(source, present, true);
+    require(!depth_only.native_motion && depth_only.native_depth && depth_only.estimate_motion
+            && selected.depth.buffer == pair.depth.buffer, "Present SR estimates only missing motion");
+    selected = pair;
+    selected.depth = {};
+    const auto motion_only = selected.Select(source, present, true);
+    require(motion_only.native_motion && !motion_only.native_depth && !motion_only.estimate_motion
+            && selected.motion.buffer == pair.motion.buffer, "a depth fallback keeps native SR motion");
+    selected = pair;
+    const auto native_only = selected.Select(source, {.sr = true, .sr_at_present = true}, true);
+    require(native_only.native_motion && native_only.native_depth && !native_only.estimate_motion,
+            "disabling estimation must not disable a complete game pair");
+    selected = pair;
+    const auto forced = selected.Select(source, {.nr = true, .fg = true,
+        .allow_estimation = true, .prefer_estimated_motion = true}, true);
+    require(forced.nr_usable && !forced.native_motion && forced.estimate_motion && forced.forced_flow
+            && !selected.motion.buffer && selected.depth.buffer == pair.depth.buffer,
+            "the motion override applies to NR and FG without discarding game depth");
+    selected = pair;
+    const auto shared = selected.Select(source, {.nr = true, .sr = true, .fg = true,
+        .allow_estimation = true, .sr_at_present = true}, true);
+    require(shared.nr_usable && shared.native_motion && !shared.estimate_motion && !shared.forced_flow
+            && selected.HasMotion() && selected.depth.buffer == pair.depth.buffer,
+            "NR, SR and FG share the primary native pair");
+    selected = pair;
+    const auto disabled = selected.Select(source, {.fg = true, .prefer_estimated_motion = true}, true);
+    require(!disabled.nr_usable && !disabled.estimate_motion && selected.HasMotion()
+            && selected.depth.buffer == pair.depth.buffer,
+            "FG still receives the game fields with NR and estimation disabled");
+    for (const auto content : {guides::Content::MEDIA, guides::Content::REPEATED, guides::Content::GENERATED}) {
+      source.content = content;
+      selected = pair;
+      const auto plan = selected.Select(source, readers, true);
+      require(!selected.motion.buffer && !selected.depth.buffer && !selected.jitter_known && selected.jitter_u == 0.f
+              && !plan.reliable_pair && plan.estimate_motion == (content == guides::Content::MEDIA)
+              && plan.nr_usable == (content == guides::Content::MEDIA),
+              "media, repeated and generated frames cannot borrow game fields or jitter");
+    }
+    std::cout << "PASS CPU Vulkan scene guide selection, jitter, media isolation and shared reader precedence\n";
+    if (argument_count == 2 && std::wstring_view(arguments[1]) == L"--cpu") return 0;
     HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
     require(loader != nullptr, "Vulkan loader unavailable");
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));

@@ -13,6 +13,9 @@
 #include <utility>
 #include <vector>
 
+#include "../sr/policy.hpp"
+#include "../temporal_backend_api.hpp"
+
 namespace renodx::addons::dlss5::native_dlaa {
 enum class FrameJitterVk : uint8_t { UNAVAILABLE,
                                      RESOLVED_ZERO,
@@ -39,6 +42,7 @@ struct PresentInputVk {
   VkQueueFlags queue_flags = 0;
   bool estimated_motion_has_jitter = false;
   float code_black = 0.f, code_range = 1.f;
+  sr::Settings settings;
 };
 
 struct PresentRecordVk {
@@ -389,14 +393,20 @@ class PresentVk {
       return {.result = ResultVk::UNSUPPORTED, .reason = "vulkan_dlaa_color_grid_or_sampling_unsupported"};
     }
     const Shape shape{.width = input.width, .height = input.height, .x = frame.color_x, .y = frame.color_y, .source_width = frame.color.extent.width, .source_height = frame.color.extent.height, .guide_width = frame.motion.extent.width, .guide_height = frame.motion.extent.height, .format = frame.color.format, .target_format = target.format, .black = input.code_black, .range = input.code_range, .space = input.color_space, .jitter = input.jitter, .mv_jitter = input.estimated_motion_has_jitter, .sdr = sdr, .pq = pq, .prepare_color = pq || IsSrgb(frame.color.format) || input.code_black != 0.f || input.code_range != 1.f, .expand_guides = frame.motion.extent.width != frame.color.extent.width || frame.motion.extent.height != frame.color.extent.height || frame.color_x != 0 || frame.color_y != 0};
-    if (runtime_ == runtime && pipeline_ != nullptr && context_ != nullptr && shape_ == shape) {
+    if (runtime_ == runtime && pipeline_ != nullptr && context_ != nullptr && shape_ == shape && settings_ == input.settings) {
       return {.result = ResultVk::READY, .sdk = NVSDK_NGX_Result_Success};
     }
     const auto destroyed = Destroy();
     if (destroyed.result != ResultVk::READY) return destroyed;
     runtime_ = runtime;
     shape_ = shape;
-    auto status = ContextVk::Create(runtime, {.width = shape.width, .height = shape.height, .hdr = !sdr, .depth_inverted = true, .motion_low_resolution = true, .motion_includes_jitter = shape.mv_jitter, .auto_exposure = !sdr}, &context_);
+    settings_ = input.settings;
+    auto status = ContextVk::CreateConfigured(runtime, {
+        .width = shape.width, .height = shape.height, .hdr = !sdr, .depth_inverted = true,
+        .motion_low_resolution = true, .motion_includes_jitter = shape.mv_jitter, .auto_exposure = !sdr},
+        &context_, [&](NVSDK_NGX_Parameter* parameters) {
+          sr::ApplySettings(parameters, sr::ResolveSettings(settings_, sr::GameMode::NATIVE_AA));
+        });
     if (status.result != ResultVk::READY) return status;
     pipeline_ = std::make_unique<internal::PresentPipelineVk>(runtime);
     const auto result = pipeline_->Initialize(shape.target_format, shaders);
@@ -424,15 +434,15 @@ class PresentVk {
     const auto& target = Target(input);
     if (pending_ != 0) return {.status = {.result = ResultVk::BUSY, .reason = "unresolved_vulkan_color_recording"}};
     if (runtime == nullptr) return {.status = {.result = ResultVk::INVALID_INPUT, .reason = "no_vulkan_dlaa_runtime"}};
-    if (!input.motion_ready || !input.depth_ready) return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_estimate_warming"}};
+    if (!input.motion_ready || !input.depth_ready) return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_guides_warming"}};
     if (input.guides_generation != source.generation
         || input.guides_sequence != source.sequence || source.commands == VK_NULL_HANDLE
         || source.recording == 0 || source.generation == 0 || source.sequence == 0
-        || (source.estimated_motion != EstimatedMotionVk::AMD && source.estimated_motion != EstimatedMotionVk::NVOF)
+        || source.motion_source == MotionSourceVk::NONE
         || !Readable(runtime, source.motion) || !Readable(runtime, source.depth)
         || (input.confidence.image != VK_NULL_HANDLE && (!Readable(runtime, input.confidence) || input.confidence.extent.width != source.motion.extent.width || input.confidence.extent.height != source.motion.extent.height))
         || (input.jitter == FrameJitterVk::MEASURED && (!std::isfinite(source.jitter_x) || !std::isfinite(source.jitter_y)))) {
-      return {.status = {.result = ResultVk::INVALID_INPUT, .reason = "vulkan_dlaa_no_current_estimated_guides"}};
+      return {.status = {.result = ResultVk::INVALID_INPUT, .reason = "vulkan_dlaa_no_current_guides"}};
     }
     auto status = Setup(runtime, input, shaders);
     if (status.result != ResultVk::READY) return {.status = status};
@@ -449,7 +459,9 @@ class PresentVk {
       }
     }
     if (slot == nullptr) {
-      if (slots_.size() == 3) return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_gpu_slots_busy"}};
+      // Allocate images lazily, up to the same number of concurrent guide
+      // leases as the estimator and command recorder.
+      if (slots_.size() == temporal_backend::RING_SIZE) return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_gpu_slots_busy"}};
       slot = std::make_shared<internal::PresentSlotVk>(runtime);
       const auto result = slot->Initialize({shape_.width, shape_.height}, shape_.prepare_color, shape_.expand_guides, pipeline_->descriptors);
       if (result != VK_SUCCESS) return {.status = {.native = result, .reason = "vulkan_dlaa_temporaries_failed"}};
@@ -471,7 +483,7 @@ class PresentVk {
       if (result != VK_SUCCESS) return {.status = {.native = result, .reason = "vulkan_dlaa_target_framebuffer_failed"}};
       slot->target = target.view;
     }
-    const bool amd_current = source.estimated_motion == EstimatedMotionVk::AMD && input.confidence.image != VK_NULL_HANDLE;
+    const bool amd_current = source.motion_source == MotionSourceVk::AMD && input.confidence.image != VK_NULL_HANDLE;
     const internal::PresentConstantsVk constants{shape_.width, shape_.height, shape_.x, shape_.y,
                                                  shape_.source_width, shape_.source_height, shape_.guide_width, shape_.guide_height,
                                                  (shape_.prepare_color ? 1u : 0u) | (shape_.expand_guides ? 2u : 0u) | (shape_.pq ? 4u : 0u)
@@ -516,7 +528,7 @@ class PresentVk {
     frame.jitter_x = (input.jitter == FrameJitterVk::MEASURED ? source.jitter_x : 0.f);
     frame.jitter_y = (input.jitter == FrameJitterVk::MEASURED ? source.jitter_y : 0.f);
     frame.lifetime = slot;
-    frame.reset = source.reset || source.estimated_motion != provider_;
+    frame.reset = source.reset || source.motion_source != provider_;
     status = context_->Record(frame);
     if (status.result != ResultVk::READY) {
       internal::PresentTransitionVk(runtime, commands, source.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, source.color.layout);
@@ -545,7 +557,7 @@ class PresentVk {
     internal::VkFunction<PFN_vkCmdDraw>(runtime, "vkCmdDraw")(commands, 3, 1, 0, 0);
     internal::VkFunction<PFN_vkCmdEndRenderPass>(runtime, "vkCmdEndRenderPass")(commands);
     internal::PresentTransitionVk(runtime, commands, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, target.layout);
-    pending_provider_ = source.estimated_motion;
+    pending_provider_ = source.motion_source;
     return {.status = status, .needs_resolution = true, .recorded_rgb = true, .experimental_zero_jitter = input.jitter == FrameJitterVk::EXPERIMENTAL_ZERO};
   }
 
@@ -558,7 +570,7 @@ class PresentVk {
       pending_slot_->completion_lifetime = std::move(lifetime);
     }
     provider_ = pending_provider_;
-    pending_provider_ = EstimatedMotionVk::NONE;
+    pending_provider_ = MotionSourceVk::NONE;
     pending_ = 0;
     pending_slot_.reset();
     return true;
@@ -579,7 +591,7 @@ class PresentVk {
     }
     pending_ = 0;
     pending_slot_.reset();
-    pending_provider_ = EstimatedMotionVk::NONE;
+    pending_provider_ = MotionSourceVk::NONE;
     context_->Reset();
     return {.result = ResultVk::READY, .sdk = NVSDK_NGX_Result_Success};
   }
@@ -637,12 +649,13 @@ class PresentVk {
   RuntimeVk* runtime_ = nullptr;
   ContextVk* context_ = nullptr;
   Shape shape_{};
+  sr::Settings settings_;
   std::unique_ptr<internal::PresentPipelineVk> pipeline_;
   std::vector<std::shared_ptr<internal::PresentSlotVk>> slots_;
   std::shared_ptr<internal::PresentSlotVk> pending_slot_;
   uint64_t pending_ = 0;
   std::array<VkImageLayout, 4> saved_layouts_{};
-  EstimatedMotionVk provider_ = EstimatedMotionVk::NONE, pending_provider_ = EstimatedMotionVk::NONE;
+  MotionSourceVk provider_ = MotionSourceVk::NONE, pending_provider_ = MotionSourceVk::NONE;
 
   static const ImageVk& Target(const PresentInputVk& input) {
     return (input.target.image != VK_NULL_HANDLE ? input.target : input.frame.color);

@@ -34,6 +34,15 @@ inline std::optional<SourceSize> ReadSourceSize(IUnknown* swapchain, UINT buffer
   return size;
 }
 
+inline std::array<wchar_t, MAX_PATH> SystemDxgiPath() {
+  std::array<wchar_t, MAX_PATH> system{};
+  const auto system_size = GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
+  constexpr wchar_t suffix[] = L"\\dxgi.dll";
+  if (system_size == 0 || system_size + std::size(suffix) > system.size()) return {};
+  std::memcpy(system.data() + system_size, suffix, sizeof(suffix));
+  return system;
+}
+
 // Read the native vtable slot from its original PE image when another add-on
 // has replaced the live slot. The function body, including a cached method
 // pointer into it, is the hook target; no shared vtable is temporarily undone.
@@ -49,11 +58,7 @@ inline void* NativeFactoryMethod(IUnknown* factory, size_t index, bool require_s
   const auto path_size = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
   if (path_size == 0 || path_size == path.size()) return nullptr;
   if (require_system_dxgi) {
-    std::array<wchar_t, MAX_PATH> system{};
-    const auto system_size = GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
-    constexpr wchar_t suffix[] = L"\\dxgi.dll";
-    if (system_size == 0 || system_size + std::size(suffix) > system.size()) return nullptr;
-    std::memcpy(system.data() + system_size, suffix, sizeof(suffix));
+    const auto system = SystemDxgiPath();
     if (_wcsicmp(path.data(), system.data()) != 0) return nullptr;
   }
   const HANDLE file = CreateFileW(path.data(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,

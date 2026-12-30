@@ -23,6 +23,7 @@ namespace companion = bridge::wgl_host;
 
 namespace {
 std::atomic<HMODULE> frontend{nullptr};
+std::atomic<HWND> hot_fullscreen_window{nullptr};
 std::atomic_uint64_t epoch{1};
 std::atomic<DWORD> frontend_bytes{0};
 std::atomic<DWORD> host_bytes{0};
@@ -75,9 +76,29 @@ companion::Swap::Target Current(HDC dc) noexcept {
 template <typename Function>
 BOOL SourceSwap(HDC dc, Function original) noexcept {
   const auto error = GetLastError();
-  companion::Swap scope(Current(dc));
-  SetLastError(error);
-  return original(dc);
+  const auto target = Current(dc);
+  BOOL result;
+  bool outermost;
+  {
+    companion::Swap scope(target);
+    outermost = scope.Outermost();
+    SetLastError(error);
+    result = original(dc);
+  }
+  // The renderer's outer swap has returned, outside the ReShade graphics
+  // callback lock. Restore only the actual source's verified native mode.
+  const auto last_error = GetLastError();
+  auto requested = hot_fullscreen_window.load(std::memory_order_relaxed);
+  if (outermost && result && requested && requested == target.window
+      && hot_fullscreen_window.compare_exchange_strong(requested, nullptr)) {
+    [[maybe_unused]] const auto adopted = wgl::AdoptExclusive(requested);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    companion::message(companion::level::info, "NR-WGL-SWAP/1 hot-handoff outer=1 window=%p adopted=%u",
+                       requested, unsigned(adopted));
+#endif
+  }
+  SetLastError(last_error);
+  return result;
 }
 
 BOOL WINAPI GameSwap(HDC dc) {
@@ -192,10 +213,11 @@ extern "C" BOOL WINAPI Proxy_wglSwapBuffers(HDC dc) {
 
 extern "C" BOOL WINAPI NexusWglControlV1(HMODULE addon, HMODULE host, DWORD request) {
   if (!addon || !host || host != companion::host || !companion::Official(host) ||
-      (request > (companion::ENABLED | companion::FORCED) && request != companion::UNBIND)) return FALSE;
+      (request != companion::UNBIND && (request & ~(companion::ENABLED | companion::FORCED | companion::AUTO)))) return FALSE;
   if (request == companion::UNBIND) {
     if (!Origin(addon, frontend_bytes.load(), _ReturnAddress())) return FALSE;
     if (!frontend.compare_exchange_strong(addon, nullptr)) return FALSE;
+    hot_fullscreen_window.store(nullptr, std::memory_order_relaxed);
     epoch.fetch_add(1);
     // A temporary context can drop every add-on before the matching CDS
     // restore. The display ledger is owned by this component, not the addon.
@@ -215,7 +237,7 @@ extern "C" BOOL WINAPI NexusWglControlV1(HMODULE addon, HMODULE host, DWORD requ
   host_bytes.store(host_image.SizeOfImage);
   const bool enabled = (request & companion::ENABLED) != 0;
   companion::configured.store(true);
-  companion::Configure(enabled, (request & companion::FORCED) != 0);
+  companion::Configure(enabled, (request & companion::AUTO) ? 2u : (request & companion::FORCED) ? 1u : 0u);
   epoch.fetch_add(1);
   if (enabled && !wgl::dxvk_host.load() && !bridge::engine_display::direct && !scoped) {
     scoped = AttachSwap();
@@ -223,6 +245,23 @@ extern "C" BOOL WINAPI NexusWglControlV1(HMODULE addon, HMODULE host, DWORD requ
                        unsigned(scoped), companion::imports.Rejection());
   }
   return TRUE;
+}
+
+extern "C" BOOL WINAPI NexusWglExclusiveV1(HWND window) {
+  if (wgl::ReadExclusive(window) || (bridge::engine_display::owner && bridge::engine_display::ledger.OwnsWindow(window))) {
+    return TRUE;
+  }
+  const bool pending = window && scoped && wgl::ledger.HasNativeHandoff();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  static std::atomic_int last{-1};
+  const int state = pending ? 1 : scoped ? 0 : 2;
+  if (last.exchange(state) != state) {
+    companion::message(companion::level::info, "NR-WGL-SWAP/1 hot-handoff request pending=%u scoped=%u window=%p",
+                       unsigned(pending), unsigned(scoped), window);
+  }
+#endif
+  if (pending) hot_fullscreen_window.store(window, std::memory_order_relaxed);
+  return FALSE;
 }
 
 extern "C" BOOL WINAPI NexusWglDelegateV1(const void* chain, HDC dc) {

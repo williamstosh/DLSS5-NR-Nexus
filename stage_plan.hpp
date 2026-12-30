@@ -14,7 +14,7 @@ inline constexpr uint32_t kMaxPasses = 4;
 enum class Stage : uint8_t { RENDER, UPSCALED, PRESENT };
 enum class Reason : uint8_t {
   NONE, BACKWARD_STAGE, UNSUPPORTED_BACKEND, MIXED_PRESENT,
-  FG_OWNS_INPUT, RR_AFTER, PRESENT_AFTER, INVALID_STAGE,
+  FG_OWNS_INPUT, RR_AFTER, PRESENT_AFTER, INVALID_STAGE, LITE_PRESENT,
 };
 
 struct Configuration {
@@ -73,6 +73,7 @@ inline constexpr const char* ReasonText(Reason reason) {
     case Reason::RR_AFTER: return "Ray Reconstruction runs Render passes after upscaling";
     case Reason::PRESENT_AFTER: return "Present is unavailable; using the existing Upscaled path";
     case Reason::INVALID_STAGE: return "Invalid stage selection";
+    case Reason::LITE_PRESENT: return "Present fallback";
   }
   return "Unknown";
 }
@@ -144,6 +145,71 @@ inline Plan Build(const Configuration& config, const Capabilities& caps = {}) {
   }
   return plan;
 }
+
+// The selected hook and pass order stay intact. Only an admitted base
+// frame can use this alternative, never a second pass on the same image.
+inline Plan LitePresent(Plan plan) {
+  if (plan.valid && !plan.mixed && plan.pass_count == 1 && plan.group_count == 1
+      && plan.requested[0] == Stage::RENDER) {
+    plan.groups[0].stage = plan.effective[0] = Stage::PRESENT;
+    plan.reason = Reason::LITE_PRESENT;
+  }
+  return plan;
+}
+
+inline bool UsesLitePresent(const Plan& plan) {
+  return plan.valid && plan.reason == Reason::LITE_PRESENT && plan.effective[0] == Stage::PRESENT;
+}
+
+template <typename Resolution>
+inline Resolution StageResolution(const Plan& plan, Resolution resolution) {
+  if (UsesLitePresent(plan)) {
+    resolution.follow_input = false;
+    resolution.scale = .50f;
+  }
+  return resolution;
+}
+
+// Only a new execution can carry a previously recorded Before SR edit.
+struct LiteExecution {
+  uint64_t observed = 0;
+  bool Pending(uint64_t submitted) {
+    if (!submitted || submitted == observed) return false;
+    observed = submitted;
+    return true;
+  }
+};
+
+// One ordinary application output. A completed Render delivery consumes
+// one interval, including when it arrives before the first Present.
+struct LiteTurn {
+  uint64_t generation = 0, configuration = 0, interval = 0, attempt = 0;
+  bool render = false;
+
+  void Delivered(uint64_t live) {
+    if (live && live == interval) attempt = 0;
+    else render = true;
+  }
+  void Advance(uint64_t output, uint64_t settings, uint64_t serial, bool pending) {
+    if (serial && interval == serial && generation == output && configuration == settings) {
+      if (pending) attempt = 0;
+      return;
+    }
+    interval = serial;
+    attempt = (output && !render && !pending ? serial : 0);
+    generation = output;
+    configuration = settings;
+    render = false;
+  }
+  bool Allows(uint64_t output, uint64_t settings, uint64_t serial) const {
+    return serial && attempt == serial && output == generation && configuration == settings;
+  }
+  bool Take(uint64_t output, uint64_t settings, uint64_t serial) {
+    if (!Allows(output, settings, serial)) return false;
+    attempt = 0;
+    return true;
+  }
+};
 
 // Enumerate only the mutable tail, preserving the preceding and inactive fields.
 // The caller checks the entire candidate against its actual backend, models and

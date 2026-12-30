@@ -190,6 +190,26 @@ void Unit() {
     parsed = backend::ParseRelease(broken.dump(), {});
     Require(parsed && !parsed->asset, "zero asset id/size accepted");
   }
+  const Json summary = {{"schema", 1}, {"version", "1.10.0+local"},
+      {"locales", {{"en", {"Synthetic short note"}}, {"zh-Hans", {"合成要点"}}}}};
+  const auto parsed_summary = backend::ParseHighlights(summary.dump(), "1.10.0+local");
+  Require(parsed_summary.size() == 2 && parsed_summary.at("en").front() == "Synthetic short note",
+          "versioned bilingual summary decoded");
+  Require(backend::ParseHighlights(summary.dump(), "1.10.1").empty()
+              && backend::ParseHighlights("not json", "1.10.0+local").empty(),
+          "mismatched or malformed highlights never become current content");
+  auto with_summary = original;
+  const Json summary_asset = {{"name", "NR-Nexus-v1.10.0+local-highlights.json"}, {"id", 43},
+      {"size", 127}, {"state", "uploaded"},
+      {"browser_download_url", "https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.10.0+local/NR-Nexus-v1.10.0+local-highlights.json"}};
+  with_summary["assets"].push_back(summary_asset);
+  parsed = backend::ParseRelease(with_summary.dump(), {});
+  Require(parsed && parsed->highlights_asset && parsed->asset && parsed->highlights_asset->id == 43,
+          "optional highlights and existing package assets coexist");
+  with_summary["assets"].push_back(summary_asset);
+  parsed = backend::ParseRelease(with_summary.dump(), {});
+  Require(parsed && !parsed->highlights_asset && parsed->asset,
+          "ambiguous highlights do not block the package");
   Parity("semver_release_asset_url=passed");
 
   const auto cwd = fs::current_path();
@@ -262,6 +282,20 @@ void Loopback(INTERNET_PORT port) {
   reloaded.auto_check = false;
   fixture.service.Configure(reloaded, actual);
   Require(fixture.Check().release == first.release, "304 paired with same immutable release");
+  Fixture highlights(port, "/check/highlights", actual);
+  const auto highlighted = highlights.Check();
+  Require(highlighted.check_state == CheckState::UPDATE_AVAILABLE && highlighted.release
+              && highlighted.release->asset && highlighted.release->highlights.at("zh-Hans").front() == "合成速览",
+          "existing WinHTTP worker downloads and decodes optional versioned highlights");
+  Require(highlights.Check().release == highlighted.release,
+          "304 reuses the downloaded summary without another request");
+  for (const auto* route : {"/check/highlights-invalid", "/check/highlights-missing"}) {
+    Fixture fallback(port, route, actual);
+    const auto checked = fallback.Check();
+    Require(checked.check_state == CheckState::UPDATE_AVAILABLE && checked.release && checked.release->asset
+                && checked.release->highlights.empty() && !checked.release->body.empty(),
+            "optional JSON failure keeps existing release notes and package download");
+  }
   Fixture weak(port, "/check/etag-weak", actual);
   const auto weak_release = weak.Check().release;
   Require(weak_release && weak.Check().release == weak_release, "weak ETag did not support a conditional 304");

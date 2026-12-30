@@ -23,6 +23,8 @@
 
 #pragma once
 
+#include "menu_navigation.hpp"
+
 #include "../brand.h"
 #include "i18n.hpp"
 #include "independent_fg_panel.hpp"
@@ -136,15 +138,10 @@ inline constexpr const char* kModelStrengthTip = "Controls the NR model before r
 inline constexpr const char* kResultStrengthTip = "Scales the NR edit after the model: 0 removes the edit, 1 keeps its scale, 2 doubles its scale before limits. Requires result adjustment. Changes apply live without restarting NR history.";
 inline constexpr const char* kStructureTip = "Controls structure synthesized by the NR model; Detail reshapes the output afterward. With Character mask and Independent skin enabled, the value sent to the model is capped at 1. Changes reset NR history.";
 inline constexpr const char* kStructureCapped = "Character mask and Independent skin cap the sent structure at 1.00; the stored value is preserved.";
-inline constexpr const char* kGuideTip = "Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.";
-inline constexpr const char* kGuideOptional = "Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.";
-inline constexpr const char* kGuideRequired =
-    "Requires valid game motion vectors for this frame. If only depth is missing, NR follows the selected policy "
-    "and uses a fixed plane in the required depth format if complete depth cannot arrive in time.";
-inline constexpr const char* kGuideNever = "Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.";
-inline constexpr const char* kHookUpscaledTip = "Process the game output after upscaling. NR uses the existing Upscaled path and its resource contract.";
-inline constexpr const char* kHookRenderTip = "Process before upscaling, using game depth and motion at render resolution. Ray Reconstruction keeps the compatible Upscaled path.";
-inline constexpr const char* kHookPresentTip = "Process the presented image, including its HUD. Present depth/motion and FG policies apply; the observed route may differ from the selected position.";
+inline constexpr const char* kSceneDataTip = "Nexus selects motion and depth separately for each feature. Optical flow fills missing motion when needed.";
+inline constexpr const char* kHookUpscaledTip = "Process the game image after upscaling. Scene data settings stay the same.";
+inline constexpr const char* kHookRenderTip = "Process the game image before upscaling. Ray Reconstruction uses After SR.";
+inline constexpr const char* kHookPresentTip = "Process the finished frame after post-processing and the HUD. Scene data settings stay the same.";
 inline constexpr const char* kResFullTip = "NR works at 100 percent of the reference resolution. Does not select DLAA or change game DLSS settings.";
 inline constexpr const char* kResQualityTip = "NR works at 67 percent of the reference resolution. Changes NR working resolution only, not the game DLSS mode.";
 inline constexpr const char* kResBalancedTip = "NR works at 58 percent of the reference resolution. Changes NR working resolution only.";
@@ -189,7 +186,6 @@ inline constexpr const char* kEditReuseMonitorHdr10SourceUnconfirmed = "The sour
 inline constexpr const char* kFgUnknownMultiplierTip = "FG activity and multiplier are separate observations. Native FG/XeFG can bypass Present cadence sampling; an unknown multiplier does not mean FG is off.";
 
 inline constexpr const char* kHookTips[] = {kHookRenderTip, kHookUpscaledTip, kHookPresentTip};
-inline constexpr const char* kGuideTips[] = {kGuideOptional, kGuideRequired, kGuideNever};
 inline constexpr const char* kResolutionTips[] = {kResFullTip, kResQualityTip, kResBalancedTip, kResPerformanceTip, kResFollowTip};
 inline constexpr const char* kFgPolicyTips[] = {kFgEveryTip, kFgGameTip};
 inline constexpr const char* kFgDetectionTips[] = {kFgDetectAutoTip, kFgDetectStableTip, kFgDetectLegacyTip};
@@ -204,7 +200,7 @@ inline constexpr const char* kCadenceObservation = "Present cadence: %.2f (obser
 inline constexpr const char* kPassCountTip = "Runs %u NR passes in total, including Pass 1.";
 inline constexpr const char* kPresentGuideCountersTip = "Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.";
 inline constexpr const char* kStatusDetails = "Status & warnings (%u)";
-inline constexpr auto& kMenuPages = independent_fg_panel::kPageNames;
+inline constexpr auto& kMenuPages = menu_navigation::kPageNames;
 inline constexpr const char* kPassOverview = "Pass Overview";
 inline constexpr const char* kOpenPresentSettings = "Open Present settings";
 inline constexpr const char* kAbout = "Version & about";
@@ -291,7 +287,7 @@ inline constexpr const char* kResolutionReferenceRender = "Reference: common cro
 inline constexpr const char* kResolutionReferenceUpscaled = "Reference: DLSS output rectangle.";
 inline constexpr const char* kResolutionReferencePresent = "Reference: effective presented frame.";
 inline constexpr const char* kResolutionGuideUnknown = "Guide source and freshness are unknown; last recorded sizes do not confirm the current settings.";
-inline constexpr const char* kResolutionPresentGuides = "Ordinary Present may use full-size neutral guides, or reject the frame when guides are Required. Pre-FG has separate gates. The actual guide source is unconfirmed.";
+inline constexpr const char* kResolutionPresentGuides = "At Present, the working size alone does not tell you which motion and depth sources were used. Check Scene data in the monitor.";
 inline constexpr const char* kResolutionCurrentPending = "Current settings: execution unconfirmed.";
 inline constexpr const char* kResolutionUnavailable = "Last recorded sizes: unavailable for this pass and stage.";
 inline constexpr const char* kResolutionEffective = "Last recorded model work: %ux%u";
@@ -552,10 +548,10 @@ inline constexpr const char* kPresentStability =
     " out | %llu history restarts | %llu frame generation on/off switches";
 inline constexpr const char* kNoFrameGen = "No frame generation (%.1f presents per game frame)";
 inline constexpr const char* kPresentRuns =
-    "NR on %llu presents: %llu with the game's depth and motion, %llu neutral, %llu estimated";
+    "NR on %llu presents | %llu with game data and no estimation or reconstruction | %llu with placeholders only | %llu with estimated or reconstructed data";
 inline constexpr const char* kIndependentFgMediaBaseOnly = "Media: base frames only";
 inline constexpr const char* kPresentSkips =
-    "Without NR: %llu busy, %llu repeated game frames, %llu without depth and motion";
+    "NR skipped at Present | %llu busy | %llu repeated game frames | %llu without scene data";
 inline constexpr const char* kPresentInFlight =
     "%llu presents took an older capture: the newest was still being written"
     " on another queue";
@@ -596,33 +592,18 @@ inline constexpr const char* kIssueNoticesTip =
     "Shows NR activation, warning and issue notices on the game screen. "
     "Status and diagnostics stay available in the Nexus menu when notices are off.";
 
-// The first-run welcome (U5), shown under the status card until dismissed.
+// User-wide welcome: the core functions, supported games and accessible controls.
 inline constexpr const char* kWelcomeTitle = "Welcome to " NR_NEXUS_NAME;
-inline constexpr const char* kWelcomeBody =
-    "Neural Rendering is NVIDIA's DLSS enhancer.  It works on the image the"
-    " game's own DLSS makes, so DLSS or DLAA has to be on in the game's"
-    " settings.";
-// The welcome at the Present hook point, by NRPresentGuides (Optional,
-// Required, Never).
-inline constexpr const char* kWelcomeBodyPresent[] = {
-    "Neural Rendering is NVIDIA's DLSS enhancer.  At the Present hook point it"
-    " works on the finished frame the game shows, so DLSS is not required: with"
-    " DLSS or DLAA on it uses the game's depth and motion, without it neutral"
-    " ones.",
-    "In Present mode, Required needs valid game motion vectors for this frame."
-    " NR can fill in missing depth.",
-    "Neural Rendering is NVIDIA's DLSS enhancer.  At the Present hook point"
-    " with Depth and motion: Never it works on the finished frame the game"
-    " shows with neutral depth and motion, so DLSS is not needed.",
+inline constexpr const char* kWelcomeFeatures[] = {
+    "Neural Rendering (NR): Enhances details, lighting and textures.",
+    "DLSS Super Resolution (SR): Improves clarity, anti-aliasing and rendering efficiency.",
+    "Frame Generation (FG): Increases the displayed frame rate while balancing smoothness and latency.",
+    "Scene Feed: Automatically identifies game rendering data and uses the shared knowledge base to improve visuals and compatibility.",
+    "SDR to HDR: Brings richer brightness and colours to SDR games.",
+    "Cross-API compatibility: DirectX, Vulkan and OpenGL, plus DirectDraw and Glide games through compatibility layers, spanning 32-bit and 64-bit titles from 1990s classics to modern games.",
+    "Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.",
 };
-inline constexpr const char* kWelcomeSteps[] = {
-    "The card above says whether it is working.  When it is not, a note in"
-    " the game's top-left corner says so, even with this overlay closed.",
-    "The switch below turns it on and off; in game, the key shown beside it"
-    " does the same.",
-    "Strength and the Look section shape the image; a row you changed gets a"
-    " reset arrow.",
-};
+inline constexpr const char* kWelcomeStart = "Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.";
 
 // i18n: end
 }  // namespace text

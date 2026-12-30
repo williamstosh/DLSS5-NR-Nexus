@@ -2,6 +2,7 @@
 #include "../../presentmon_trace_ownership.hpp"
 #include "buffer_sink.hpp"
 #include "native_scan.hpp"
+#include "power_worker.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "scan_timing.hpp"
 #endif
@@ -26,6 +27,10 @@
 namespace nexus {
 GUID session_guid{};
 std::atomic<bool> stopping{}, pipe_failed{};
+namespace hardware = renodx::addons::dlss5::presentmon::hardware;
+// Created only by an explicitly negotiated live client; initialized before
+// ETW's sole output thread starts, retired after that thread joins.
+std::unique_ptr<hardware::BoardPowerWorker> power_worker;
 std::map<PresentKey, std::shared_ptr<PresentEvent>> pending;
 std::map<uint64_t, uint64_t> last_emitted;
 uint64_t last_loss{}, last_check{}, live_loss{};
@@ -441,6 +446,13 @@ void OnBuffer(PMTraceSession& session) {
       wrote = true;
     }
   }
+  if (power_worker) {
+    if (const auto sample=power_worker->Take()) {
+      const auto line=hardware::SampleLine(*sample);
+      std::fputs(line.c_str(),stdout);
+      wrote=true;
+    }
+  }
   if ((wrote || loss) && std::fflush(stdout) != 0) {
     pipe_failed = true;
   }
@@ -572,6 +584,17 @@ int wmain(int argc, wchar_t** argv) {
   consumer.mDeferralTimeLimit = frequency * 2;
   std::printf("NPM1 HELLO %llu %lu\n", frequency, target_pid);
   status("ready", 0);
+  const auto stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
+  const bool monitor_stdin = (!etl && GetFileType(stdin_handle) == FILE_TYPE_PIPE);
+  wchar_t power_opt_in[4]{};
+  if (monitor_stdin && GetEnvironmentVariableW(hardware::kProtocolVariable, power_opt_in,
+        static_cast<DWORD>(std::size(power_opt_in)))==1 && power_opt_in[0]==L'1') {
+    try {
+      power_worker=std::make_unique<hardware::BoardPowerWorker>(frequency);
+      std::printf("%.*s\n",static_cast<int>(hardware::kCapability.size()),hardware::kCapability.data());
+      std::fflush(stdout);
+    } catch (...) { /* No power extension, but keep the existing live trace. */ }
+  }
   auto trace = session.mTraceHandle;
   ULONG result = ERROR_SUCCESS;
   std::atomic<bool> done{};
@@ -583,8 +606,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     done.store(true);
   });
-  const auto stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
-  const auto monitor_stdin = (!etl && GetFileType(stdin_handle) == FILE_TYPE_PIPE);
+  std::string power_commands;
   uint64_t last_flush = GetTickCount64();
   while (!done && !pipe_failed) {
     if (target && WaitForSingleObject(target, CHECK_MS) != WAIT_TIMEOUT) {
@@ -595,8 +617,25 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (monitor_stdin) {
       DWORD available = 0;
-      if (!PeekNamedPipe(stdin_handle, nullptr, 0, nullptr, &available, nullptr) || available) {
-        break;
+      if (!PeekNamedPipe(stdin_handle, nullptr, 0, nullptr, &available, nullptr)) break;
+      if (available) {
+        // Legacy command-line captures retain the original stop-on-input contract.
+        if (!power_worker) break;
+        char buffer[256]{};
+        DWORD received=0;
+        if (!ReadFile(stdin_handle,buffer,(std::min)(available,static_cast<DWORD>(sizeof(buffer))),
+                      &received,nullptr)) break;
+        power_commands.append(buffer,received);
+        for (;;) {
+          const auto end=power_commands.find('\n');
+          if (end==power_commands.npos) break;
+          if (const auto request=hardware::ParseRequest(std::string_view(power_commands).substr(0,end))) {
+            power_worker->Retarget(*request);
+          }
+          power_commands.erase(0,end+1);
+        }
+        // A damaged extension command cannot corrupt the frame stream.
+        if (power_commands.size()>512) power_commands.clear();
       }
     }
     if (target && GetTickCount64() - last_flush >= 250) {
@@ -641,6 +680,7 @@ int wmain(int argc, wchar_t** argv) {
     worker.join();
     session.Stop();
   }
+  power_worker.reset();
   if (target) {
     CloseHandle(target);
   }

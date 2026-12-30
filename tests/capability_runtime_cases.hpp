@@ -21,6 +21,77 @@ runtime::direct_runtime_requirements.dual_models = true;
 runtime::enabled = true;
 runtime::native_fg_declaration = runtime::NativeFgDeclaration::kOff;
 runtime::native_fg_public_off = true;
+{
+  const auto saved_requirements = runtime::direct_runtime_requirements;
+  const auto saved_api = runtime::direct_api;
+  const auto saved_load_state = runtime::direct_load_state;
+  const auto* saved_loader = runtime::ngx_loader_published.exchange(nullptr);
+  runtime::direct_runtime_requirements = {};
+  runtime::direct_api = {};
+  runtime::direct_load_state = runtime::DirectLoadState::Unknown;
+  const Json model_b{{"NRPasses", 1u}, {"NRHookPoint", 2u}, {"NRPreset", 2u},
+                     {"NRFollowInputRes", true}, {"NRResolutionScale", 1.f}};
+  const auto query = [&]() { return runtime::QueryConfigurationCapability(model_b); };
+  Check(query().configuration.reason == cap::Reason::MODEL_UNCONFIRMED,
+        "Unidentified cold NR runtime does not admit explicit Model B.");
+  runtime::NgxLoaderSymbols compatible;
+  compatible.nr_ready = true;
+  compatible.nr_module = reinterpret_cast<HMODULE>(uintptr_t{0xCA9108});
+  compatible.nr_requirements.file_version = "310.9.16.0";
+  compatible.nr_requirements.dual_models = true;
+  runtime::ngx_loader_published = &compatible;
+  Check(query().CanSubmit() && !query().execution_proven
+            && runtime::direct_api.module == nullptr && !runtime::direct_runtime_requirements.dual_models,
+        "Identified published Model B runtime admits configuration without claiming NR execution or binding.");
+  auto nondual = compatible;
+  nondual.nr_requirements.file_version = "310.8.0.0";
+  nondual.nr_requirements.dual_models = false;
+  runtime::ngx_loader_published = &nondual;
+  Check(query().configuration.reason == cap::Reason::MODEL_UNCONFIRMED,
+        "An identified nondual runtime still rejects explicit Model B.");
+  auto unresolved = compatible;
+  unresolved.nr_ready = false;
+  runtime::ngx_loader_published = &unresolved;
+  Check(query().configuration.reason == cap::Reason::MODEL_UNCONFIRMED,
+        "An unpublished readiness verdict cannot authorize Model B.");
+  runtime::ngx_loader_published = &compatible;
+  runtime::direct_api.module = nondual.nr_module;
+  runtime::direct_load_state = runtime::DirectLoadState::Ready;
+  runtime::direct_runtime_requirements = nondual.nr_requirements;
+  Check(query().configuration.reason == cap::Reason::MODEL_UNCONFIRMED,
+        "Adopted nondual identity takes precedence over a compatible loader snapshot.");
+  runtime::direct_runtime_requirements = compatible.nr_requirements;
+  runtime::ngx_loader_published = &nondual;
+  Check(query().CanSubmit(),
+        "Adopted compatible identity takes precedence over a different nondual loader snapshot.");
+  runtime::ngx_loader_published = saved_loader;
+  runtime::direct_runtime_requirements = saved_requirements;
+  runtime::direct_api = saved_api;
+  runtime::direct_load_state = saved_load_state;
+}
+{
+  runtime::video::CarrierLiteTurn carrier_turn;
+  renodx::addons::dlss5::temporal_backend::VideoFrameDx12 frame{
+      .application = reinterpret_cast<IDXGISwapChain4*>(uintptr_t{0xCA9109}),
+      .application_color = reinterpret_cast<IUnknown*>(uintptr_t{0xCA9110}),
+      .buffer_generation = 7, .application_attempt = 1};
+  Check(carrier_turn.Take(frame) && !carrier_turn.Take(frame),
+        "Carrier Lite accepts the owned video application turn once, independently of ordinary ReShade owner.");
+  ++frame.application_attempt;
+  Check(carrier_turn.Take(frame) && !carrier_turn.Take(frame),
+        "Carrier Lite admits the next owned video application turn, not a duplicate callback.");
+  ++frame.buffer_generation;
+  frame.application_attempt = 1;
+  Check(carrier_turn.Take(frame), "Carrier Lite admits a new frontend buffer generation.");
+  frame.application = reinterpret_cast<IDXGISwapChain4*>(uintptr_t{0xCA9111});
+  Check(carrier_turn.Take(frame), "Carrier Lite identity does not cross application frontends.");
+  frame.application_color = nullptr;
+  Check(!carrier_turn.Take(frame), "The video callback must contain the actual application color.");
+  const auto fallback = plan::LitePresent(plan::Build({.pass_count = 1u, .hook_point = runtime::kHookRender}));
+  Check(plan::UsesLitePresent(fallback) && fallback.requested[0] == plan::Stage::RENDER
+            && fallback.effective[0] == plan::Stage::PRESENT,
+        "The owned video turn uses the existing Lite Present plan without rewriting requested Before SR.");
+}
 const auto* capability_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xCA9101});
 struct CapabilityFixtureDevice11 final : IUnknown {
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
@@ -1011,25 +1082,26 @@ Check(!runtime::CurrentGpuSample(sample, now), "NR Off never reports current GPU
         "Real-validator hotkey fixture starts from Present.");
   profile::Observe();
   settle_cycle();
-  const auto cycle_before = profile::Snapshot();
-  const auto cycle_generation = runtime::configuration_generation.load();
-  const auto cycle_history = runtime::history_reset_epoch.load();
   profile::dirty = true;
   ++profile::serial;
   Check(profile::Cycle(false) && profile::pending_action == profile::Action::SWITCH,
         "Known SR queues official Lite behind the real outgoing save.");
   observe_capability_source(true);
   settle_cycle();
-  Check(profile::active == -1 && profile::state.selected.empty() && profile::Snapshot() == cycle_before
-            && runtime::configuration_generation.load() == cycle_generation
-            && runtime::history_reset_epoch.load() == cycle_history,
-        "Final hotkey validation rejects Lite when real RR arrives during asynchronous save.");
-  Check(!profile::Cycle(false), "Official hotkey cannot apply Lite while the game remains RR.");
+  const auto fallback = runtime::RequestedStagePlan();
+  Check(profile::active == 0 && runtime::LiteAutomatic() && runtime::hook_point.load() == runtime::kHookRender
+            && runtime::nr_resolution_scale.load() == .75f && plan::UsesLitePresent(fallback)
+            && plan::StageResolution(fallback, runtime::EffectivePassResolution(0)).scale == .50f,
+        "RR arriving during the outgoing save admits automatic Lite with its Present fallback");
+  const auto saved_lite = profile::Snapshot();
+  const auto cycle_generation = runtime::configuration_generation.load();
   observe_capability_source(false);
-  Check(profile::Cycle(false), "Official hotkey accepts Lite after real SR returns.");
-  settle_cycle();
-  Check(profile::active == 0 && runtime::hook_point.load() == runtime::kHookRender,
-        "SR hotkey recovery actually applies the Render recipe.");
+  const auto restored = runtime::RequestedStagePlan();
+  Check(profile::active == 0 && runtime::LiteAutomatic() && !plan::UsesLitePresent(restored)
+            && restored.At(plan::Stage::RENDER).count == 1
+            && plan::StageResolution(restored, runtime::EffectivePassResolution(0)).scale == .75f
+            && profile::Snapshot() == saved_lite && runtime::configuration_generation.load() == cycle_generation,
+        "Lite recovers Before SR at 75 percent without a second user action or a settings rewrite");
   observe_capability_source(true);
   Check(profile::Cycle(false), "RR still permits the next official Present recipe.");
   settle_cycle();

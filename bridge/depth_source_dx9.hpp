@@ -12,12 +12,15 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <cstring>
 #include <iterator>
 #include <memory>
 #include <new>
 #include <span>
 #include <utility>
+
+#include "scene_camera.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth9 {
 
@@ -29,8 +32,11 @@ struct Ready {
   uint64_t generation = 0;
   bool reversed = false;
   float min_depth = 0.f, max_depth = 1.f;
+  std::optional<SceneCamera> camera;
   int64_t source_qpc = 0;
   uint64_t route_generation = 0, sequence = 0;
+  bool before_clear = false;
+  uint64_t graph_key = 0;  // Source fingerprint, independent of the event generation.
 };
 
 class Plane {
@@ -38,11 +44,13 @@ class Plane {
   Microsoft::WRL::ComPtr<IDirect3DSurface9> target_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> opened_;
   DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
+  UINT width_ = 0, height_ = 0;
   ULONGLONG used_ = 0;
 
-  HRESULT Allocate(IDirect3DDevice9* device, ID3D11Device* relay, UINT width, UINT height, DXGI_FORMAT format) noexcept {
-    if (format_ == format) return S_OK;
-    const auto source = (format == DXGI_FORMAT_R16_FLOAT ? D3DFMT_R16F : D3DFMT_R32F);
+  HRESULT Allocate(IDirect3DDevice9* device, ID3D11Device* relay, UINT width, UINT height, DXGI_FORMAT format,
+                   D3DFORMAT source = D3DFMT_UNKNOWN) noexcept {
+    if (format_ == format && width_ == width && height_ == height) return S_OK;
+    if (source == D3DFMT_UNKNOWN) source = format == DXGI_FORMAT_R16_FLOAT ? D3DFMT_R16F : D3DFMT_R32F;
     // The level-zero surface, not a CloseHandle owner, keeps this KMT allocation alive.
     Microsoft::WRL::ComPtr<IDirect3DTexture9> texture;
     HANDLE handle = nullptr;
@@ -59,11 +67,23 @@ class Plane {
       return DXGI_ERROR_UNSUPPORTED;
     }
     next.format_ = format;
+    next.width_ = width;
+    next.height_ = height;
     *this = std::move(next);
     return S_OK;
   }
 
  public:
+  // Each plane uses the color slot's existing producer EVENT and reader fence.
+  ID3D11Texture2D* Copy(IDirect3DDevice9* device, ID3D11Device* relay, IDirect3DSurface9* source,
+                        UINT width, UINT height, D3DFORMAT format9, DXGI_FORMAT format11,
+                        const RECT* from, const RECT* to) noexcept {
+    if (FAILED(Allocate(device, relay, width, height, format11, format9))
+        || FAILED(device->StretchRect(source, from, target_.Get(), to, D3DTEXF_NONE))) return nullptr;
+    used_ = GetTickCount64();
+    return opened_.Get();
+  }
+
   bool Owns(const Ready& depth) const noexcept {
     return depth.texture && depth.texture == opened_.Get() && depth.format == format_
         && depth.generation && depth.route_generation && depth.sequence;
@@ -77,6 +97,11 @@ class Plane {
   }
 };
 
+struct Alternate {
+  Plane plane;
+  Ready depth;
+};
+
 namespace internal {
 inline constexpr auto INTZ_FORMAT = static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z'));
 
@@ -86,9 +111,9 @@ inline bool Supported(const D3DSURFACE_DESC& desc, UINT width, UINT height) noex
       && desc.Width == width && desc.Height == height;
 }
 
-// A reusable D3DSBT_ALL block would pin the game's textures, streams and
-// shaders across Reset. Save only touched state, including DrawPrimitiveUP's
-// implicit stream-zero unbind and SetRenderTarget's viewport/scissor reset.
+// Save only touched state on ordinary devices. On PURE devices, numeric
+// render/sampler getters are unavailable. Keep a D3DSBT_ALL block local
+// to this draw so it cannot retain application resources across Reset.
 class DrawState {
   template <class T>
   using Ptr = Microsoft::WRL::ComPtr<T>;
@@ -110,6 +135,7 @@ class DrawState {
   std::array<DWORD, std::size(SAMPLER)> sampler_{};
   std::array<Ptr<IDirect3DSurface9>, 4> colors_;
   Ptr<IDirect3DSurface9> depth_;
+  Ptr<IDirect3DStateBlock9> block_;
   Ptr<IDirect3DBaseTexture9> texture_;
   Ptr<IDirect3DVertexDeclaration9> declaration_;
   Ptr<IDirect3DVertexShader9> vs_;
@@ -123,22 +149,30 @@ class DrawState {
   float constants_[4]{};
 
  public:
-  HRESULT Save(IDirect3DDevice9* device, IDirect3DSurface9* expected, UINT targets) noexcept {
+  HRESULT Save(IDirect3DDevice9* device, IDirect3DSurface9* expected, UINT targets, bool pure) noexcept {
+    // A tracked input texture may already be unbound by post-processing.
+    // Restore whatever DSV the game has now, including an empty binding.
     auto hr = device->GetDepthStencilSurface(&depth_);
-    if (FAILED(hr)) return hr;
-    if (!depth_ || depth_.Get() != expected) return E_INVALIDARG;
+    if (FAILED(hr) && hr != D3DERR_NOTFOUND) return hr;
+    if (expected && depth_.Get() != expected) return E_INVALIDARG;
     for (UINT i = 0; i < targets; ++i) {
       hr = device->GetRenderTarget(i, &colors_[i]);
       if (FAILED(hr) && (!i || hr != D3DERR_NOTFOUND)) return hr;
     }
+    // D3DDDIARG_STATESET excludes realized textures and current streams
+    // from the driver's pure state. DrawPrimitiveUP implicitly clears stream 0.
     if (FAILED(hr = device->GetTexture(0, &texture_))
-        || FAILED(hr = device->GetFVF(&fvf_))
+        || FAILED(hr = device->GetStreamSource(0, &stream_, &offset_, &stride_))
+        || FAILED(hr = device->GetStreamSourceFreq(0, &frequency_))) return hr;
+    if (pure) {
+      if (FAILED(hr = device->CreateStateBlock(D3DSBT_ALL, &block_))) return hr;
+      return block_ ? block_->Capture() : E_FAIL;
+    }
+    if (FAILED(hr = device->GetFVF(&fvf_))
         || (!fvf_ && FAILED(hr = device->GetVertexDeclaration(&declaration_)))
         || FAILED(hr = device->GetVertexShader(&vs_))
         || FAILED(hr = device->GetPixelShader(&ps_))
         || FAILED(hr = device->GetPixelShaderConstantF(0, constants_, 1))
-        || FAILED(hr = device->GetStreamSource(0, &stream_, &offset_, &stride_))
-        || FAILED(hr = device->GetStreamSourceFreq(0, &frequency_))
         || FAILED(hr = device->GetTextureStageState(0, D3DTSS_TEXCOORDINDEX, &coordinates_))
         || FAILED(hr = device->GetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, &transform_))
         || FAILED(hr = device->GetViewport(&viewport_))
@@ -166,15 +200,17 @@ class DrawState {
         || FAILED(hr = device->SetVertexShader(nullptr))
         || FAILED(hr = device->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1))
         || FAILED(hr = device->SetStreamSourceFreq(0, 1))
-        || (coordinates_ && FAILED(hr = device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0)))
-        || (transform_ && FAILED(hr = device->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE)))
+        || ((block_ || coordinates_) && FAILED(hr = device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0)))
+        || ((block_ || transform_) && FAILED(hr = device->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE)))
         || FAILED(hr = device->SetPixelShader(shader))
         || FAILED(hr = device->SetPixelShaderConstantF(0, range, 1))) return hr;
     for (size_t i = 0; i < render_.size(); ++i) {
-      if (render_[i] != RENDER[i].second && FAILED(hr = device->SetRenderState(RENDER[i].first, RENDER[i].second))) return hr;
+      if ((block_ || render_[i] != RENDER[i].second)
+          && FAILED(hr = device->SetRenderState(RENDER[i].first, RENDER[i].second))) return hr;
     }
     for (size_t i = 0; i < sampler_.size(); ++i) {
-      if (sampler_[i] != SAMPLER[i].second && FAILED(hr = device->SetSamplerState(0, SAMPLER[i].first, SAMPLER[i].second))) return hr;
+      if ((block_ || sampler_[i] != SAMPLER[i].second)
+          && FAILED(hr = device->SetSamplerState(0, SAMPLER[i].first, SAMPLER[i].second))) return hr;
     }
     if (FAILED(hr = device->SetTexture(0, texture))) return hr;
     // D3D9 integer pixel centers. Keep the same row order as StretchRect.
@@ -200,6 +236,15 @@ class DrawState {
       }
     }
     check(device->SetDepthStencilSurface(depth_.Get()));
+    if (block_) {
+      // SetRenderTarget resets the viewport and scissor. Apply the captured
+      // state only after reinstating all original output surfaces.
+      check(block_->Apply());
+      check(device->SetStreamSource(0, stream_.Get(), offset_, stride_));
+      check(device->SetStreamSourceFreq(0, frequency_));
+      check(device->SetTexture(0, texture_.Get()));
+      return result;
+    }
     check(device->SetViewport(&viewport_));
     check(device->SetScissorRect(&scissor_));
     check(fvf_ ? device->SetFVF(fvf_) : device->SetVertexDeclaration(declaration_.Get()));
@@ -228,6 +273,27 @@ class DrawState {
     return result;
   }
 };
+
+// Keep a direct event's camera and depth convention if both routes found
+// the same INTZ. After a clear, the saved copy is the original scene.
+inline bool SameIntz(const auto& source, const auto& graph, uint64_t captured, uintptr_t saved_texture) noexcept {
+  if (!source || !graph) return false;
+  if (source.texture) return graph.texture.Get() == source.texture.Get();
+  if constexpr (requires { source.snapshot_ticket; }) {
+    return captured && captured == source.snapshot_ticket && saved_texture == reinterpret_cast<uintptr_t>(graph.texture.Get());
+  } else {
+    return false;
+  }
+}
+
+inline auto Choose(const auto& source, const auto& graph, bool linked, uint64_t captured,
+                   uintptr_t saved_texture, const auto& convert) noexcept {
+  if (!graph || SameIntz(source, graph, captured, saved_texture)) return convert(source, false);
+  if (!source) return convert(graph, true);
+  auto result = linked ? convert(graph, true) : convert(source, false);
+  if (result.texture) return result;
+  return linked ? convert(source, false) : convert(graph, true);
+}
 }  // namespace internal
 
 // One instance per DX9Ex relay generation. No game surface or application
@@ -235,17 +301,46 @@ class DrawState {
 class Converter {
   Microsoft::WRL::ComPtr<IDirect3DPixelShader9> shader_;
   UINT width_ = 0, height_ = 0, targets_ = 0;
-  bool half_unsupported_ = false;
+  bool half_unsupported_ = false, pure_ = false;
   HRESULT error_ = S_OK;
-  ULONGLONG retry_ = 0;
+  ULONGLONG retry_ = 0, graph_retry_ = 0, alternate_retry_ = 0;
+
+  // Private, device-local color RT. The relay only sees a copy in the
+  // matching slot, so subsequent clears can reuse this RT in D3D9 order.
+  struct Snapshot {
+    Microsoft::WRL::ComPtr<IDirect3DSurface9> target;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint64_t ticket = 0;
+    uintptr_t device_id = 0, texture_id = 0;
+    bool reversed = false, float_only = false;
+    ULONGLONG retry = 0;
+
+    HRESULT Allocate(IDirect3DDevice9* device, UINT width, UINT height, DXGI_FORMAT requested) noexcept {
+      if (format == requested) return S_OK;
+      Microsoft::WRL::ComPtr<IDirect3DSurface9> surface;
+      const auto type = requested == DXGI_FORMAT_R16_FLOAT ? D3DFMT_R16F : D3DFMT_R32F;
+      const auto hr = device->CreateRenderTarget(width, height, type, D3DMULTISAMPLE_NONE, 0, FALSE, &surface, nullptr);
+      if (FAILED(hr)) return hr;
+      target = std::move(surface);
+      format = requested;
+      return S_OK;
+    }
+  } snapshot_;
+
+  bool MatchesSnapshot(IDirect3DDevice9* device, const auto& source, uint64_t captured) const noexcept {
+    return captured && source.snapshot_ticket == captured && snapshot_.target
+        && snapshot_.device_id == reinterpret_cast<uintptr_t>(device) && source.reversed == snapshot_.reversed;
+  }
 
   HRESULT Initialize(IDirect3DDevice9* device, std::span<const uint8_t> bytes) noexcept {
     D3DCAPS9 caps{};
     D3DDEVICE_CREATION_PARAMETERS creation{};
     auto hr = device->GetDeviceCaps(&caps);
     if (FAILED(hr) || FAILED(hr = device->GetCreationParameters(&creation))) return hr;
-    if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0) || !caps.NumSimultaneousRTs || caps.NumSimultaneousRTs > 4
-        || (creation.BehaviorFlags & D3DCREATE_PUREDEVICE)) return DXGI_ERROR_UNSUPPORTED;
+    if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0) || !caps.NumSimultaneousRTs || caps.NumSimultaneousRTs > 4) {
+      return DXGI_ERROR_UNSUPPORTED;
+    }
+    pure_ = (creation.BehaviorFlags & D3DCREATE_PUREDEVICE) != 0;
     if (bytes.size() < 2 * sizeof(DWORD) || bytes.size() % sizeof(DWORD)) return E_INVALIDARG;
     const auto count = bytes.size() / sizeof(DWORD);
     const std::unique_ptr<DWORD[]> code(new (std::nothrow) DWORD[count]);
@@ -256,50 +351,153 @@ class Converter {
     return device->CreatePixelShader(code.get(), &shader_);
   }
 
- public:
-  Converter() = default;
-  Converter(UINT width, UINT height) noexcept : width_(width), height_(height) {}
-  HRESULT Error() const noexcept { return error_; }
+  static bool Unsupported(HRESULT hr) noexcept {
+    return hr == D3DERR_NOTAVAILABLE || hr == D3DERR_INVALIDCALL || hr == DXGI_ERROR_UNSUPPORTED
+        || hr == DXGI_ERROR_INVALID_CALL || hr == E_INVALIDARG || hr == E_NOINTERFACE;
+  }
 
-  Ready Convert(IDirect3DDevice9* device, ID3D11Device* relay, Plane& plane, const auto& source,
-                bool full_precision, std::span<const uint8_t> bytes) noexcept {
-    const auto now = GetTickCount64();
-    if (!device || !relay || !source || !source.generation || source.min_depth != 0 || source.max_depth != 1
-        || !width_ || !height_ || now < retry_) return {};
-    auto* texture = source.texture.Get();
+  HRESULT Normalize(IDirect3DDevice9* device, IDirect3DTexture9* texture, bool reversed,
+                    bool full_precision, bool& float_only, std::span<const uint8_t> bytes,
+                    const auto& allocate, bool graph = false) noexcept {
     Microsoft::WRL::ComPtr<IDirect3DDevice9> owner;
     Microsoft::WRL::ComPtr<IDirect3DSurface9> surface;
     D3DSURFACE_DESC desc{};
     if (!texture || texture->GetLevelCount() != 1 || FAILED(texture->GetLevelDesc(0, &desc))
         || !internal::Supported(desc, width_, height_) || FAILED(texture->GetDevice(&owner))
-        || owner.Get() != device || FAILED(texture->GetSurfaceLevel(0, &surface))) return {};
-    const auto fail = [&](HRESULT hr) {
-      error_ = hr;
-      retry_ = now + 2000;
-      return Ready{};
-    };
+        || owner.Get() != device || FAILED(texture->GetSurfaceLevel(0, &surface))) return S_FALSE;
     HRESULT hr = S_OK;
-    if (!shader_ && FAILED(hr = Initialize(device, bytes))) return fail(hr);
+    if (!shader_ && FAILED(hr = Initialize(device, bytes))) return hr;
     internal::DrawState state;
-    if (FAILED(hr = state.Save(device, surface.Get(), targets_))) return fail(hr);
-    if (!full_precision && !half_unsupported_) {
-      hr = plane.Allocate(device, relay, width_, height_, DXGI_FORMAT_R16_FLOAT);
-      if (hr == D3DERR_NOTAVAILABLE || hr == D3DERR_INVALIDCALL || hr == DXGI_ERROR_UNSUPPORTED
-          || hr == DXGI_ERROR_INVALID_CALL || hr == E_INVALIDARG || hr == E_NOINTERFACE) {
-        half_unsupported_ = true;
-      }
+    if (FAILED(hr = state.Save(device, graph ? nullptr : surface.Get(), targets_, pure_))) return hr;
+    IDirect3DSurface9* target = nullptr;
+    if (!full_precision && !float_only) {
+      hr = allocate(DXGI_FORMAT_R16_FLOAT, &target);
+      if (Unsupported(hr)) float_only = true;
     }
-    if (full_precision || half_unsupported_) {
-      hr = plane.Allocate(device, relay, width_, height_, DXGI_FORMAT_R32_FLOAT);
-    }
-    if (FAILED(hr)) return fail(hr);
-    plane.used_ = now;
-    hr = state.Draw(device, texture, plane.target_.Get(), shader_.Get(), width_, height_, source.reversed);
+    if (full_precision || float_only) hr = allocate(DXGI_FORMAT_R32_FLOAT, &target);
+    if (FAILED(hr)) return hr;
+    hr = state.Draw(device, texture, target, shader_.Get(), width_, height_, reversed);
     const auto restored = state.Restore(device);
-    if (FAILED(restored) || FAILED(hr)) return fail(FAILED(restored) ? restored : hr);
+    return FAILED(restored) ? restored : hr;
+  }
+
+ public:
+  Converter() = default;
+  Converter(UINT width, UINT height) noexcept : width_(width), height_(height) {}
+  HRESULT Error() const noexcept { return error_; }
+  void DropSnapshot() noexcept { snapshot_ = {}; }
+
+  // The 9On12 hand-off borrows the existing normalized render target
+  // during this Present. Consume the same one-shot ticket as the Ex relay.
+  IDirect3DSurface9* TakeSnapshot9(IDirect3DDevice9* device, const auto& candidate) noexcept {
+    return MatchesSnapshot(device, candidate, std::exchange(snapshot_.ticket, 0)) ? snapshot_.target.Get() : nullptr;
+  }
+
+  // Match the original INTZ identity after TakeSnapshot9 lends its
+  // pre-clear copy. This value is never an owned or dereferenceable pointer.
+  uintptr_t SnapshotTexture9() const noexcept { return snapshot_.texture_id; }
+
+  bool IsSnapshot9(IDirect3DSurface9* surface) const noexcept {
+    return surface && snapshot_.target.Get() == surface;
+  }
+
+  // Called before the application's destructive Clear. Do not start or
+  // end a scene. A failed attempt cannot authorize an older snapshot.
+  bool Capture(IDirect3DDevice9* device, IDirect3DTexture9* texture, bool reversed, uint64_t ticket,
+               bool full_precision, std::span<const uint8_t> bytes) noexcept {
+    snapshot_.ticket = 0;
+    const auto now = GetTickCount64();
+    if (!ticket || !device || !texture || !width_ || !height_ || now < snapshot_.retry) return false;
+    const auto hr = Normalize(device, texture, reversed, full_precision || half_unsupported_, snapshot_.float_only,
+        bytes, [&](DXGI_FORMAT format, IDirect3DSurface9** target) {
+          const auto result = snapshot_.Allocate(device, width_, height_, format);
+          if (SUCCEEDED(result)) *target = snapshot_.target.Get();
+          return result;
+        });
+    if (hr != S_OK) {
+      error_ = FAILED(hr) ? hr : E_INVALIDARG;
+      if (FAILED(hr)) snapshot_.retry = now + 2000;
+      return false;
+    }
+    snapshot_.ticket = ticket;
+    snapshot_.device_id = reinterpret_cast<uintptr_t>(device);
+    snapshot_.texture_id = reinterpret_cast<uintptr_t>(texture);
+    snapshot_.reversed = reversed;
+    error_ = S_OK;
+    return true;
+  }
+
+  template <class Candidate>
+  Ready Convert(IDirect3DDevice9* device, ID3D11Device* relay, Plane& plane, const Candidate& source,
+                bool full_precision, std::span<const uint8_t> bytes,
+                const Candidate& graph = {}, bool linked = false,
+                const Candidate& other = {}, Alternate* spare = nullptr) noexcept {
+    // Consume one ticket for the whole source picture. Keep the event's
+    // camera and generation with it even when it matches the second read.
+    const auto captured = std::exchange(snapshot_.ticket, 0);
+    const auto saved = snapshot_.texture_id;
+    if (spare) spare->depth = {};
+    const bool pair = spare && graph && other && graph.texture.Get() != other.texture.Get();
+    const bool swap = other && (!graph || (pair && internal::SameIntz(source, other, captured, saved)));
+    const auto& first = swap ? other : graph;
+    auto primary = internal::Choose(source, first, linked || pair, captured, saved,
+        [&](const Candidate& candidate, bool from_graph) {
+          auto result = ConvertOne(device, relay, plane, candidate, full_precision, bytes, captured,
+                                   from_graph, from_graph ? graph_retry_ : retry_);
+          if (result.texture && (from_graph || internal::SameIntz(source, first, captured, saved))) {
+            result.graph_key = first.generation;
+          }
+          return result;
+        });
+    if (pair) {
+      const auto& second = swap ? graph : other;
+      spare->depth = ConvertOne(device, relay, spare->plane, second, full_precision, bytes,
+                                captured, true, alternate_retry_);
+      if (spare->depth.texture) spare->depth.graph_key = second.generation;
+    }
+    return primary;
+  }
+
+ private:
+  Ready ConvertOne(IDirect3DDevice9* device, ID3D11Device* relay, Plane& plane, const auto& source,
+                   bool full_precision, std::span<const uint8_t> bytes, uint64_t captured, bool graph,
+                   ULONGLONG& retry) noexcept {
+    const auto now = GetTickCount64();
+    if (!device || !relay || !source || !source.generation || source.min_depth != 0 || source.max_depth != 1
+        || !width_ || !height_) return {};
+    if (auto* texture = source.texture.Get()) {
+      if (now < retry) return {};
+      const auto hr = Normalize(device, texture, source.reversed, full_precision, half_unsupported_, bytes,
+          [&](DXGI_FORMAT format, IDirect3DSurface9** target) {
+            const auto result = plane.Allocate(device, relay, width_, height_, format);
+            if (SUCCEEDED(result)) *target = plane.target_.Get();
+            return result;
+          }, graph);
+      if (FAILED(hr)) {
+        error_ = hr;
+        retry = now + 2000;
+      }
+      if (hr != S_OK) return {};
+    } else if constexpr (requires { source.snapshot_ticket; }) {
+      if (!MatchesSnapshot(device, source, captured) || (full_precision && snapshot_.format != DXGI_FORMAT_R32_FLOAT)) return {};
+      auto hr = plane.Allocate(device, relay, width_, height_, snapshot_.format);
+      if (SUCCEEDED(hr)) {
+        hr = device->StretchRect(snapshot_.target.Get(), nullptr, plane.target_.Get(), nullptr, D3DTEXF_NONE);
+      }
+      if (FAILED(hr)) {
+        error_ = hr;
+        if (snapshot_.format == DXGI_FORMAT_R16_FLOAT && Unsupported(hr)) snapshot_.float_only = true;
+        else snapshot_.retry = now + 2000;
+        return {};
+      }
+    } else {
+      return {};
+    }
+    plane.used_ = now;
     error_ = S_OK;
     return {.texture = plane.opened_.Get(), .format = plane.format_, .generation = source.generation,
-            .reversed = source.reversed, .min_depth = source.min_depth, .max_depth = source.max_depth};
+            .reversed = source.reversed, .min_depth = source.min_depth, .max_depth = source.max_depth,
+            .camera = source.camera, .before_clear = !source.texture};
   }
 };
 

@@ -39,11 +39,11 @@ try {
     $components = Test-CrossApiComponentPairs $output $registration
     if (!$ShaderIncludeDirectory) {
         # This CPU-only suite also compiles the production frontend. Generate
-        # all its real FXC inputs once so both modes have identical headers.
+        # its FXC and Slang inputs once so both modes have identical headers.
         . (Join-Path $PSScriptRoot 'depth-shaders.ps1')
         $shaderInputs = [ordered]@{}
         New-CrossApiDepthShaders $output (Join-Path $repo '.local/renodx/src') (Join-Path $repo '.local/shader-tools') `
-            (Join-Path $repo 'build/Release/embed_file.exe') $shaderInputs -BuildMissingTool -Sm3 -Sm4 -Sm5
+            (Join-Path $repo 'build/Release/embed_file.exe') $shaderInputs -BuildMissingTool -Sm3 -Sm4 -Sm5 -Vulkan
         $shaderInputs | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'shader-inputs.json') -Encoding utf8
         $options.ShaderIncludeDirectory = $output
     }

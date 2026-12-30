@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "../../utils/directx.hpp"
+#include "dx11_context_state.hpp"
 #include "temporal_client.hpp"
 
 namespace renodx::addons::dlss5::host_gui_dx11 {
@@ -40,7 +41,7 @@ struct Objects {
     ComPtr<ID3D11Device1> device1;
     const auto level = native->GetFeatureLevel();
     if (FAILED(device.As(&device1))
-        || FAILED(device1->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION,
+        || FAILED(device1->CreateDeviceContextState(dx11_context_state::Flags(native), &level, 1, D3D11_SDK_VERSION,
                                                     __uuidof(ID3D11Device), nullptr, &context_state))) return false;
     auto layer_description = size;
     layer_description.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;

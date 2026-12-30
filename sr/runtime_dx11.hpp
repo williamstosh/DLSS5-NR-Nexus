@@ -13,8 +13,10 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -23,13 +25,21 @@
 #include <nvsdk_ngx.h>
 
 #include "../brand.h"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "../bridge_params.hpp"
+#include "../temporal/dev_xefg_stage_timing.hpp"
+#endif
+#include "../dx11_context_state.hpp"
 #include "../direct_call.hpp"
 #include "../fg_frame.hpp"
 #include "../ngx_serial.hpp"
 #include "../runtime_lock.hpp"
+#include "../ui/layer_view_capture_dx.hpp"
 #include "frame_dx11.hpp"
 #include "ngx_report.hpp"
+#include "original_dx11.hpp"
 #include "policy.hpp"
+#include "scene_dx11.hpp"
 
 namespace renodx::addons::dlss5::sr {
 
@@ -57,6 +67,15 @@ struct KeyDx11 {
   bool operator==(const KeyDx11&) const = default;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// The registry owns this copy. Retire can race a recording and may not
+// inspect the callback's live SDK handle or its registration token.
+struct TraceDx11 {
+  uint64_t lifetime = 0, token = 0;
+  RenderExtent render{};
+};
+#endif
+
 struct StreamDx11 {
   Source source;
   uintptr_t context;
@@ -64,6 +83,7 @@ struct StreamDx11 {
   NVSDK_NGX_Parameter* parameters = nullptr;
   NVSDK_NGX_Handle* handle = nullptr;
   Microsoft::WRL::ComPtr<ID3D11Buffer> scratch;
+  ui::layer_view::CaptureDx11 layer_view;
   uint64_t token = 0;
   uint64_t completion = 0;
   int64_t retry_after_ns = 0;
@@ -72,6 +92,9 @@ struct StreamDx11 {
   bool retired = false;
   bool failed = false;
   bool reset = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  TraceDx11 trace;
+#endif
 
   uint64_t RegisteredTokenLocked() const {
     const auto found = nexus11::create_contracts.find(handle);
@@ -105,6 +128,12 @@ struct StreamDx11 {
 struct DeviceDx11 {
   enum class Phase { COLD, STARTING, READY, UNAVAILABLE, EXPIRED };
   const void* identity = nullptr;
+  // A SINGLETHREADED application device cannot be initialized or released
+  // by the detached startup worker or another device's Present callback.
+  DWORD application_thread = 0;
+  bool OnApplicationThread() const noexcept {
+    return !application_thread || application_thread == GetCurrentThreadId();
+  }
   Microsoft::WRL::ComPtr<ID3D11Device> device;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext4> immediate;
   Microsoft::WRL::ComPtr<ID3DDeviceContextState> private_state;
@@ -133,8 +162,11 @@ struct DeviceDx11 {
       }
       api = {};
       const auto& directory = nexus11::AddonDirectory();
-      const nexus11::BridgeDeviceLock section(immediate.Get());
-      if (!section.OwnsSection()) return;
+      std::optional<nexus11::BridgeDeviceLock> section;
+      if (!application_thread) {
+        section.emplace(immediate.Get());
+        if (!section->OwnsSection()) return;
+      }
       const ngx_serial::PresentTurn turn(true);
       if (!turn.owns()) {
         publish.result = Phase::COLD;
@@ -194,14 +226,76 @@ struct DeviceDx11 {
   }
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct ChangeDx11 {
+  uint64_t serial = 0, lifetime = 0, old_token = 0, token = 0;
+  int64_t observed_ns = 0, create_ns = 0, retry_after_ns = 0;
+  std::string_view reason;
+  Source source = Source::NATIVE;
+  uint32_t result = 0, mode_request = 0;
+  Settings requested;
+  KeyDx11 key{}, previous{};
+  RenderExtent render{}, previous_render{};
+};
+
+// Event-only writes under registry11.mutex. All reason strings are static.
+// Replacing a key preserves the lifetime. An explicit retirement ends it,
+// even if the caller later reuses the same context address.
+struct ChangesDx11 {
+  std::array<ChangeDx11, 12> events{};
+  uint64_t count = 0, lifetimes = 0;
+
+  ChangeDx11& RecordLocked(const StreamDx11& stream, std::string_view reason) {
+    auto& event = events[count % events.size()];
+    event = {.serial = ++count, .lifetime = stream.trace.lifetime, .old_token = stream.trace.token,
+             .observed_ns = nexus11::SteadyNowNs(), .reason = reason, .source = stream.source,
+             .mode_request = requested_mode.load(std::memory_order_relaxed), .requested = ReadSettings(),
+             .key = stream.key, .render = stream.trace.render};
+    return event;
+  }
+
+  void BeginLocked(StreamDx11& stream, RenderExtent render, const StreamDx11* previous) {
+    stream.trace = {.lifetime = previous ? previous->trace.lifetime : ++lifetimes, .render = render};
+    auto& event = RecordLocked(stream, previous ? "key_changed" : "begin");
+    if (!previous) return;
+    event.old_token = previous->trace.token;
+    event.previous = previous->key;
+    event.previous_render = previous->trace.render;
+  }
+};
+#endif
+
 // Stable addresses while a host callback is active. A process detach under
 // loader lock never runs SDK shutdown or COM teardown.
 struct RegistryDx11 {
   std::shared_mutex mutex;
   std::list<DeviceDx11>* devices = nullptr;
   bool pending = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ChangesDx11 changes;
+#endif
 };
 inline RegistryDx11 registry11;
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline ChangesDx11 ReadChangesDx11() {
+  std::shared_lock lock(registry11.mutex);
+  return registry11.changes;
+}
+
+// Called only on preparation, creation and failure paths, never on reuse.
+inline void RecordOperationDx11(StreamDx11& stream, std::string_view reason, const FrameDx11& frame,
+                                uint32_t result = 0, int64_t create_ns = 0, uint64_t token = 0) {
+  std::unique_lock lock(registry11.mutex);
+  const RenderExtent render{frame.render_width, frame.render_height};
+  if (!stream.trace.token) stream.trace.render = render;
+  auto& event = registry11.changes.RecordLocked(stream, reason);
+  event.result = result;
+  event.create_ns = create_ns;
+  event.retry_after_ns = stream.retry_after_ns;
+  if (token) stream.trace.token = event.token = token;
+}
+#endif
 
 }  // namespace internal
 
@@ -220,6 +314,9 @@ inline void RetireDx11(Source source, uintptr_t context) noexcept {
   for (auto& device : *registry.devices) {
     for (auto& stream : device.streams) {
       if (stream.source == source && stream.context == context) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (!stream.retired) registry.changes.RecordLocked(stream, "retire");
+#endif
         stream.retired = true;
         registry.pending = true;
       }
@@ -243,6 +340,9 @@ inline void CollectDx11() noexcept {
         const bool expired = device.phase.load(std::memory_order_acquire) == Phase::EXPIRED;
         if (expired || !enabled.load(std::memory_order_relaxed)) {
           for (auto& stream : device.streams) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+            if (!stream.retired) registry.changes.RecordLocked(stream, expired ? "device_expired" : "disabled");
+#endif
             stream.retired = true;
           }
         }
@@ -252,10 +352,16 @@ inline void CollectDx11() noexcept {
       }
     }
     for (auto* device : owners) {
-      const nexus::BridgeDeviceLock section(device->immediate.Get());
+      if (!device->OnApplicationThread()) {
+        std::unique_lock lock(registry.mutex);
+        registry.pending = true;
+        continue;
+      }
+      std::optional<nexus::BridgeDeviceLock> section;
+      if (!device->application_thread) section.emplace(device->immediate.Get());
       const ngx_serial::PresentTurn turn(true);
       std::list<internal::StreamDx11> ready;
-      if (!section.OwnsSection() || !turn.owns() || device->unproven) {
+      if ((section && !section->OwnsSection()) || !turn.owns() || device->unproven) {
         std::unique_lock lock(registry.mutex);
         registry.pending = true;
         continue;
@@ -293,11 +399,16 @@ inline bool DrainDx11() noexcept {
   if (devices == nullptr) return true;
   for (auto& owner : *devices) {
     if (owner.phase.load(std::memory_order_acquire) == internal::DeviceDx11::Phase::STARTING) return false;
-    if (owner.unproven) return false;
+    // A release on a different thread would violate the application's
+    // device contract, even if all GPU work happens to be complete.
+    if (!owner.OnApplicationThread() || owner.unproven) return false;
     if (owner.serial == 0) continue;
     if (owner.fence->GetCompletedValue() < owner.serial) {
-      const internal::nexus11::BridgeDeviceLock section(owner.immediate.Get());
-      if (!section.OwnsSection()) return false;
+      std::optional<internal::nexus11::BridgeDeviceLock> section;
+      if (!owner.application_thread) {
+        section.emplace(owner.immediate.Get());
+        if (!section->OwnsSection()) return false;
+      }
       owner.immediate->Flush();
       HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
       if (event == nullptr) return false;
@@ -323,9 +434,10 @@ inline void ShutdownDx11() noexcept {
   if (!closed) return;
   for (auto& owner : *closed) {
     {
-      const internal::nexus11::BridgeDeviceLock section(owner.immediate.Get());
+      std::optional<internal::nexus11::BridgeDeviceLock> section;
+      if (!owner.application_thread) section.emplace(owner.immediate.Get());
       const ngx_serial::PresentTurn turn(true, ngx_serial::kGameWait);
-      if (!section.OwnsSection() || !turn.owns()) {
+      if (!owner.OnApplicationThread() || (section && !section->OwnsSection()) || !turn.owns()) {
         std::unique_lock lock(registry.mutex);
         registry.devices = closed.release();
         registry.pending = true;
@@ -376,34 +488,14 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     const auto* identity = NativeIdentity(device.Get());
-    if (!identity || (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) return DispatchResult::BYPASS;
-    const nexus::BridgeDeviceLock section(context);
-    if (!section.OwnsSection()) return DispatchResult::BYPASS;
-    std::array<ID3D11Resource*, 6> resources{};
-    size_t count = 0;
-    const auto bind = [&](ResourceDx11* region, uint32_t width, uint32_t height, bool output = false) {
-      if (!region->resource) return false;
-      NativeFromReShadeProxy(&region->resource);
-      if (std::ranges::find(resources, region->resource) != resources.end()) return false;
-      resources[count++] = region->resource;
-      ComPtr<ID3D11Texture2D> texture;
-      if (FAILED(region->resource->QueryInterface(IID_PPV_ARGS(&texture)))) return false;
-      ComPtr<ID3D11Device> origin;
-      texture->GetDevice(&origin);
-      if (NativeIdentity(origin.Get()) != identity) return false;
-      D3D11_TEXTURE2D_DESC desc{};
-      texture->GetDesc(&desc);
-      return desc.ArraySize == 1 && desc.SampleDesc.Count == 1
-          && desc.Width >= uint64_t(region->x) + width && desc.Height >= uint64_t(region->y) + height
-          && (desc.BindFlags & (output ? D3D11_BIND_UNORDERED_ACCESS : D3D11_BIND_SHADER_RESOURCE)) != 0;
-    };
-    if (!bind(&frame.color, frame.render_width, frame.render_height)
-        || !bind(&frame.depth, frame.render_width, frame.render_height)
-        || !bind(&frame.motion, frame.motion_low_res ? frame.render_width : frame.output_width,
-                 frame.motion_low_res ? frame.render_height : frame.output_height)
-        || !bind(&frame.output, frame.output_width, frame.output_height, true)
-        || (frame.exposure.resource && (frame.exposure.x || frame.exposure.y || !bind(&frame.exposure, 1, 1)))
-        || (frame.bias.resource && !bind(&frame.bias, frame.render_width, frame.render_height))) return DispatchResult::BYPASS;
+    if (!identity) return DispatchResult::BYPASS;
+    const bool single_threaded = (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) != 0;
+    std::optional<nexus::BridgeDeviceLock> section;
+    if (!single_threaded) {
+      section.emplace(context);
+      if (!section->OwnsSection()) return DispatchResult::BYPASS;
+    }
+    if (!ValidateResources11(frame, identity)) return DispatchResult::BYPASS;
 
     auto& registry = internal::registry11;
     internal::DeviceDx11* owner = nullptr;
@@ -427,7 +519,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       ComPtr<ID3D11Fence> fence;
       const auto level = device->GetFeatureLevel();
       if (FAILED(device.As(&device5)) || FAILED(context->QueryInterface(IID_PPV_ARGS(&immediate)))
-          || FAILED(device5->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION,
+          || FAILED(device5->CreateDeviceContextState(dx11_context_state::Flags(device.Get()), &level, 1, D3D11_SDK_VERSION,
                                                       __uuidof(ID3D11Device), nullptr, &state))
           || FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return DispatchResult::BYPASS;
       std::unique_lock lock(registry.mutex);
@@ -436,19 +528,28 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       }
       owner = &registry.devices->emplace_back();
       owner->identity = identity;
+      if (single_threaded) owner->application_thread = GetCurrentThreadId();
       owner->device = std::move(device);
       owner->immediate = std::move(immediate);
       owner->private_state = std::move(state);
       owner->fence = std::move(fence);
     }
-    const auto phase = owner->phase.load(std::memory_order_acquire);
-    if (phase == Phase::COLD && fg::PinRuntimeCallback()) {
+    if (!owner->OnApplicationThread()) return DispatchResult::BYPASS;
+    auto phase = owner->phase.load(std::memory_order_acquire);
+    if (phase == Phase::COLD && (single_threaded || fg::PinRuntimeCallback())) {
       owner->phase.store(Phase::STARTING, std::memory_order_release);
-      try {
-        std::thread worker(&internal::DeviceDx11::Open, owner);
-        worker.detach();
-      } catch (...) {
-        owner->phase.store(Phase::COLD, std::memory_order_release);
+      if (single_threaded) {
+        // The same SDK and stream are created on the actual application
+        // context thread. Later evaluations use the ordinary direct path.
+        owner->Open();
+        phase = owner->phase.load(std::memory_order_acquire);
+      } else {
+        try {
+          std::thread worker(&internal::DeviceDx11::Open, owner);
+          worker.detach();
+        } catch (...) {
+          owner->phase.store(Phase::COLD, std::memory_order_release);
+        }
       }
     }
     if (phase != Phase::READY || owner->unproven) return DispatchResult::BYPASS;
@@ -461,10 +562,16 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     internal::StreamDx11* stream = nullptr;
     {
       std::unique_lock lock(registry.mutex);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const internal::StreamDx11* previous = nullptr;
+#endif
       for (auto& candidate : owner->streams) {
         if (candidate.retired || candidate.source != frame.source || candidate.context != frame.context) continue;
         if (candidate.recording) return DispatchResult::BYPASS;
         if (candidate.key != key) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          previous = &candidate;
+#endif
           candidate.retired = true;
           registry.pending = true;
           continue;
@@ -478,6 +585,9 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       if (!stream) {
         stream = &owner->streams.emplace_back(internal::StreamDx11{
             .source = frame.source, .context = frame.context, .key = key});
+#if defined(NR_NEXUS_DEV_CONTROL)
+        registry.changes.BeginLocked(*stream, {frame.render_width, frame.render_height}, previous);
+#endif
       }
       stream->recording = true;
     }
@@ -497,6 +607,9 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       if (stream->handle) {
         if (!stream->token || stream->RegisteredTokenLocked() != stream->token) {
           // A replacement game handle at this address belongs to the game.
+#if defined(NR_NEXUS_DEV_CONTROL)
+          internal::RecordOperationDx11(*stream, "token_lost", frame);
+#endif
           stream->handle = nullptr;
           stream->token = 0;
           RetireDx11(frame.source, frame.context);
@@ -534,9 +647,12 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       owner->phase.store(Phase::EXPIRED, std::memory_order_release);
       registry.pending = true;
     };
-    const SourceScope source(frame.source, settings, UINT32_MAX, owner->runtime_identity, frame.game_mode);
+    const SourceScope source(frame.source, settings, UINT32_MAX, owner->runtime_identity, frame.game_mode, &frame);
     if (!stream->handle) {
       size_t bytes = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (stream->retry_after_ns) internal::RecordOperationDx11(*stream, "retry", frame);
+#endif
       auto result = api.allocate(&stream->parameters);
       if (NVSDK_NGX_SUCCEED(result) && stream->parameters) {
         auto* params = stream->parameters;
@@ -565,7 +681,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
           flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
         }
         params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, flags);
-        ApplySettings(params, settings);
+        ApplySettings(params, ResolveFrameSettings(settings, frame));
         result = api.scratch(NVSDK_NGX_Feature_SuperSampling, params, &bytes);
         if (NVSDK_NGX_SUCCEED(result) && bytes && bytes <= UINT_MAX - 3u) {
           const D3D11_BUFFER_DESC desc{
@@ -582,6 +698,9 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
         stream->Release(api);
         stream->prepare_delay_ns = std::clamp(2 * stream->prepare_delay_ns, nexus::kFeatureRetryFirstNs, nexus::kFeatureRetryMaxNs);
         stream->retry_after_ns = nexus::SteadyNowNs() + stream->prepare_delay_ns;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        internal::RecordOperationDx11(*stream, "prepare_failed", frame, static_cast<uint32_t>(result));
+#endif
         failure("parameters or scratch unavailable", result);
         return DispatchResult::BYPASS;
       }
@@ -607,14 +726,28 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     owner->immediate->SwapDeviceContextState(owner->private_state.Get(), &restore.previous);
     auto* params = stream->parameters;
     if (!stream->handle) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto create_begin_ns = nexus::SteadyNowNs();
+#endif
       const auto created = api.create(context, NVSDK_NGX_Feature_SuperSampling, params, &stream->handle);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto create_ns = nexus::SteadyNowNs() - create_begin_ns;
+#endif
       if (NVSDK_NGX_FAILED(created) || !stream->handle) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        internal::RecordOperationDx11(*stream, "create_failed", frame, static_cast<uint32_t>(created),
+                                      create_ns);
+#endif
         stream->failed = true;
         failure("create failed", created);
         return DispatchResult::BYPASS;
       }
       RuntimeLock lock(nexus::runtime_mutex);
       stream->token = stream->RegisteredTokenLocked();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      internal::RecordOperationDx11(*stream, stream->token ? "created" : "unregistered", frame,
+                                    static_cast<uint32_t>(created), create_ns, stream->token);
+#endif
       if (!stream->token) {
         stream->failed = true;
         nexus::Log(reshade::log::level::warning, "DLSS SR D3D11 creation did not reach the NGX observer");
@@ -650,12 +783,77 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, frame.render_height);
     evaluating = true;
     const auto result = api.evaluate(context, stream->handle, params, nullptr);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (frame.scene_sequence && temporal_backend::xefg_stage_timing::SparseGuideSamplesEnabled()) {
+      TraceLoggingWrite(temporal_backend::xefg_stage_timing::Provider(), "SceneSparseSrEvaluate", TraceLoggingLevel(5),
+          TraceLoggingUInt64(frame.scene_epoch, "SceneEpoch"), TraceLoggingUInt64(frame.scene_sequence, "Sequence"),
+          TraceLoggingUInt32(frame.scene_pass, "Pass"), TraceLoggingUInt64(frame.context, "Context"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(bridge::GetD3D11Resource(params, NVSDK_NGX_Parameter_MotionVectors)), "Motion11"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(bridge::GetD3D11Resource(params, NVSDK_NGX_Parameter_Depth)), "Depth11"),
+          TraceLoggingUInt32(frame.render_width, "RenderWidth"), TraceLoggingUInt32(frame.render_height, "RenderHeight"),
+          TraceLoggingUInt32(frame.output_width, "OutputWidth"), TraceLoggingUInt32(frame.output_height, "OutputHeight"),
+          TraceLoggingBool(frame.reset || stream->reset, "Reset"), TraceLoggingFloat32(frame.jitter_x, "JitterX"),
+          TraceLoggingFloat32(frame.jitter_y, "JitterY"), TraceLoggingUInt32(static_cast<uint32_t>(result), "Result"),
+          TraceLoggingBool(NVSDK_NGX_SUCCEED(result), "Accepted"));
+    }
+#endif
     if (NVSDK_NGX_FAILED(result)) {
       stream->failed = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      internal::RecordOperationDx11(*stream, "evaluate_failed", frame, static_cast<uint32_t>(result));
+#endif
       failure("evaluate failed", result);
       return DispatchResult::FAILED;
     }
     recording.success = true;
+    namespace lv = ui::layer_view;
+    if (lv::ObserveWanted(lv::Reader::SR)) {
+      try {
+        // These are the planes just bound to the successful SDK call, not
+        // candidates or the later Present estimate. The private context is
+        // still current and its existing completion Signal follows this turn.
+        const auto plane = [](const ResourceDx11& resource, uint32_t w, uint32_t h, lv::Origin origin) {
+          uint32_t format = 0;
+          Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+          if (resource.resource && SUCCEEDED(resource.resource->QueryInterface(IID_PPV_ARGS(&tex)))) {
+            D3D11_TEXTURE2D_DESC desc{};
+            tex->GetDesc(&desc);
+            format = static_cast<uint32_t>(desc.Format);
+          }
+          return lv::PlaneDetails{reinterpret_cast<uintptr_t>(resource.resource), format,
+              {.x = resource.x, .y = resource.y, .width = w, .height = h}, origin};
+        };
+        const uint32_t mw = frame.motion_low_res ? frame.render_width : frame.output_width;
+        const uint32_t mh = frame.motion_low_res ? frame.render_height : frame.output_height;
+        const auto motion_origin = frame.source != Source::TEMPORAL ? lv::Origin::GAME
+            : frame.discovered_motion ? lv::Origin::DISCOVERED : lv::Origin::RECONSTRUCTED;
+        lv::Details details{.api = lv::Api::DX11, .consumer = lv::Reader::SR,
+            .device = reinterpret_cast<uintptr_t>(owner->device.Get()), .context = frame.context,
+            .color = reinterpret_cast<uintptr_t>(frame.color.resource),
+            .motion = plane(frame.motion, mw, mh, motion_origin),
+            .depth = plane(frame.depth, frame.render_width, frame.render_height,
+                           frame.source == Source::TEMPORAL ? lv::Origin::DISCOVERED : lv::Origin::GAME),
+            .motion_scale_x = frame.mv_scale_x, .motion_scale_y = frame.mv_scale_y,
+            .jitter_x = frame.jitter_x, .jitter_y = frame.jitter_y, .jitter_known = true,
+            .reset = frame.reset || stream->reset, .depth_direction_known = true, .depth_near_one = frame.depth_inverted,
+            .render_width = frame.render_width, .render_height = frame.render_height,
+            .output_width = frame.output_width, .output_height = frame.output_height};
+        lv::StampDetails(details);
+        lv::PublishDetails(details);
+        if (lv::Wanted(lv::Reader::SR)) {
+          lv::Inputs view{.depth = details.depth.region, .motion = details.motion.region,
+              .current = {.x = frame.color.x, .y = frame.color.y,
+                          .width = frame.render_width, .height = frame.render_height},
+              .motion_to_uv_x = frame.mv_scale_x / mw, .motion_to_uv_y = frame.mv_scale_y / mh,
+              .depth_direction_known = true, .depth_near_one = frame.depth_inverted};
+          stream->layer_view.Record(context, details, view, frame.depth.resource, frame.motion.resource,
+                                    frame.color.resource, owner->fence.Get(), owner->serial + 1u);
+        }
+      } catch (...) {
+        // Debug presentation never changes a successful model evaluation.
+      }
+    }
+    scene_dx11::ObserveUpstream(context, frame.source, frame.output.resource);
     return DispatchResult::SUCCESS;
   } catch (...) {
     return evaluating ? DispatchResult::FAILED : DispatchResult::BYPASS;

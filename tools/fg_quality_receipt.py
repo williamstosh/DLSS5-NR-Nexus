@@ -17,6 +17,15 @@ def filehash(path):
     with path.open('rb') as f:
         return hashlib.file_digest(f,'sha256').hexdigest()
 
+def native_source_only(settings):
+    """Check the controls actually sealed by the capture generation."""
+    if settings.get("NeuralUplift") != 0 or settings.get("NRIndependentFG") != 0:
+        return False
+    if "NRSceneFeed" in settings:
+        return settings["NRSceneFeed"] == 0 and settings.get("NRUnifiedDLSSSR") == 0
+    # Pre-Scene Feed deployments only sealed the original guide control.
+    return settings.get("NRTemporalGuideEstimation") == 0
+
 def validate_capture(receipt, game, rec):
     """Accept the earlier protected deployment or the public runner's own terminal receipt."""
     guard = read(local(game / "guard-complete.json"))
@@ -34,8 +43,7 @@ def validate_capture(receipt, game, rec):
         staging_path = local(game / "native-settings.json")
         staging = read(staging_path)
         keys = ("pid", "created", "hwnd", "path")
-        native_keys = ("NeuralUplift", "NRIndependentFG", "NRTemporalGuideEstimation",
-                       "NRUnifiedDLSSSR", "NRVideoSRMode", "UiMonitorVisible", "UiMonitorKeepVisible")
+        native_keys = ("NRUnifiedDLSSSR", "NRVideoSRMode", "UiMonitorVisible", "UiMonitorKeepVisible")
         if (manifest["target_sha256"] != target_sha or acceptance["target_sha256"] != target_sha
                 or acceptance["schema"] != policy["schema"] or not policy["source_only"]
                 or not acceptance["native_source_only"] or not rec["source_only"]
@@ -50,6 +58,7 @@ def validate_capture(receipt, game, rec):
                 or staging["path"] != policy["ini"]
                 or staging["original_sha256"] != policy["ini_before_sha256"]
                 or staging["staged_sha256"] != policy["ini_staged_sha256"]
+                or not native_source_only(policy["settings"])
                 or any(policy["settings"].get(k) != 0 for k in native_keys)
                 or acceptance["encoding"] != policy["encoding"]
                 or acceptance["sampler_sha256"] != policy["sampler_sha256"]

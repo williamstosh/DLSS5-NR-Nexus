@@ -52,6 +52,10 @@ struct Context {
   abi::Extent max_render, display;
   uintptr_t chain = 0;
   uint64_t dispatch = 0;
+  abi::Extent upscale{};
+  std::shared_ptr<sr::provider_activity::OriginalContext12> original12;
+  bool native_enabled = false;
+  uint64_t native_diagnostic_sequence = 0;
 };
 
 inline sr::ModuleHooks<0, 1, std::nullptr_t> layers;
@@ -78,7 +82,8 @@ int32_t Create(void* context, const Creation* descriptor) {
     const auto key = reinterpret_cast<uintptr_t>(context);
     fg::input::route.Forget(Source::FSR_30_FG, key);
     contexts[key] = Context{call.slot.module, call.slot.generation, descriptor->flags,
-                            descriptor->max_render, descriptor->display};
+                            descriptor->max_render, descriptor->display, 0, 0, descriptor->max_upscale,
+                            sr::provider_activity::OriginalContext12::Create()};
 #if defined(NR_NEXUS_DEV_CONTROL)
     ++legacy_trace.tracked;
 #endif
@@ -142,6 +147,11 @@ int32_t Configure(void* context, const Configuration* descriptor) {
     const auto result = original(context, descriptor);
     if (result == 0) {
       const bool enabled = descriptor->enabled && window != 0;
+      {
+        RuntimeLock lock(runtime_mutex);
+        const auto it = contexts.find(key);
+        if (it != contexts.end() && it->second.generation == call.slot.generation) it->second.native_enabled = enabled;
+      }
       [[maybe_unused]] auto ticket = output_framerate::ObserveNativeFsrConfiguration(call.slot.generation, key, chain_identity,
           enabled, true, 0);
       if (!ticket && enabled) ticket = output_framerate::ObserveNativeFsrConfiguration(call.slot.generation, key, chain_identity,
@@ -162,7 +172,8 @@ int32_t Configure(void* context, const Configuration* descriptor) {
     return passive();
   }
   if (fg::input::route.Selected() != Source::FSR_30_FG) return passive();
-  const auto ticket = fg::input::route.Begin(Source::FSR_30_FG, key, window);
+  const bool automatic = fg::input::route.Automatic();
+  const auto ticket = fg::input::route.Begin(Source::FSR_30_FG, key, window, automatic ? chain_identity : 0);
   if (!ticket) return passive();
   auto request = *descriptor;
   request.enabled = false;
@@ -174,14 +185,102 @@ int32_t Configure(void* context, const Configuration* descriptor) {
   legacy_trace.result = result;
 #endif
   fg::input::route.Complete(ticket, descriptor->enabled, result == 0);
+  if (automatic && result != 0) return passive();
   if (ticket != fg::input::route.Current()) return result;
   RuntimeLock lock(runtime_mutex);
   const auto it = contexts.find(key);
   if (it == contexts.end() || it->second.generation != call.slot.generation) return result;
   it->second.chain = reinterpret_cast<uintptr_t>(request.swapchain);
+  if (result == 0) it->second.native_enabled = false;
   if (request.hudless.resource) {
     batch.For(ticket, std::nullopt).hudless = Snapshot(Role::HUDLESS, request.hudless, it->second.display, nullptr);
   }
+  return result;
+}
+
+inline void ObserveAcceptedUpscale(void* context, const Dispatch* request, uint64_t generation, int32_t result) noexcept {
+  namespace lv = ui::layer_view;
+  if (result || !request || !lv::ObserveWanted(lv::Reader::FG) || HoldingRuntimeLock()) return;
+  try {
+    Context entry;
+    uint64_t sequence = 0;
+    {
+      RuntimeLock lock(runtime_mutex);
+      const auto found = contexts.find(reinterpret_cast<uintptr_t>(context));
+      if (found == contexts.end() || found->second.generation != generation || !found->second.native_enabled) return;
+      entry = found->second;
+      // FSR 3.0 couples the FG prepare to the upscaler's accepted dispatch.
+      // Its native enabled state distinguishes this from ordinary FSR SR.
+      sequence = ++found->second.native_diagnostic_sequence;
+    }
+    const auto image = [](const SdkImage& input) {
+      return ffx::Resource{input.resource, input.type, input.format, input.width, input.height,
+                           input.depth, input.mips, input.flags, input.usage, input.state};
+    };
+    ffx::ObserveAcceptedGuides(reinterpret_cast<uintptr_t>(context), generation, sequence, request->commands,
+        {request->render.width, request->render.height}, {entry.display.width, entry.display.height}, entry.flags,
+        image(request->motion), image(request->depth), request->scale_x, request->scale_y,
+        request->jitter_x, request->jitter_y, request->reset);
+  } catch (...) {}
+}
+
+// The 1.0.1 coupled SDK uses FFX resource states. Its creation descriptor
+// gives the upscale size separately from the interpolated display size.
+inline int32_t ForwardUpscale(void* context, const Dispatch* request, uint64_t generation,
+                              int32_t (*original)(void*, const Dispatch*)) {
+  namespace api = sr::ffx::internal;
+  namespace activity = sr::provider_activity;
+  const auto forward = [&] {
+    const auto result = original(context, request);
+    ObserveAcceptedUpscale(context, request, generation, result);
+    return result;
+  };
+  const auto* reader = activity::original_reader12.load(std::memory_order_acquire);
+  if (!reader || sr::ProviderCallScope::inside || HoldingRuntimeLock() || !reader->requested()) {
+    return forward();
+  }
+  const auto key = reinterpret_cast<uintptr_t>(context);
+  activity::OriginalCall12 receipt;
+  api::Context shape{};
+  {
+    RuntimeLock lock(runtime_mutex);
+    const auto it = contexts.find(key);
+    if (it != contexts.end() && it->second.generation == generation
+        && !(it->second.flags & (abi::UPSCALING_ONLY | abi::INTERPOLATION_ONLY))) {
+      const auto& entry = it->second;
+      receipt = activity::BeginOriginal12(entry.original12);
+      shape.lifetime = key;
+      shape.flags = entry.flags;
+      shape.max_render = {entry.max_render.width, entry.max_render.height};
+      shape.max_output = {entry.upscale.width, entry.upscale.height};
+    }
+  }
+  if (!receipt.configuration) return forward();
+  const sr::ProviderCallScope scope;
+  const auto result = forward();
+  if (result || !receipt.Current()) return result;
+  static_assert(offsetof(Dispatch, output) == offsetof(game_inputs::abi::fsr3::DispatchUpscaleDescription, upscaleOutput));
+  static_assert(offsetof(Dispatch, reset) == offsetof(game_inputs::abi::fsr3::DispatchUpscaleDescription, reset));
+  const auto image = [](const SdkImage& input) {
+    return api::Resource{input.resource, input.type, input.format, input.width, input.height,
+                         input.depth, input.mips, input.flags, input.usage, input.state};
+  };
+  const api::DispatchInfo fields{
+      .commands = request->commands,
+      .color = image(request->color), .depth = image(request->depth),
+      .motion = image(request->motion), .output = image(request->output),
+      .jitter = {request->jitter_x, request->jitter_y}, .motion_scale = {request->scale_x, request->scale_y},
+      .render = {request->render.width, request->render.height},
+      .time_ms = request->frame_ms, .pre_exposure = request->pre_exposure, .reset = request->reset};
+  sr::FrameDx12 frame;
+  if (!api::Describe(shape, fields, &frame, true)) return result;
+  api::ValidateOriginalGuides(fields, &frame);
+  ComPtr<ID3D12GraphicsCommandList> list;
+  list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(request->commands)));
+  if (!list) return result;
+  frame.command_list = list.Get();
+  frame.reset = request->reset;
+  activity::ObserveOriginal12(frame, receipt);
   return result;
 }
 
@@ -197,8 +296,13 @@ int32_t Upscale(void* context, const Dispatch* request) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   ++legacy_trace.dispatches;
 #endif
-  if (!call.ready || !request || ticket.source != Source::FSR_30_FG
-      || ticket.context != reinterpret_cast<uintptr_t>(context)) return original(context, request);
+  if (!call.ready || !request || !context) return original(context, request);
+  if (!ticket) return ForwardUpscale(context, request, call.slot.generation, original);
+  if (ticket.source != Source::FSR_30_FG || ticket.context != reinterpret_cast<uintptr_t>(context)) {
+    const auto result = original(context, request);
+    ObserveAcceptedUpscale(context, request, call.slot.generation, result);
+    return result;
+  }
   ComPtr<ID3D12GraphicsCommandList> list;
   list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(request->commands)));
   Frame frame;

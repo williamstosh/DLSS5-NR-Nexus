@@ -254,12 +254,18 @@ def fixed_inputs(cfg):
     """Hold verified read locks on staged inputs without duplicating large runtime files."""
     if cfg.get("preview_proxy_input"):
         raise ValueError("A read-only preview cannot launch a game")
+    with fixed_hashes(cfg["carrier"]["hashes"]):
+        yield
+
+
+@contextmanager
+def fixed_hashes(hashes):
     with ExitStack() as stack:
-        for path, digest in cfg["carrier"]["hashes"].items():
+        for path, digest in hashes.items():
             handle, _ = _open_reader(path)
             stack.callback(_kernel.CloseHandle, handle)
             if _stream(handle)[0] != digest:
-                raise ValueError("Carrier input changed before protected launch: " + path)
+                raise ValueError("Fixed input changed before protected launch: " + path)
         yield
 
 
@@ -469,12 +475,17 @@ class Carrier:
             source_paths = [host if Path(path) == alias else path for path in source_paths]
         game = mapped_images(source_paths, [frontend, Path(policy["source_host"]), *runtime],
                              [], hashes, {policy["addon"].casefold(), "nexus-temporal.dll"})
-        try:
-            paths = desktop.modules(identity)
-        except (OSError, RuntimeError):
-            if times()[1]:
-                return False
-            raise
+        for attempt in range(2):
+            try:
+                paths = desktop.modules(identity)
+                break
+            except (OSError, RuntimeError) as error:
+                if times()[1]:
+                    return False
+                # A DLL can unload between listing modules and resolving its
+                # path. Retry the whole snapshot once on the same live child.
+                if attempt or getattr(error, "winerror", None) != 6:  # ERROR_INVALID_HANDLE
+                    raise
         child = mapped_images(paths,
                               [processor, processor.parent / "dxgi.dll", processor.parent / policy["addon"]],
                               [Path(name) for name in policy["optional"]], hashes,

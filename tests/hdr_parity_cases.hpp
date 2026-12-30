@@ -171,6 +171,38 @@ inline void Run(d3d12_test::Gpu* gpu) {
     const auto transported = render(hdr::Backend::HANS, (pq ? hdr::State::PRESERVED : hdr::State::NATIVE), pq ? 6u : 5u);
     if (pq) {
       Check(code(transported) >= 768 && code(transported) <= 770, "linear HDR handoff is encoded to PQ without tone expansion");
+      hdr::backend = static_cast<uint32_t>(hdr::Backend::OFF);
+      const auto observers = hdr::external::attached_outputs.load();
+      const auto transport = [&](DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE space, bool reserve) {
+        return hdr_output::MakeOutput(gpu->queue.Get(), addon::sr::Api::DX11, HWND_MESSAGE, format, space,
+                                      OutputPolicy::PQ_REQUIRED, nullptr, false, reserve);
+      };
+      Check(!transport(target.format, pqs, false) && !transport(DXGI_FORMAT_R8G8B8A8_UNORM, sdrs, false)
+                && !transport(sc, sdrs, false),
+            "matching PQ, SDR and an unconfirmed float source do not start FG conversion");
+      auto dormant = transport(DXGI_FORMAT_R8G8B8A8_UNORM, sdrs, true);
+      Check(dormant && hdr::external::attached_outputs.load() == observers,
+            "standby FP16 conversion does not observe effects on a directly compatible surface");
+      auto active = transport(sc, scs, false);
+      Check(active && active->Target().format == target.format && active->Target().color_space == pqs
+                && hdr::external::attached_outputs.load() == observers + 1,
+            "the private FG target can negotiate PQ with SDR enhancement switched off");
+      backend::HdrEdit edit;
+      Check(active->Record(frame, &edit) == S_OK && edit.reset && !edit.gui_identity,
+            "a real FP16 source records the required FG transport");
+      gpu->Transition(frame.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu->RecordTextureReadback(frame.output, readback);
+      gpu->Transition(frame.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      gpu->Submit();
+      active->Submitted(gpu->fence.Get(), gpu->serial);
+      active->Presented(S_OK);
+      const auto receipt = hdr::Snapshot();
+      Check(gpu->ReadTexture(readback) == transported && receipt.backend == 0 && receipt.shader_mode == 6
+                && receipt.input_format == static_cast<uint32_t>(sc)
+                && receipt.output_format == static_cast<uint32_t>(target.format) && receipt.accepted == 1,
+            "FP16 highlights survive the actual FG writer without an SDR conversion or model invocation");
+      active->RetireBuffers();
+      Check(hdr::external::attached_outputs.load() == observers, "the transport releases its effect observations");
     } else {
       Check(std::abs(XMConvertHalfToFloat(code(transported)) * 80.f - 1000.f) < 10.f, "PQ HDR handoff is decoded to FP16 without tone expansion");
     }

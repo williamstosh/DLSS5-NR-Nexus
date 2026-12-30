@@ -10,6 +10,8 @@
 #include <climits>
 #include <cstdint>
 #include <limits>
+#include <span>
+#include <cstddef>
 #include <utility>
 
 namespace renodx::addons::dlss5::temporal_backend::fg_ui_composition {
@@ -54,6 +56,15 @@ struct Rect {
 // The owning presenter selects the layer valid at the generated image's own
 // time. No UI is inferred from already-composited colors, and no UI callbacks
 // or frame identity are advanced here.
+// A diagnostic image is smaller than the physical output. The normal UI
+// compositor remains unscaled; the optional presentation-only mapping
+// selects its own pixel shader and the already-drawn UI rectangle.
+struct PreviewMapping {
+  float opacity = 1.f;
+  uint32_t encoding = 0;
+  std::array<float, 4> preserve{};
+};
+
 struct Frame {
   ID3D12GraphicsCommandList* commands = nullptr;
   ID3D12Resource* destination = nullptr;
@@ -64,6 +75,7 @@ struct Frame {
   Rect destination_rect;
   uint32_t layer_x = 0, layer_y = 0;
   BlendDomain domain = BlendDomain::STORED_VALUES;
+  const PreviewMapping* preview = nullptr;
 };
 
 // One of these belongs to each real presenter recording/slot, not to a global
@@ -147,11 +159,13 @@ class Compositor {
   ComPtr<ID3D12RootSignature> root_;
   ComPtr<ID3D12PipelineState> pipeline_;
   DXGI_FORMAT target_format_ = DXGI_FORMAT_UNKNOWN;
+  bool scaled_preview_ = false;
 
  public:
   // Compile/create once outside application render/queue locks. This object
   // owns no queue and neither submits work nor waits for the GPU.
-  Status Initialize(ID3D12Device* device, DXGI_FORMAT target_format) {
+  Status Initialize(ID3D12Device* device, DXGI_FORMAT target_format,
+                    std::span<const std::byte> preview_shader = {}) {
     if (device == nullptr || FormatFamily(target_format) == DXGI_FORMAT_UNKNOWN
         || FormatFamily(target_format) == target_format) {
       return {.result = Result::INVALID_INPUT, .hresult = E_INVALIDARG};
@@ -177,16 +191,18 @@ float4 PS(float4 position : SV_Position) : SV_Target {
     result = D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "VS", "vs_5_0",
                         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vertex, nullptr);
     if (FAILED(result)) return {.hresult = result};
-    result = D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "PS", "ps_5_0",
-                        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pixel, nullptr);
-    if (FAILED(result)) return {.hresult = result};
+    if (preview_shader.empty()) {
+      result = D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "PS", "ps_5_0",
+                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pixel, nullptr);
+      if (FAILED(result)) return {.hresult = result};
+    }
     const D3D12_DESCRIPTOR_RANGE range{.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1};
     const std::array parameters{
         D3D12_ROOT_PARAMETER{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                              .DescriptorTable = {1, &range},
                              .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL},
         D3D12_ROOT_PARAMETER{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                             .Constants = {.ShaderRegister = 0, .Num32BitValues = 4},
+                             .Constants = {.ShaderRegister = 0, .Num32BitValues = preview_shader.empty() ? 4u : 8u},
                              .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL}};
     const D3D12_ROOT_SIGNATURE_DESC description{.NumParameters = static_cast<UINT>(parameters.size()),
                                                 .pParameters = parameters.data()};
@@ -199,7 +215,8 @@ float4 PS(float4 position : SV_Position) : SV_Target {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
     pipeline.pRootSignature = root.Get();
     pipeline.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
-    pipeline.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+    pipeline.PS = preview_shader.empty() ? D3D12_SHADER_BYTECODE{pixel->GetBufferPointer(), pixel->GetBufferSize()}
+                                         : D3D12_SHADER_BYTECODE{preview_shader.data(), preview_shader.size()};
     pipeline.BlendState.RenderTarget[0] = {
         .BlendEnable = TRUE,
         .SrcBlend = D3D12_BLEND_ONE,
@@ -228,6 +245,7 @@ float4 PS(float4 position : SV_Position) : SV_Target {
     root_ = std::move(root);
     pipeline_ = std::move(state);
     target_format_ = target_format;
+    scaled_preview_ = !preview_shader.empty();
     return {.result = Result::READY, .hresult = S_OK};
   }
 
@@ -311,6 +329,8 @@ float4 PS(float4 position : SV_Position) : SV_Target {
     const auto source = frame.layer->GetDesc();
     const auto layer_format = (frame.layer_view_format != DXGI_FORMAT_UNKNOWN ? frame.layer_view_format : source.Format);
     const auto& rect = frame.destination_rect;
+    const bool scaled = frame.preview != nullptr;
+    if (scaled != scaled_preview_) return {.result = Result::INVALID_INPUT, .hresult = E_INVALIDARG, .rejection = Rejection::ARGUMENTS};
     const auto valid_view = [](DXGI_FORMAT resource, DXGI_FORMAT view) {
       return FormatFamily(view) != DXGI_FORMAT_UNKNOWN && FormatFamily(view) != view
              && (view == resource || resource == FormatFamily(view));
@@ -324,7 +344,7 @@ float4 PS(float4 position : SV_Position) : SV_Target {
         || (frame.domain != BlendDomain::LINEAR_SRGB && is_srgb(layer_format))
         || rect.width == 0 || rect.height == 0 || target.Width > LONG_MAX || target.Height > LONG_MAX
         || uint64_t{rect.x} + rect.width > target.Width || uint64_t{rect.y} + rect.height > target.Height
-        || uint64_t{frame.layer_x} + rect.width > source.Width || uint64_t{frame.layer_y} + rect.height > source.Height
+        || (!scaled && (uint64_t{frame.layer_x} + rect.width > source.Width || uint64_t{frame.layer_y} + rect.height > source.Height))
         || frame.layer_x > INT_MAX || frame.layer_y > INT_MAX) {
       return {.result = Result::INVALID_INPUT, .hresult = E_INVALIDARG, .rejection = Rejection::SURFACE_LAYOUT};
     }
@@ -359,7 +379,18 @@ float4 PS(float4 position : SV_Position) : SV_Target {
     frame.commands->SetGraphicsRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
     const std::array<int32_t, 4> origin{static_cast<int32_t>(rect.x), static_cast<int32_t>(rect.y),
                                         static_cast<int32_t>(frame.layer_x), static_cast<int32_t>(frame.layer_y)};
-    frame.commands->SetGraphicsRoot32BitConstants(1, static_cast<UINT>(origin.size()), origin.data(), 0);
+    if (scaled) {
+      struct Mapping {
+        float width, height, opacity;
+        uint32_t encoding;
+        std::array<float, 4> preserve;
+      } mapping{static_cast<float>(target.Width), static_cast<float>(target.Height),
+                frame.preview->opacity, frame.preview->encoding, frame.preview->preserve};
+      static_assert(sizeof(Mapping) == 8 * sizeof(uint32_t));
+      frame.commands->SetGraphicsRoot32BitConstants(1, 8, &mapping, 0);
+    } else {
+      frame.commands->SetGraphicsRoot32BitConstants(1, static_cast<UINT>(origin.size()), origin.data(), 0);
+    }
     const D3D12_VIEWPORT viewport{0.f, 0.f, static_cast<float>(target.Width), static_cast<float>(target.Height), 0.f, 1.f};
     const D3D12_RECT clip{static_cast<LONG>(rect.x), static_cast<LONG>(rect.y),
                           static_cast<LONG>(rect.x + rect.width), static_cast<LONG>(rect.y + rect.height)};

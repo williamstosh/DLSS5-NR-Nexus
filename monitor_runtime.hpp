@@ -90,6 +90,11 @@ struct MonitorCadence {
   std::optional<double> formatted_display_rate;
   std::array<std::optional<double>, 4> metric_values{};
   std::array<std::string, 4> metric_text{};
+  ui::instruments::Snapshot instrument_receipt;
+  output_framerate::OutputIdentity power_registration;
+  const reshade::api::device* power_device = nullptr;
+  uint64_t power_luid = 0;
+  bool power_requested = false;
   std::string text;
   ui::frame_metrics::Sample selected;
   uint64_t recorded_interval = 0;
@@ -530,6 +535,7 @@ inline void InvalidateMonitorDisplay(const std::optional<fg::xefg::StatusSnapsho
   }
   cached.execution = ui::Tr("Execution stage pending confirmation");
   cached.monitor = {.card = cached.card};
+  if (!sr::enabled.load(std::memory_order_relaxed)) cached.monitor.sr_state = ui::MonitorFeatureState::OFF;
   cached.summary = {};
   cached.summary.fg = "—";
   cached.complete = false;
@@ -579,6 +585,63 @@ inline ui::MonitorOutputRates ReadIndependentMonitorRates(const output_framerate
           .accepted_multiplier = cadence.accepted.Read(now), .independent_attached = true};
 }
 
+inline std::string SceneUsage(const scene_feed::Snapshot& snapshot, int64_t now, std::string* summary = nullptr) {
+  if (summary) summary->clear();
+  if (!snapshot.frame.output || now < snapshot.observed_ns || now - snapshot.observed_ns > kPresentGuideMaxAgeNs) return {};
+  // Only actual readers belong in the monitor. An earlier completed base
+  // can still be the most recent delivery when this frame begins.
+  constexpr std::array readers{"NR", "SR", "FG"};
+  std::string usage;
+  struct Pair {
+    scene_feed::Source motion, depth;
+    std::string readers;
+  };
+  std::array<Pair, readers.size()> pairs{};
+  size_t pair_count = 0;
+  for (size_t index = 0; index < readers.size(); ++index) {
+    const auto reader = static_cast<scene_feed::Consumer>(index);
+    const auto* receipt = SceneReaderReceipt(snapshot, reader, now);
+    if (!receipt) continue;
+    if (summary) {
+      auto existing = std::find_if(pairs.begin(), pairs.begin() + pair_count, [&](const Pair& pair) {
+        return pair.motion == receipt->motion && pair.depth == receipt->depth;
+      });
+      if (existing == pairs.begin() + pair_count) {
+        pairs[pair_count++] = {receipt->motion, receipt->depth, readers[index]};
+      } else {
+        existing->readers += "/";
+        existing->readers += readers[index];
+      }
+    }
+    if (!usage.empty()) usage += "\n";
+    usage += readers[index];
+    usage += "  ";
+    usage += ui::Tr("Motion");
+    usage += " ";
+    usage += SceneSourceLabel(receipt->motion);
+    usage += " · ";
+    usage += ui::Tr("Depth");
+    usage += " ";
+    usage += SceneSourceLabel(receipt->depth);
+  }
+  if (snapshot.plan.availability == scene_feed::Availability::LOST) {
+    if (!usage.empty()) usage += "\n";
+    usage += ui::Tr("Input lost");
+    if (summary) *summary = ui::Tr("Input lost");
+  } else if (usage.empty() && snapshot.plan.availability == scene_feed::Availability::INSUFFICIENT) {
+    if (summary) *summary = ui::Tr("Waiting for evidence");
+    return ui::Tr("Waiting for evidence");
+  }
+  if (summary) {
+    for (size_t index = 0; index < pair_count; ++index) {
+      if (!summary->empty()) *summary += " · ";
+      *summary += pairs[index].readers + ": " + SceneSourceLabel(pairs[index].motion)
+          + "/" + SceneSourceLabel(pairs[index].depth);
+    }
+  }
+  return usage;
+}
+
 inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     const std::optional<fg::xefg::StatusSnapshot>* observed_xefg = nullptr, bool include_chain = true) {
   auto& cached = monitor_snapshot;
@@ -599,6 +662,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       ? cadence.output : output_framerate::OutputIdentity{});
   auto output_rate = output_framerate::Read(matched_output, now);
   const auto& output = output_rate.output;
+  auto scene_output = output;
   const bool adaptive_sizing = nr_adaptive_enabled.load();
   std::array<uint64_t, 3> adaptive_sources{};
   if (adaptive_sizing && output) {
@@ -622,7 +686,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   output_framerate::OutputIdentity headline_output;
   uint64_t headline_generation = 0;
   const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
-  const bool dlaa_requested = need_monitor && EffectiveNativeDlaaEnabled();
+  const bool sr_requested = need_monitor && sr::enabled.load(std::memory_order_relaxed);
   const auto vfg_confirmed = [&] {
     const auto& vfg = cadence.vfg;
     return vfg.multiplier > 0 && vfg.observed_ns > 0 && now >= vfg.observed_ns
@@ -638,7 +702,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && owner->get_back_buffer_count() != 0) {
       const auto observation = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
           reinterpret_cast<VkImage>(owner->get_current_back_buffer().handle));
-      if (observation.independent_attached && (observation.mfg ? vk::VulkanFgRequested() : EstimatedIndependentFgEnabled())) {
+      scene_output = observation.output_identity;
+      if (observation.independent_attached && (observation.mfg ? vk::VulkanFgRequested() : vk::VulkanFsrRequested())) {
         output_rates = {.submitted = observation.submitted_fps, .accepted_multiplier = observation.accepted_multiplier,
                         .independent_attached = true};
         fsr_pacing = !observation.mfg && observation.generated_submitted && fsr_applied(observation.ffx_pacing);
@@ -657,7 +722,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       output_rates.accepted_output_owner = observation.accepted_output_owner;
       output_rates.accepted_output_fps = observation.accepted_output_fps;
       headline_output = observation.accepted_output_identity;
-      if (dlaa_requested) vulkan_dlaa = observation.dlaa;
+      if (sr_requested) vulkan_dlaa = observation.dlaa;
     } else if (independent_registration) {
       {
         RuntimeTryLock lock(runtime_mutex);
@@ -854,7 +919,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     pacing_owner = cadence.pacing.owner;
   }
   presentmon::client::Reading external;
-  if (need_monitor && (monitor_requested.load(std::memory_order_relaxed) || hud_overlay_open.load(std::memory_order_relaxed)) && owner != nullptr
+  if (need_monitor && (monitor_requested.load(std::memory_order_relaxed) || MenuOpen()) && owner != nullptr
       && cadence.owner == owner && cadence.epoch == epoch) {
     const auto hwnd = reinterpret_cast<uintptr_t>(owner->get_hwnd());
     // App proxy addresses and Vulkan handles do not identify the native DXGI writer.
@@ -866,10 +931,32 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       cadence.native_address = output_framerate::NativeSwapchain(cadence.output_registration, true);
     }
     const auto native_chain = output_rates.independent_attached ? 0 : cadence.native_address;
+    // The monitor owner is the actual native presentation/processing
+    // device (including the separately registered Carrier). Query identity
+    // only when a power subscriber or its owner changes.
+    const bool board_power = MonitorBoardDemand();
+    if (board_power) {
+      const auto* device = owner->get_device();
+      if (!cadence.power_requested || cadence.power_device != device
+          || cadence.power_registration != cadence.output_registration) {
+        cadence.power_device = device;
+        cadence.power_registration = cadence.output_registration;
+        LUID luid{};
+        cadence.power_luid = 0;
+        if (device && device->get_property(reshade::api::device_properties::adapter_luid, &luid)) {
+          cadence.power_luid = (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) | luid.LowPart;
+        }
+      }
+    }
+    cadence.power_requested = board_power;
     external = presentmon::client::Observe({.chain = native_chain, .hwnd = hwnd, .epoch = epoch,
-                                            .detailed = true, .carrier = carrier});
+        .detailed = true, .carrier = carrier, .adapter_luid = board_power ? cadence.power_luid : 0,
+        .board_power = board_power});
   }
   const auto& measured = external.metrics;
+  if (need_monitor && MonitorInstrumentDemand()) {
+    cadence.instrument_receipt.Update(measured, external.board_power);
+  }
   // Native Streamline may acknowledge the recording but omit its exact SDK
   // display group. The same output's actual display receipt can confirm that
   // recorded model/count, without upgrading a requested or submitted count.
@@ -1038,8 +1125,39 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       cached.card.frame_gen_multiplier = cached.monitor.card.frame_gen_multiplier = 0;
     }
     cached.monitor.output_rates = output_rates;
+    if (need_monitor && MonitorInstrumentDemand()) {
+      cached.monitor.instruments.CopyDisplayFrom(cadence.instrument_receipt);
+    }
     cached.streamline = streamline;
     cached.monitor.fg_pacing_owner = pacing_owner;
+  };
+  // Use the same selected-output observations as the numeric heading.
+  // A valid dynamic base-only group is not a failure or a synthetic active group.
+  const auto fg_feature = [&](const std::optional<temporal_backend::WindowResult>& independent_fg) {
+    using State = ui::MonitorFeatureState;
+    using Result = temporal_backend::WindowResult;
+    if (displayed_multiplier && *displayed_multiplier > 1u) return State::ACTIVE;
+    if (carrier.output_pid) return State::PENDING;
+    const bool independent = output_rates.independent_attached;
+    const bool native_off = !independent && (output_rate.fg_off || output_rate.native_mode == 0u);
+    if (native_off || independent_fg == Result::DISABLED || (streamline && streamline->disabled)) {
+      return State::OFF;
+    }
+    if ((displayed_multiplier && *displayed_multiplier == 1u) || output_rates.xefg_base_only
+        || (streamline && streamline->delivered == 1u) || independent_fg == Result::MEDIA_BASE_ONLY) {
+      return State::PENDING;
+    }
+    if (output_rates.vfg_applied_multiplier.value_or(0u) > 1u
+        || output_rates.xefg_applied_multiplier.value_or(0u) > 1u
+        || (streamline && streamline->delivered > 1u
+            && (!streamline->submitted || streamline->submitted == streamline->delivered))
+        || (independent ? output_rates.accepted_multiplier : output_rate.observed_multiplier) > 1.) {
+      return State::ACTIVE;
+    }
+    if (independent_fg == Result::FAILED) return State::FAILED;
+    if (independent_fg == Result::INVALID_INPUT || independent_fg == Result::HDR_FORMAT_UNSUPPORTED
+        || independent_fg == Result::HOST_GUI_FAILED) return State::WARNING;
+    return confirmed_algorithm ? State::ACTIVE : State::PENDING;
   };
   const auto summarize_fg = [&](ui::StatusSummaryFields* summary,
                                 const std::optional<temporal_backend::WindowResult>& independent_fg) {
@@ -1142,6 +1260,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       summarize_fg(&cached.summary, std::nullopt);
       cached.monitor.summary.fg = cached.summary.fg;
       cached.monitor.summary.fg_tip = cached.summary.fg_tip;
+      cached.monitor.fg_state = fg_feature(std::nullopt);
+      cached.monitor.instruments.fg_off = cached.monitor.fg_state == ui::MonitorFeatureState::OFF;
     }
     return cached;
   }
@@ -1175,6 +1295,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       summarize_fg(&cached.summary, std::nullopt);
       cached.monitor.summary.fg = cached.summary.fg;
       cached.monitor.summary.fg_tip = cached.summary.fg_tip;
+      cached.monitor.fg_state = fg_feature(std::nullopt);
+      cached.monitor.instruments.fg_off = cached.monitor.fg_state == ui::MonitorFeatureState::OFF;
     }
     if (edit_reuse_changed) {
       cached.monitor.current_conclusion.clear();
@@ -1195,8 +1317,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   const auto session_inputs = CollectCardInputs(ComputeNrVerdict(CollectFunnelInputs(xefg)), now, xefg);
   const auto health_mask = health_active_mask.load();
-  const auto plan = RequestedStagePlan();
-  const auto queried = need_monitor ? QueryConfigurationCapability() : capability::Result{};
+  auto plan = RequestedStagePlan();
   auto timings = std::array{gpu_timers::stage_stats[0], gpu_timers::stage_stats[1], gpu_timers::stage_stats[2]};
   auto proofs = std::array{gpu_timers::execution_stats[0], gpu_timers::execution_stats[1], gpu_timers::execution_stats[2]};
   std::array<gpu_timers::Stats, 3> completions;
@@ -1206,6 +1327,23 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   gpu_comparison::Identity current_identity;
   if (gpu_timers::comparison_settings != nullptr) gpu_timers::comparison_settings(&current_identity);
+  // Lite may run at either stage. Only a completion scoped to the selected
+  // output and current settings can move the monitor to the fallback stage.
+  const bool lite = LiteAutomatic();
+  const auto candidate = lite ? stage_plan::LitePresent(plan) : plan;
+  const auto latest = [&](stage_plan::Stage stage) {
+    const auto group = (stage == stage_plan::Stage::PRESENT ? candidate : plan).At(stage);
+    const auto index = static_cast<size_t>(stage);
+    uint64_t sequence = 0;
+    for (const auto* sample : {&proofs[index], &timings[index], &completions[index]}) {
+      if (CurrentSelectedMonitorSample(*sample, group, output, now, current_identity)) {
+        sequence = std::max(sequence, sample->sequence);
+      }
+    }
+    return sequence;
+  };
+  if (lite && stage_plan::UsesLitePresent(candidate) && !stage_plan::UsesLitePresent(plan)
+      && latest(stage_plan::Stage::PRESENT) > latest(stage_plan::Stage::RENDER)) plan = candidate;
   const bool vulkan_nr_owner = (need_monitor && owner != nullptr && cadence.owner == owner
       && cadence.epoch == epoch && stage_source_api.load() == capability::Api::VULKAN
       && owner->get_device() == vk::game_api_device.load());
@@ -1216,7 +1354,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     const auto& identity = sample.identity;
     const auto& facts = vk::configuration_facts;
     const auto stage = facts.group.stage;
-    const auto group = plan.At(stage);
+    const auto group = (lite && stage == stage_plan::Stage::PRESENT ? candidate : plan).At(stage);
     const bool current = FreshGpuSample(sample, now) && group.count == 1 && group.begin == sample.passes[0].id
         && facts.recorded_passes == 1
         && identity.source_generation == facts.source_generation && facts.source_generation != 0
@@ -1225,6 +1363,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         && identity.settings_hash == current_identity.settings_hash && identity.resolution_hash == current_identity.resolution_hash
         && identity.route == current_identity.route && identity.fg == current_identity.fg;
     if (current) {
+      if (lite && stage == stage_plan::Stage::PRESENT) plan = candidate;
       vulkan_sample_stage = stage;
       const auto index = static_cast<size_t>(stage);
       proofs[index] = sample;
@@ -1441,38 +1580,42 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   summary.resolution_tip = ui::Tr("No current completed sample");
   ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates, .fg_pacing_owner = pacing_owner};
   monitor.summary = summary;
-  if (dlaa_requested) {
-    const auto selected = std::ranges::find_if(present_streams, [&](const auto& entry) {
-      return output && entry.second.application_output == output;
-    });
-    const char* status = "No DLAA color input on this output";
-    if (vulkan_dlaa.has_value()) {
-      const auto& dlaa = *vulkan_dlaa;
-      const std::string_view reason = (dlaa.status.reason != nullptr ? dlaa.status.reason : "");
-      if (dlaa.accepted_ns > 0 && now >= dlaa.accepted_ns && now - dlaa.accepted_ns <= ui::RecentHealthWindow::kStaleNs) {
-        status = (dlaa.experimental_jitter ? "Active (experimental)" : "Active");
-      } else if (reason == "vulkan_dlaa_device_restart_required" || reason == "vulkan_dlaa_requires_device_restart") {
-        status = "Restart the game.";
-      } else if (reason == "official_vulkan_sr_unavailable") {
-        status = "Official DLSS Super Resolution runtime unavailable";
-      } else if (reason == "current_guides_not_ready") {
-        status = "Waiting for motion and depth";
-      } else if (dlaa.status.result == native_dlaa::ResultVk::BUSY || dlaa.status.result == native_dlaa::ResultVk::READY) {
-        status = "Pending confirmation";
-      }
-    } else if (selected != present_streams.end()) {
-      const auto& dlaa = selected->second.dlaa;
-      if (dlaa.accepted && now >= dlaa.accepted_ns && now - dlaa.accepted_ns <= ui::RecentHealthWindow::kStaleNs) {
-        status = (dlaa.experimental_jitter ? "Active (experimental)" : "Active");
-      } else if (dlaa.status.reason != nullptr && std::string_view(dlaa.status.reason) == "official_sr_unavailable") {
-        status = "Official DLSS Super Resolution runtime unavailable";
-      } else if (dlaa.status.reason != nullptr && std::string_view(dlaa.status.reason) == "current_guides_not_ready") {
-        status = "Waiting for motion and depth";
-      } else if (dlaa.status.result == native_dlaa::Result::BUSY || dlaa.status.result == native_dlaa::Result::READY) {
-        status = "Pending confirmation";
+  monitor.fg_state = fg_feature(independent_fg);
+  if (need_monitor && MonitorInstrumentDemand()) {
+    monitor.instruments.CopyDisplayFrom(cadence.instrument_receipt);
+  }
+  monitor.instruments.fg_off = monitor.fg_state == ui::MonitorFeatureState::OFF;
+  if (gpu_total.valid) {
+    monitor.instruments.Set(ui::instruments::Id::NR_GPU, gpu_total.milliseconds);
+    monitor.instruments.nr_reference = gpu_total.reference;
+  }
+  if (!sr::enabled.load(std::memory_order_relaxed)) monitor.sr_state = ui::MonitorFeatureState::OFF;
+  if (need_monitor && scene_output) {
+    const auto scene = scene_feed::Read(scene_output);
+    monitor.scene = SceneUsage(scene, now, &monitor.scene_summary);
+    if (sr_requested && !bridge::IsCarrierProcess()) {
+      const auto sr_output = DescribeSrOutput(scene, now, vulkan_dlaa ? nullptr : SrOutputStream(scene_output),
+          vulkan_dlaa ? &*vulkan_dlaa : nullptr);
+      monitor.super_resolution = sr_output.FormatLine();
+      monitor.sr_state = sr_output.feature_state;
+    }
+  }
+  if (sr_requested && bridge::IsCarrierProcess()) {
+    const auto present = sr::video::SnapshotPresentSr();
+    if (!video::CarrierSrRequested()) {
+      monitor.super_resolution = ui::Tr("VSR uses this output.");
+    } else if (const auto size = video::ConfirmedCarrierSize(present); size.Valid()) {
+      monitor.super_resolution = SrOutputStatus{size.NativeSize() ? "Present DLAA" : "Present SR", nullptr, size}.FormatLine();
+      monitor.sr_state = ui::MonitorFeatureState::ACTIVE;
+    } else {
+      monitor.super_resolution = ui::Tr(present.state == sr::video::State::FAILED ? "DLSS SR could not process this frame."
+                                                                                : "Waiting for first valid frame");
+      if (present.state == sr::video::State::FAILED) {
+        monitor.sr_state = ui::MonitorFeatureState::FAILED;
+      } else if (present.state == sr::video::State::UNAVAILABLE || present.state == sr::video::State::UNSUPPORTED) {
+        monitor.sr_state = ui::MonitorFeatureState::WARNING;
       }
     }
-    monitor.dlaa = ui::Tr(status);
   }
   if (need_monitor) {
     if (edit_reuse_enabled.load()) {
@@ -1593,6 +1736,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       monitor.gpu_scope += std::string("\n") + monitor.gpu_notice;
     }
+    const auto queried = stage_plan::UsesLitePresent(plan)
+        ? QueryConfigurationCapability(LitePresentSettings(presets::Json::object())) : QueryConfigurationCapability();
     monitor.current_limit = queried.CanSubmit() ? ""
         : ui::Tr(queried.configuration.reason == capability::Reason::PLAN_REJECTED
             ? stage_plan::ReasonText(queried.plan_reason) : capability::ReasonText(queried.configuration.reason));
@@ -1726,6 +1871,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
           }
           row.gpu_cost = cost;
           row.gpu_state = ui::MonitorGpuState::CURRENT;
+          monitor.instruments.Set(static_cast<ui::instruments::Id>(static_cast<unsigned>(ui::instruments::Id::PASS1) + pass),
+              sample.total_us/1000.);
         }
       }
     }
@@ -1768,6 +1915,22 @@ inline ui::StatusCard CurrentOutputCard(reshade::api::effect_runtime* runtime,
   }
   UpdateMonitorCadence(runtime);
   return RefreshMonitorSnapshot(monitor_requested.load(), &xefg, !ui_runtime_monitor_state.minimal).card;
+}
+
+// The existing status cache also supplies the detail of the shared
+// keyboard/controller operation toast. Never label a request as delivered.
+inline std::string ReadOperationFeedback(reshade::api::effect_runtime* runtime,bool frame_generation) {
+  const auto xefg=runtime&&runtime==monitor_runtime.load()?ReadSelectedXefgStatus(runtime):std::nullopt;
+  if(!frame_generation){
+    char text[256]{};
+    ui::FormatCardTitle(text,sizeof(text),CurrentOutputCard(runtime,xefg));
+    return text;
+  }
+  if(!runtime||runtime!=monitor_runtime.load())return ui::Tr("Pending confirmation");
+  UpdateMonitorCadence(runtime);
+  const auto& result=RefreshMonitorSnapshot(monitor_requested.load(),&xefg,false);
+  if(result.summary.fg.empty()||result.summary.fg=="—")return ui::Tr("Pending confirmation");
+  return result.summary.fg;
 }
 
 inline void SaveMonitorVisibility() {
@@ -1827,6 +1990,9 @@ inline void RestoreMonitorModeDefaults() {
   state.minimal = true;
   state.detailed = false;
   state.trends = false;
+  state.custom=false;
+  ui_monitor_layout_session.restore_custom=false;
+  monitor_layout_runtime::PersistSelection();
   state.background_opacity = ui::kDefaultMinimalBackgroundOpacity;
   state.fit_content = state.auto_fit;
   ui_monitor_geometry_dirty = true;
@@ -1881,7 +2047,15 @@ inline MonitorRenderProbe monitor_render_probe;
 #endif
 
 inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool menu) {
-  if (shutting_down.load() || !monitor_requested.load()) return;
+  if (!menu && !MenuOpen()) {
+    ui_monitor_edit_requested = false;
+  }
+  auto& layout_session=ui_monitor_layout_session;
+  const bool editor_visible=MonitorLayoutVisible(menu);
+  if(editor_visible&&!layout_session.position_preview)return;
+  const bool layout_preview=editor_visible&&layout_session.position_preview;
+  if (shutting_down.load() || (!monitor_requested.load()&&!layout_preview)) return;
+  auto& draw_state=layout_preview?layout_session.draft_state:ui_runtime_monitor_state;
   const auto* owner = monitor_runtime.load();
   if (runtime != nullptr && owner != nullptr && runtime != owner) return;
   const auto epoch = monitor_observation_epoch.load();
@@ -1916,16 +2090,16 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   const auto prep_begin = read_probe_clock();
 #endif
   RefreshUiLanguage();
-  const bool record_history = ui_runtime_monitor_state.trends;
+  const bool record_history = draw_state.trends&&!draw_state.custom&&!layout_preview;
   PrepareMonitorHistory(record_history);
   UpdateMonitorCadence(runtime);
-  const bool interactive = menu || hud_overlay_open.load();
+  const bool interactive = layout_preview || (ui_monitor_edit_requested && (menu || MenuOpen()));
   if (!interactive && runtime != nullptr) {
     const auto window = static_cast<HWND>(runtime->get_hwnd());
     // A hidden swapchain's last image can be stretched when its window first appears.
     if (IsWindow(window) && !IsWindowVisible(window)) {
       // Keep the monitor state warm without drawing.
-      RefreshMonitorSnapshot(true, nullptr, !ui_runtime_monitor_state.minimal);
+      RefreshMonitorSnapshot(true, nullptr, !draw_state.minimal&&!draw_state.custom);
       if (++ui_monitor_hidden_requests == 1) {
         const auto extent = ImGui::GetIO().DisplaySize;
         std::ostringstream message;
@@ -1935,40 +2109,63 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
       return;
     }
   }
-  const auto& snapshot = RefreshMonitorSnapshot(true, nullptr, interactive || !ui_runtime_monitor_state.minimal);
+  const auto& snapshot = RefreshMonitorSnapshot(true, nullptr, interactive || (!draw_state.minimal&&!draw_state.custom));
   ui_monitor_drawn_frame = ImGui::GetFrameCount();
   ui::SetTheme(ui_theme_choice.load());
-  ui_runtime_monitor_state.open = true;
+  draw_state.open = true;
+  const bool previous_custom=draw_state.custom;
   monitor_snapshot.monitor.history = (record_history ? &monitor_history.values : nullptr);
   monitor_snapshot.monitor.now_ns = SteadyNowNs();
-  const auto binding = monitor_hotkey.load();
-  monitor_snapshot.monitor.hotkey = (MonitorKeyConflict(binding) ? "" : VirtualKeyName(binding));
-  const auto mode_binding = monitor_mode_key.load();
-  monitor_snapshot.monitor.mode_hotkey = (MonitorModeKeyConflict(mode_binding) ? "" : VirtualKeyName(mode_binding));
+  // Only layout editing draws a title, so the passive path need not resolve
+  // user bindings through Win32 on every displayed frame.
+  if (interactive) {
+    const auto binding = monitor_hotkey.load();
+    monitor_snapshot.monitor.hotkey = (MonitorKeyConflict(binding) ? "" : VirtualKeyName(binding));
+    const auto mode_binding = monitor_mode_key.load();
+    monitor_snapshot.monitor.mode_hotkey = (MonitorModeKeyConflict(mode_binding) ? "" : VirtualKeyName(mode_binding));
+  } else {
+    monitor_snapshot.monitor.hotkey.clear();
+    monitor_snapshot.monitor.mode_hotkey.clear();
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
-  if (!probe_no_draw && interactive && !ui_monitor_was_interactive) ImGui::SetNextWindowFocus();
+  if (!probe_no_draw && interactive && !ui_monitor_was_interactive && !ui::controller::gamepad_mode) ImGui::SetNextWindowFocus();
   ui_monitor_was_interactive = interactive && !probe_no_draw;
   const auto draw_begin = read_probe_clock();
   ui::MonitorActions actions;
   if (!probe_no_draw) {
-    actions = ui::DrawRuntimeMonitor(snapshot.monitor, &ui_runtime_monitor_state, nullptr, interactive, true);
+    actions = ui::DrawRuntimeMonitor(snapshot.monitor, &draw_state, nullptr, interactive, true);
   }
   const auto draw_end = read_probe_clock();
 #else
-  if (interactive && !ui_monitor_was_interactive) ImGui::SetNextWindowFocus();
+  if (interactive && !ui_monitor_was_interactive && !ui::controller::gamepad_mode) ImGui::SetNextWindowFocus();
   ui_monitor_was_interactive = interactive;
-  const auto actions = ui::DrawRuntimeMonitor(snapshot.monitor, &ui_runtime_monitor_state, nullptr, interactive, true);
+  const auto actions = ui::DrawRuntimeMonitor(snapshot.monitor, &draw_state, nullptr, interactive, true);
 #endif
   if (ui_monitor_hidden_requests != 0) {
     const auto extent = ImGui::GetIO().DisplaySize;
-    const auto size = ui_runtime_monitor_state.geometry.size;
+    const auto size = draw_state.geometry.size;
     std::ostringstream message;
     message << "monitor drawn after hidden requests=" << std::exchange(ui_monitor_hidden_requests, 0)
             << ", viewport=" << extent.x << 'x' << extent.y << ", card=" << size.x << 'x' << size.y
             << ", interactive=" << interactive;
     Log(reshade::log::level::debug, message.str());
   }
-  if (actions.open_diagnostics) ui_open_diagnostics = true;
+  if (actions.open_diagnostics) {
+    ui_open_diagnostics = true;
+    ui_monitor_edit_requested = false;
+  }
+  if(actions.open_layout_editor) {
+    ui_menu_page=static_cast<int>(ui::menu_navigation::Page::GENERAL);
+    monitor_layout_runtime::StartEditor(nullptr);
+  }
+  if(layout_preview){
+    layout_session.geometry_changed|=actions.settings_changed||(actions.geometry_changed&&ImGui::IsMouseDown(ImGuiMouseButton_Left));
+    if(!draw_state.open){layout_session.position_preview=false;ui_monitor_edit_requested=false;}
+  }else{
+  if(previous_custom!=draw_state.custom) {
+    layout_session.restore_custom=false;
+    monitor_layout_runtime::PersistSelection();
+  }
   if (!ui_runtime_monitor_state.open) {
     std::unique_lock visibility_lock(monitor_visibility_mutex);
     monitor_requested = false;
@@ -1984,6 +2181,7 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
       || ui_monitor_saved_detailed != ui_runtime_monitor_state.detailed
       || ui_monitor_saved_minimal != ui_runtime_monitor_state.minimal;
   SaveMonitorSettings();
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (probe_active) {
     const auto prep_end = read_probe_clock();

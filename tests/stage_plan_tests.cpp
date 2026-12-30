@@ -578,6 +578,61 @@ int main() {
     check(capability::Query(capability_input).CanSubmit(), "legacy same-size three/four-pass Present remains eligible");
   }
 
+  context = "single-layer Lite base ownership";
+  {
+    const auto before = planner::Build({.hook_point = 1});
+    const auto fallback = planner::LitePresent(before);
+    const capability::EffectiveResolution requested{.follow_input = false, .scale = .75f};
+    const auto render = planner::StageResolution(before, requested);
+    const auto present = planner::StageResolution(fallback, requested);
+    check(before.At(Stage::RENDER).count == 1 && before.At(Stage::PRESENT).count == 0
+              && fallback.requested[0] == Stage::RENDER && fallback.At(Stage::PRESENT).count == 1
+              && fallback.At(Stage::RENDER).count == 0 && planner::UsesLitePresent(fallback),
+          "Lite keeps the requested hook and resolves exactly one execution stage");
+    check(capability::ResolveWorkingSize(render, {2560, 1440, 1280, 720}) == capability::Size{1920, 1080}
+              && capability::ResolveWorkingSize(present, {3840, 2160, 2560, 1440}) == capability::Size{1920, 1080},
+          "the stage's own raster supplies 75% Render or 50% Present, independent of game SR");
+    const auto rr = planner::Build({.hook_point = 1}, {.ray_reconstruction = true});
+    check(rr.At(Stage::UPSCALED).count == 1 && planner::LitePresent(rr).At(Stage::PRESENT).count == 1,
+          "manual RR fallback stays After, automatic Lite uses Present");
+    for (const auto options : {planner::Configuration{.hook_point = 0}, planner::Configuration{.hook_point = 2},
+                               planner::Configuration{.pass_count = 2, .hook_point = 1, .stages = {2}}}) {
+      const auto manual = planner::Build(options);
+      const auto candidate = planner::LitePresent(manual);
+      check(!planner::UsesLitePresent(candidate) && manual.effective == candidate.effective
+                && planner::StageResolution(candidate, requested).scale == .75f,
+            "manual After, Present and multi-pass positions retain their original scale");
+    }
+    planner::LiteTurn owner, other;
+    owner.Advance(5, 6, 100, false);
+    other.Advance(7, 6, 101, false);
+    check(owner.Take(5, 6, 100) && !owner.Take(5, 6, 100), "first complete Present can fall back once");
+    owner.Delivered(0);
+    owner.Advance(5, 6, 102, false);
+    other.Advance(7, 6, 103, false);
+    check(!owner.Take(5, 6, 102) && other.Take(7, 6, 103) && !other.Take(7, 6, 103),
+          "a delivered Render blocks a second writer only on the affected output");
+    owner.Advance(5, 6, 104, false);
+    check(!owner.Take(5, 6, 102) && !owner.Take(5, 7, 104) && !owner.Take(7, 6, 104) && owner.Take(5, 6, 104),
+          "a new base without Render allows one exact fallback");
+    owner.Advance(5, 6, 104, false);
+    check(!owner.Take(5, 6, 104), "revisiting a deferred color turn cannot grant another pass");
+    owner.Advance(5, 6, 105, false);
+    owner.Delivered(105);
+    check(!owner.Take(5, 6, 105), "a late Render excludes an already scheduled fallback");
+    owner.Advance(5, 6, 106, false);
+    check(owner.Take(5, 6, 106), "a late delivery does not claim the following frame");
+    planner::LiteExecution recording;
+    check(!recording.Pending(0) && recording.Pending(11) && !recording.Pending(11)
+              && recording.Pending(17) && !recording.Pending(17),
+          "only an execution or replay carries the edit, once per execution");
+    owner.Advance(5, 7, 107, false);
+    owner.Advance(5, 7, 107, true);
+    check(!owner.Take(5, 7, 107), "a late execution excludes this interval");
+    owner.Advance(5, 7, 108, false);
+    check(owner.Take(5, 7, 108), "the next interval can fall back");
+  }
+
   context = "mixed source terminal accounting";
   namespace nr = renodx::addons::dlss5;
   const auto declines = [](nr::NrDeclineReason reason) {

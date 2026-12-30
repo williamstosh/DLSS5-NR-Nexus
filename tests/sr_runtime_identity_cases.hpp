@@ -59,22 +59,18 @@ inline std::vector<uint8_t> VersionResource(std::wstring_view product, uint16_t 
 inline void Run(void (*check)(bool, std::string_view)) {
   using enum sr::RuntimeEvidence;
   const std::filesystem::path root = L"X:\\Game";
+  const auto assets = root / L"NR-Nexus";
+  const auto plugins = assets / L"streamline";
   const sr::RuntimePaths paths(root, [&](const auto& candidate) {
-    return candidate == root / L"NR-Nexus" / L"nvngx_dlss.dll";
+    return candidate == assets || candidate == plugins;
   });
   const auto preferred = paths.Info();
-  check(preferred.Length == 2 && preferred.Path[0] == root / L"NR-Nexus" && preferred.Path[1] == root,
-        "owned Init prefers the private SR folder and retains the original search path");
-  const sr::RuntimePaths video_paths(root, [&](const auto& candidate) {
-    return candidate == root / L"NR-Nexus" / L"nvngx_vsr.dll";
-  });
-  check(video_paths.Info().Length == 2 && video_paths.Info().Path[0] == root / L"NR-Nexus"
-            && video_paths.Info().Path[1] == root, "a VSR-only install retains the same NGX search order");
-  const sr::RuntimePaths hdr_paths(root, [&](const auto& candidate) {
-    return candidate == root / L"NR-Nexus" / L"nvngx_truehdr.dll";
-  });
-  check(hdr_paths.Info().Length == 2 && hdr_paths.Info().Path[0] == root / L"NR-Nexus"
-            && hdr_paths.Info().Path[1] == root, "TrueHDR can be installed independently of DLSS and VSR");
+  check(preferred.Length == 3 && preferred.Path[0] == assets && preferred.Path[1] == plugins
+            && preferred.Path[2] == root,
+        "owned NGX Init searches both package folders before the original path even when FG starts later");
+  const sr::RuntimePaths partial(root, [&](const auto& candidate) { return candidate == assets; });
+  check(partial.Info().Length == 2 && partial.Info().Path[0] == assets && partial.Info().Path[1] == root,
+        "an NR, SR, VSR or TrueHDR installation does not depend on another feature's DLL");
   const sr::RuntimePaths missing(root.wstring(), [](const auto&) { return false; });
   check(missing.Info().Length == 1 && missing.Info().Path[0] == root,
         "missing package leaves the original directory first");

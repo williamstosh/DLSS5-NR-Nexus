@@ -101,8 +101,9 @@ function Assert-BridgeFullscreenRules($Hdr, [string]$SourceDirectory) {
         'bridge-hdr-metadata/5' { 'bridge-fullscreen/2' }
         default { 'bridge-fullscreen/1' }
     }
+    $vkRules = if ($d3dRule -ceq 'bridge-fullscreen/3') { 'bridge-vulkan-fullscreen/1', 'bridge-vulkan-fullscreen/2' } else { 'bridge-vulkan-fullscreen/1' }
     if ($Hdr.metadataRule -cne 'bridge-hdr-metadata/2' -or $Hdr.fullscreen.rule -cne $d3dRule -or
-        $vk.rule -cne 'bridge-vulkan-fullscreen/1' -or $vk.swapchain.file -cne 'source/vulkan/vulkan_hooks_swapchain.cpp' -or
+        $vk.rule -cnotin $vkRules -or $vk.swapchain.file -cne 'source/vulkan/vulkan_hooks_swapchain.cpp' -or
         $vk.device.file -cne 'source/vulkan/vulkan_hooks_device.cpp' -or $vk.dispatch.file -cne $Hdr.vulkan.file -or
         $vk.glad.file -cne $Hdr.glad.file) {
         throw 'Unexpected ReShade bridge fullscreen rule or file mapping.'
@@ -140,7 +141,11 @@ function Assert-BridgeFullscreenRules($Hdr, [string]$SourceDirectory) {
         # v6 embeds the complete fullscreen header. Its standalone WSI branches
         # compile out of ReShade. Preserve the original archived digest as well.
         $sharedHeader = '1F26F48A5F1B843CD1D6214DC48FBBCB065A5024238BC9337A54E597F1321ADC'
-        if ($vk.dispatch.afterSha256 -ceq $sharedHeader) {
+        if ($vk.rule -ceq 'bridge-vulkan-fullscreen/2') {
+            $expected['source/vulkan/vulkan.cpp'][1] = '41CA0D4BB62C977C943D5D07B3AC69AF84A7A5E71E4E3944A222672B5A165D59'
+            $expected['source/vulkan/vulkan_hooks_device.cpp'][1] = '055F34F67B92102E16F2BA488F938AD114571A755C2E7C9157A7C65E028AE6F8'
+            $expected['source/vulkan/vulkan_hooks_swapchain.cpp'][1] = 'EABBC37F85B02965616F8D949595E095E5B279872B90EA7A82D04497C8156611'
+        } elseif ($vk.dispatch.afterSha256 -ceq $sharedHeader) {
             $expected['source/vulkan/vulkan.cpp'][1] = $sharedHeader
             $expected['source/vulkan/vulkan_hooks_device.cpp'][1] = '435BAB1BF940F69A0A7E01CF49B663AFC1F4ABD174D837A410F11350095EE18F'
             $expected['source/vulkan/vulkan_hooks_swapchain.cpp'][1] = '6BAC11667ED508C86FE20F673D36A4AA92E20F9B10D74D91DA4E36755C851F27'
@@ -162,7 +167,7 @@ function Assert-BridgeWglFullscreenRules($Hdr, [string]$SourceDirectory) {
     $allowed = switch -CaseSensitive ($Hdr.rule) {
         'bridge-hdr-metadata/4' { 'bridge-wgl-fullscreen/1' }
         'bridge-hdr-metadata/5' { 'bridge-wgl-fullscreen/2' }
-        'bridge-hdr-metadata/6' { 'bridge-wgl-fullscreen/3', 'bridge-wgl-fullscreen/4' }
+        'bridge-hdr-metadata/6' { 'bridge-wgl-fullscreen/3', 'bridge-wgl-fullscreen/4', 'bridge-wgl-fullscreen/5' }
         default { throw 'Unrecognized WGL fullscreen version.' }
     }
     if (!$Hdr.PSObject.Properties['wglFullscreen'] -or !$Hdr.wglFullscreen -or
@@ -180,7 +185,7 @@ function Assert-BridgeWglFullscreenRules($Hdr, [string]$SourceDirectory) {
     }
     if ($wglRule -ceq 'bridge-wgl-fullscreen/2') {
         $expected['source/nexus_wgl_fullscreen.hpp'][1] = 'C6C843FBE6F368131EB9C3ED04ADA65B0C034763A159D88917BC24B86FBB92FB'
-    } elseif ($wglRule -cin 'bridge-wgl-fullscreen/3','bridge-wgl-fullscreen/4') {
+    } elseif ($wglRule -cin 'bridge-wgl-fullscreen/3','bridge-wgl-fullscreen/4','bridge-wgl-fullscreen/5') {
         $expected['source/dll_main.cpp'][1] = 'F9BF080B52ED5410899202CFFF2A34FBACD9C80F7F841B8E2F294426EA421545'
         $expected['source/nexus_wgl_fullscreen.hpp'][1] = if ($wglRule -ceq 'bridge-wgl-fullscreen/3') {
             '492A4431EC97E90C28CF2C459C5F6F23EE697E75858FCB682B921EC128AE8DFA'
@@ -191,9 +196,13 @@ function Assert-BridgeWglFullscreenRules($Hdr, [string]$SourceDirectory) {
             'B64A74F3A194AEC033C25C87A3D087E968171B89513E844AF8F3AC2EAB84610B')
         $expected['source/nexus_wgl_swap.hpp'] = @($null,
             'E0DFD7046473735BC94B1376D2F4284C8CFA172F6FB3593912D7890C165A0A97')
-        if ($wglRule -ceq 'bridge-wgl-fullscreen/4') {
+        if ($wglRule -cin 'bridge-wgl-fullscreen/4','bridge-wgl-fullscreen/5') {
             $expected['source/opengl/opengl_hooks_wgl.cpp'][1] = '350C15C18D581690AFAE9FBA1F49C30EF3FEB6E5FEAA1C02CEF61F9E2288A556'
             $expected['source/nexus_wgl_swap.hpp'][1] = '38DA85E1BA7BC81C74AD2F2D86A501F565E3121BEEE4AB80F5DB91250306749F'
+        }
+        if ($wglRule -ceq 'bridge-wgl-fullscreen/5') {
+            $expected['source/opengl/opengl_hooks_wgl.cpp'][1] = '1FE5548DE41A1ED84053DFECA3E6C2700EDAE5EFB380B8AC47FBFB1A03E918CF'
+            $expected['source/nexus_wgl_fullscreen.hpp'][1] = 'BEA9B9B1F9BD5C0EDE6B44AACACD380445F8ED4C540DBEEEC1A99E962EE21721'
         }
     }
     Assert-BridgeFullscreenFiles $Hdr.wglFullscreen.files $expected $SourceDirectory

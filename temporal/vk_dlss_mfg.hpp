@@ -40,6 +40,8 @@ class VulkanMfg {
     bool edited;
     bool base_accepted = false;
     bool generated = false;
+    bool lite_video = false;
+    vulkan_backend::DepthSource fg_depth = vulkan_backend::DepthSource::UNAVAILABLE;
 
     const temporal_backend::OutputDx12* MatchedGuides() const noexcept {
       const auto& data = guides.dx12;
@@ -56,13 +58,19 @@ class VulkanMfg {
       return data;
     }
 
-    bool PrepareFsr(temporal_backend::WindowFrameDx12& output) const noexcept {
+    bool PrepareFsr(temporal_backend::WindowFrameDx12& output) noexcept {
       const auto* data = MatchedGuides();
       if (!data || !output.complete_base || !std::isfinite(frame_ms) || frame_ms <= 0.f
-          || !vulkan_backend::ResolveFsrGuides(source, *data, output.depth)) return false;
+          || !vulkan_backend::ResolveFsrGuides(source, guides, output.depth)) return false;
+      fg_depth = (output.depth ? guides.depth.source : vulkan_backend::DepthSource::FIXED_PLANE);
       output.motion = data->motion;
       output.motion_scale_x = static_cast<float>(data->width);
       output.motion_scale_y = static_cast<float>(data->height);
+      const auto& camera = scene_feed::GeneratorCamera(guides.generator_camera);
+      if (camera.vertical_fov > 0.f) output.vertical_fov = camera.vertical_fov;
+      const auto phase = temporal_backend::fsr_prepare::JitterPixels(guides.raster_jitter_uv, data->width, data->height);
+      output.jitter_x = phase[0];
+      output.jitter_y = phase[1];
       output.inverted_depth = true;
       output.media = {.identified = source.media_identified, .observed_timing = source.media_base_due_qpc <= 0,
                       .base_due_qpc = source.media_base_due_qpc, .clock = source.media_clock};
@@ -89,9 +97,6 @@ class VulkanMfg {
       switch (guides.depth.source) {
         case Depth::NATIVE: return Binding::NATIVE;
         case Depth::FIXED_PLANE: return Binding::FIXED_PLANE;
-        case Depth::FALLBACK_PLANE: return Binding::FALLBACK_PLANE;
-        case Depth::CURRENT_MODEL: return Binding::CURRENT_OR_PLANE;
-        case Depth::INTERMITTENT: return Binding::REPROJECTED_OR_PLANE;
         default: return Binding::UNAVAILABLE;
       }
     }
@@ -124,6 +129,9 @@ class VulkanMfg {
   VkSwapchainKHR Identity() const noexcept { return identity_.chain; }
   bool UsesSharedColor() const noexcept { return shared_retired_ != nullptr; }
   bool UsesVfg() const noexcept { return vfg_ != nullptr; }
+  bool UsesGuides() const noexcept {
+    return !UsesVfg() && installed_model_ != ui::independent_fg_panel::kDlssMfgFrayxelModel;
+  }
   std::optional<uint32_t> InstalledModel() const noexcept { return installed_model_; }
 
   struct Delivery {
@@ -218,14 +226,17 @@ class VulkanMfg {
         .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
         .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
     const bool hdr = info.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
-    // The direct frontend preserves FP16. Streamline's HDR output is RGB10/PQ.
-    const bool scrgb = !request.fg && info.imageColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
+    const bool scrgb = info.imageColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
         && format == DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (!hdr && !scrgb && info.imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return Startup::UNSUPPORTED;
     const auto color_space = (hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
         : scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     sync_ = (info.presentMode == VK_PRESENT_MODE_FIFO_KHR || info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR);
     const auto& native = interop_.native;
+    if (format_ == VK_FORMAT_A2R10G10B10_UNORM_PACK32) {
+      packed_blit_ = vulkan_backend::PackedColorBlit(native, true);
+      if (!packed_blit_) return Startup::UNSUPPORTED;
+    }
     const auto get = [&]<class T>(T& fn, const char* name) {
       fn = reinterpret_cast<T>(native.device_proc(native.device, name));
       return fn != nullptr;
@@ -248,11 +259,14 @@ class VulkanMfg {
     if (FAILED(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue_)))
         || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&retired_)))) return Startup::FAILED;
     const auto hdr_policy = request.mfg ? hdr::OutputPolicy::PQ_REQUIRED : hdr::OutputPolicy::EITHER;
-    auto enhancement = request.hdr
+    // Keep the game's linear FP16 buffers. Only the Streamline presenter
+    // needs a PQ output, independently of any SDR enhancement setting.
+    const bool transport = request.mfg && scrgb;
+    auto enhancement = (request.hdr || transport)
         ? hdr_output::MakeOutput(queue_.Get(), sr::Api::VULKAN, window_, format, color_space, hdr_policy)
         : nullptr;
     // Leave native HDR and ineligible SDR surfaces with their original owner.
-    if (!enhancement && (request.FsrBridge() || (!request.fg && !request.video))) return Startup::UNSUPPORTED;
+    if (!enhancement && (transport || request.FsrBridge() || (!request.fg && !request.video))) return Startup::UNSUPPORTED;
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event_) return Startup::FAILED;
     ready_ = std::make_unique<vulkan_backend::SharedFence>(&interop_);
@@ -292,6 +306,9 @@ class VulkanMfg {
         // The entire swapchain can still use its original row-major bridge.
       }
       if (!shared_retired_) for (auto& slot : slots_) FreeSharedColor(slot.shared);
+    }
+    if (packed_blit_ && !shared_retired_ && !packed_color_.Create(interop_, extent_, packed_blit_)) {
+      return Startup::UNSUPPORTED;
     }
     for (auto& slot : slots_) {
       if (create_image(native.device, &image, nullptr, &slot.image) != VK_SUCCESS) return Startup::UNSUPPORTED;
@@ -335,6 +352,11 @@ class VulkanMfg {
     if (enhancement) {
       create.abi_version = HDR_FRONTEND_ABI_VERSION;
       create.hdr = enhancement.Get();
+      if (transport && module.hdr_transport_frontend) {
+        create.abi_version = HDR_TRANSPORT_FRONTEND_ABI_VERSION;
+        create.transport_only = true;
+        create.record_hdr_host_gui = &hdr_output::RecordHostGui;
+      }
     }
     if (request.mfg && !vfg) {
       bindings_.evidence = std::make_shared<standalone_xefg::streamline::Session::OutputEvidence>();
@@ -394,7 +416,7 @@ class VulkanMfg {
         result = create_frontend(&create, &owner, &frontend_);
       }
     }
-    if (create.hdr && (request.mfg || (!request.fg && create.video)) && !owner && !frontend_
+    if (create.hdr && !transport && (request.mfg || (!request.fg && create.video)) && !owner && !frontend_
         && HdrCreationRefused(result) && !DeviceRemoved()) {
       // A companion without v7 support or a failed physical upgrade must
       // leave the original video/MFG frontend available on this surface.
@@ -403,7 +425,7 @@ class VulkanMfg {
       if (!request.fg) create.window.observer_context = video_output->Direct();
       result = create_frontend(&create, &owner, &frontend_);
     }
-    if (request.mfg && create.video && result == WindowResult::INVALID_INPUT && !owner && !frontend_ && !DeviceRemoved()) {
+    if (request.mfg && !transport && create.video && result == WindowResult::INVALID_INPUT && !owner && !frontend_ && !DeviceRemoved()) {
       // A v5 companion can still deliver the original FG path.
       create.abi_version = WINDOW_ABI_VERSION;
       create.video = nullptr;
@@ -562,7 +584,7 @@ class VulkanMfg {
       ExportSharedColor(command, slot);
     } else {
       vulkan_backend::ExportPresentedColor(command, barrier_, export_, interop_.native.queue_family,
-          footprint_.Footprint.Format, footprint_, post, slot.color.get());
+          footprint_.Footprint.Format, footprint_, post, slot.color.get(), packed_color_);
     }
     if (end_(command) != VK_SUCCESS) return VK_ERROR_DEVICE_LOST;
     ComPtr<ID3D12Resource> target;
@@ -629,8 +651,9 @@ class VulkanMfg {
     // the color transfer. Its guides stay in NON_PIXEL_SHADER_RESOURCE.
     std::optional<video::GuideScope> video_guides;
     if (output_.video) {
-      if (const auto* guides = frame.MatchedGuides()) {
-        video_guides.emplace(frontend_.Get(), guides, frame.guides.motion_source, frame.DepthBinding(), frame.source.reset);
+      if (const auto* guides = frame.MatchedGuides(); guides || frame.lite_video) {
+        video_guides.emplace(frontend_.Get(), guides, frame.guides.motion_source, frame.DepthBinding(), frame.source.reset,
+                             frame.lite_video);
       }
     }
     // Both resolvers run inside the frontend's synchronous Prepare. A nested
@@ -704,7 +727,10 @@ class VulkanMfg {
 
  private:
   static constexpr VkFormat SharedTransferFormat(VkFormat source, bool hdr) noexcept {
-    if (hdr) return source == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? source : VK_FORMAT_UNDEFINED;
+    if (source == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || source == VK_FORMAT_A2R10G10B10_UNORM_PACK32) {
+      return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    }
+    if (hdr) return VK_FORMAT_UNDEFINED;
     // Image copies preserve the already encoded sRGB bytes. Match the channel
     // order and typed UNORM format used by the D3D12 swapchain.
     switch (source) {
@@ -791,11 +817,15 @@ class VulkanMfg {
             .image = slot.shared.image, .subresourceRange = range}};
     barrier_(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, nullptr, 0, nullptr, 2, images);
-    constexpr VkImageSubresourceLayers layer{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1};
-    const VkImageCopy copy{.srcSubresource = layer, .dstSubresource = layer,
-        .extent = {extent_.width, extent_.height, 1}};
-    copy_image_(command, slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        slot.shared.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    if (packed_blit_) {
+      vulkan_backend::BlitPackedColor(packed_blit_, command, slot.image, slot.shared.image, extent_);
+    } else {
+      constexpr VkImageSubresourceLayers layer{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1};
+      const VkImageCopy copy{.srcSubresource = layer, .dstSubresource = layer,
+          .extent = {extent_.width, extent_.height, 1}};
+      copy_image_(command, slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          slot.shared.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    }
     std::swap(images[0].oldLayout, images[0].newLayout);
     images[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     images[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
@@ -813,14 +843,14 @@ class VulkanMfg {
                       void* instance) noexcept {
     auto* self = static_cast<VulkanMfg*>(instance);
     if (!self->current_) return false;
-    const auto& input = *self->current_;
+    auto& input = *self->current_;
     const auto& source = input.source;
     if (!source.source_epoch || !source.source_sequence) return false;
     if (self->output_.FsrBridge()) {
       if (!input.PrepareFsr(*output)) return false;
     } else if (source.media_identified) {
       return false;
-    } else if (!self->vfg_ && self->installed_model_ != ui::independent_fg_panel::kDlssMfgFrayxelModel) {
+    } else if (self->UsesGuides()) {
       const auto* data = input.GenerationGuides();
       if (!data || !output->complete_base || input.frame_ms <= 0.f) return false;
       // XeFG upsamples the guide grid itself. Convert UV to pixels of
@@ -830,6 +860,9 @@ class VulkanMfg {
       output->motion_scale_x = static_cast<float>(data->width);
       output->motion_scale_y = static_cast<float>(data->height);
       output->inverted_depth = true;
+    }
+    if (output->depth != nullptr && output->depth == input.guides.dx12.depth) {
+      self->current_->fg_depth = input.guides.depth.source;
     }
     output->source_epoch = source.source_epoch;
     output->source_sequence = output->color_version = source.source_sequence;
@@ -859,9 +892,17 @@ class VulkanMfg {
         || !inputs->complete_base.texture || !self->current_->ResolveGuides(*frame, *inputs)) return;
     const auto size = inputs->complete_base.texture->GetDesc();
     std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, inputs->camera.view);
-    std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(static_cast<uint32_t>(size.Width), size.Height),
-        inputs->camera.projection);
-    inputs->camera.jitter_pixels = std::array{0.f, 0.f};
+    const auto& camera = scene_feed::GeneratorCamera(self->current_->guides.generator_camera);
+    std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(static_cast<uint32_t>(size.Width), size.Height,
+        camera.Focal()), inputs->camera.projection);
+    inputs->camera.ApplyGeneratorCamera(camera, frame->discontinuity || self->current_->source.reset, true);
+    if (self->installed_model_ == 0 && self->current_->guides.raster_jitter_uv) {
+      const auto& guides = self->current_->guides;
+      const auto& phase = *guides.raster_jitter_uv;
+      inputs->camera.jitter_pixels = std::array{phase[0] * guides.dx12.width, phase[1] * guides.dx12.height};
+    } else {
+      inputs->camera.jitter_pixels = std::array{0.f, 0.f};
+    }
     inputs->camera.available = true;
     inputs->camera.domain = standalone_xefg::CameraDomain::ESTIMATED_GUIDES;
     inputs->camera_read.stage = CameraReadStageDx12::READY;
@@ -917,6 +958,8 @@ class VulkanMfg {
   PFN_vkCmdPipelineBarrier barrier_ = nullptr;
   PFN_vkCmdCopyImageToBuffer export_ = nullptr;
   PFN_vkCmdCopyImage copy_image_ = nullptr;
+  PFN_vkCmdBlitImage packed_blit_ = nullptr;
+  vulkan_backend::PackedColorImage packed_color_;
   PFN_vkQueueSubmit submit_ = nullptr;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint_{};
   VkExtent2D extent_{};

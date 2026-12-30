@@ -13,6 +13,7 @@
 
 namespace {
 namespace sr = renodx::addons::dlss5::sr;
+namespace rate = renodx::addons::dlss5::output_framerate;
 using Microsoft::WRL::ComPtr;
 
 // Independent x64 fixtures for the 2.2.1 core and AMD's DX11 backend.
@@ -106,6 +107,23 @@ __declspec(dllexport) __declspec(noinline) int ffxFsr2ContextDestroy(int* contex
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FSR2 DX11 failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
 
 int main() {
+  static sr::FrameDx11 upstream;
+  static int observations = 0;
+  static sr::provider_activity::OriginalCall ticket;
+  static int packets = 0;
+  static constexpr sr::provider_activity::OriginalReader11 reader{
+      .requested = []() noexcept -> uint64_t { return 45; },
+      .observe = [](const sr::FrameDx11& frame, const sr::provider_activity::OriginalCall& current) noexcept {
+        ticket = current;
+        upstream = frame;
+        ++observations;
+        ++packets;
+      }};
+  sr::provider_activity::original_reader11.store(&reader);
+  sr::provider_activity::fallback<sr::FrameDx11> = [](const sr::FrameDx11& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   ComPtr<ID3D11Device> device, second;
   ComPtr<ID3D11DeviceContext> commands, other, deferred;
   CHECK(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
@@ -151,6 +169,21 @@ int main() {
   CHECK(factory && create && dispatch && destroy);
   CHECK(sr::fsr2::Install(module, Evaluate12, Retire12, Enabled, Evaluate11, Retire11));
   CHECK(sr::fsr2::Install(module, Evaluate12, Retire12, Enabled, Evaluate11, Retire11));
+  sr::enabled = true;
+  const uintptr_t buffers[]{reinterpret_cast<uintptr_t>(output.Get()),
+                            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.Get()))};
+  rate::RegisterPresentOutput(1, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())), 1, buffers);
+  const auto owner = rate::MatchPresentOutput(1, buffers[0]);
+  const auto arm = [&](uint64_t sequence) {
+    sr::scene_dx11::OnPresent(commands.Get(), sequence, owner.generation, false, true,
+                              Evaluate11, Retire11, owner, rate::NowNs());
+  };
+  const auto observed = [] {
+    auto& window = sr::scene_dx11::internal::window;
+    std::shared_lock lock(window.mutex);
+    return window.upstream_ns != 0;
+  };
+  arm(1);
   CHECK(dispatch(&context, &frame) == 0 && originals == 1);
   auto graph = frame;
   graph.commands = &context;  // Unmatched custom backend, not a COM pointer.
@@ -162,20 +195,41 @@ int main() {
   CHECK(factory(&creation.backend, device.Get(), &context, sizeof(context)) == 0);
   ++creation.backend.callbacks[4];
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &graph) == 0 && originals == 3);
+  CHECK(observations == 0);
   CHECK(destroy(&context) == 0 && retired_count == 0);
+  CHECK(!observed());
   --creation.backend.callbacks[4];
   enabled = false;
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &frame) == 0 && originals == 4);
+  CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.immediate == commands.Get()
+        && upstream.output.resource == output.Get() && upstream.output_width == 144 && upstream.output_height == 81);
+  CHECK(observed());
+  CHECK(packets == 1 && ticket.configuration == 45 && ticket.Current() && !upstream.reset
+        && upstream.color.resource == color.Get() && upstream.depth.resource == depth.Get()
+        && upstream.motion.resource == motion.Get() && upstream.motion_jittered && upstream.depth_inverted
+        && upstream.jitter_x == .25f && upstream.jitter_y == -.125f && upstream.mv_scale_x == -96.f);
+  // No translation has run. The last accepted original established this
+  // context's ABI, while this packet alone cannot safely identify it.
+  auto partial = frame;
+  partial.depth = {};
+  CHECK(sr::fsr2::abi::Request::Identify(&partial) == 0);
+  CHECK(dispatch(&context, &partial) == 0 && originals == 5 && replacements == 0);
+  CHECK(packets == 2 && ticket.Current() && upstream.motion.resource == motion.Get() && !upstream.depth.resource);
+  arm(2);
   enabled = true;
   auto invalid = frame;
   invalid.commands = other.Get();
-  CHECK(dispatch(&context, &invalid) == 0 && originals == 5);
-  invalid.commands = deferred.Get();
   CHECK(dispatch(&context, &invalid) == 0 && originals == 6);
+  CHECK(!ticket.Current() && packets == 2);
+  invalid.commands = deferred.Get();
+  CHECK(dispatch(&context, &invalid) == 0 && originals == 7);
+  CHECK(!observed());
   invalid = frame;
   invalid.output.descriptor = 1;
-  CHECK(dispatch(&context, &invalid) == 0 && originals == 7);
-  CHECK(dispatch(&context, &frame) == 0 && replacements == 1 && originals == 7);
+  CHECK(dispatch(&context, &invalid) == 0 && originals == 8);
+  CHECK(!observed());
+  CHECK(observations == 2);  // Same immediate, but the destination is not a texture descriptor.
+  CHECK(dispatch(&context, &frame) == 0 && replacements == 1 && originals == 8);
   CHECK(accepted.source == sr::Source::FFX && accepted.context != 0 && accepted.immediate == commands.Get());
   CHECK(accepted.color.resource == color.Get() && accepted.depth.resource == depth.Get()
         && accepted.motion.resource == motion.Get() && accepted.output.resource == output.Get()
@@ -202,21 +256,36 @@ int main() {
   const auto first = accepted.context;
   CHECK(dispatch(&context, &frame) == 0 && replacements == 2 && !accepted.reset);
   enabled = false;
-  CHECK(dispatch(&context, &frame) == 0 && originals == 8 && original_reset && !frame.reset && retired_count == 1);
+  CHECK(dispatch(&context, &frame) == 0 && originals == 9 && original_reset && !frame.reset && retired_count == 1);
+  CHECK(observations == 3 && upstream.context == first && upstream.render_width == 96 && upstream.render_height == 54);
+  CHECK(packets == 3 && ticket.Current() && upstream.reset && upstream.motion.resource == motion.Get());
+  partial = frame;
+  partial.scale_x = 0.f;
+  CHECK(dispatch(&context, &partial) == 0 && originals == 10);
+  CHECK(packets == 4 && ticket.Current() && !upstream.motion.resource && upstream.depth.resource == depth.Get());
   CHECK(destroy(&context) == 0 && retired_count == 2);
+  CHECK(!ticket.Current());
   creation.flags = 2 | 32;
   enabled = true;
-  CHECK(create(&context, &creation) == 0 && dispatch(&context, &frame) == 0 && originals == 9);
+  CHECK(create(&context, &creation) == 0 && dispatch(&context, &frame) == 0 && originals == 11);
+  // The SDK requested display-size vectors but supplied render-size vectors.
+  CHECK(packets == 5 && ticket.Current() && !upstream.motion.resource && upstream.depth.resource == depth.Get());
   frame.motion = bind(high.Get());
   CHECK(dispatch(&context, &frame) == 0 && replacements == 3 && accepted.context != first);
   CHECK(accepted.auto_exposure && !accepted.exposure.resource && !accepted.motion_low_res
         && accepted.motion.resource == high.Get());
   fail = true;
-  CHECK(dispatch(&context, &frame) == sr::fsr2::abi::BACKEND_ERROR && failures == 1 && originals == 9);
+  CHECK(dispatch(&context, &frame) == sr::fsr2::abi::BACKEND_ERROR && failures == 1 && originals == 11);
+  CHECK(observations == 5 && upstream.context == accepted.context);
+  sr::provider_activity::original_reader11.store(nullptr);
+  sr::provider_activity::fallback<sr::FrameDx11> = nullptr;
   CHECK(destroy(&context) == 0 && retired_count == 3 && wrong_api == 0 && context == 0);
+  CHECK(sr::fsr2::internal::contexts.empty());
+  rate::DestroyPresentOutput(1);
+  sr::scene_dx11::Reset();
   sr::fsr2::Sweep();
   sr::fsr2::Uninstall();
-  CHECK(dispatch(&context, &frame) == 0 && originals == 10);
+  CHECK(dispatch(&context, &frame) == 0 && originals == 12);
   std::printf("SR FSR2 DX11 PASS replaced=%d fallback=%d failed=%d retired=%d readback=%d\n",
               replacements, originals, failures, retired_count, static_cast<int>(readback));
 }

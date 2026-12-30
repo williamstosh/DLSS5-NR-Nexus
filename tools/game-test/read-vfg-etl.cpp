@@ -44,8 +44,15 @@ constexpr char ETW_XML[] = "{9e814aad-3204-11d2-9a82-006008a86939}";
 bool IsVfgTask(std::wstring_view name) {
   return name == L"StandaloneVfgDx12Present" || name == L"StandaloneVfgDx12Work"
       || name == L"StandaloneVfgSdkRun" || name == L"StandaloneVfgPresentFenceSignal"
-      || name == L"Dx11ApplicationPresent" || name == L"Dx12ApplicationPresent"
-      || name == L"StandaloneXeFGNrCopy11"
+      || name == L"Dx11ApplicationPresent" || name == L"Dx12ApplicationPresent" || name == L"Dx11OrdinaryApplicationPresent"
+      || name == L"StandaloneXeFGNrCopy11" || name == L"StandaloneXeFGNrEvaluate"
+      || name == L"StandaloneXeFGGuideSource" || name == L"AmdFlowDx11NrUse" || name == L"SceneConsumer"
+      || name == L"StandaloneXeFGGuideAccepted" || name == L"StandaloneXeFGGuidePixels"
+      || name == L"StandaloneFsrGenerate" || name == L"StandaloneXeFGLayerPixels"
+      || name == L"SceneLayerDx11Take" || name == L"SceneLayerDx12Take" || name == L"SceneLayerStagedProbe"
+      || name == L"SceneLayerCounts" || name == L"SceneLayerInputPixels"
+      || name == L"SceneCameraOwners11" || name == L"SceneMotionReading" || name == L"StandaloneXeFGIngressPrepare"
+      || name == L"SceneSparseTransfer" || name == L"SceneSparsePixels" || name == L"SceneSparseSrEvaluate"
       || name == L"StandaloneVfgIntake" || name == L"StandaloneVfgBorrowedCleanPack"
       || name == L"StandaloneVfgModelPackFailure"
       || name == L"StandaloneVfgRemainingHandoff" || name == L"StandaloneVfgOrdinalObservation"
@@ -292,9 +299,30 @@ struct Reader {
     auto* data = static_cast<BYTE*>(event.UserData);
     auto remaining = event.UserDataLength;
     if (remaining != 0 && data == nullptr) throw std::runtime_error("Missing ETW user data");
+    const bool layers = task == L"StandaloneXeFGLayerPixels" || task == L"SceneLayerInputPixels";
     for (ULONG i = 0; i < info->TopLevelPropertyCount; ++i) {
       const auto& property = info->EventPropertyInfoArray[i];
       const auto name = MetadataText(property.NameOffset, size);
+      if (name == L"Pixels" && i + 1 == info->TopLevelPropertyCount
+          && (task == L"SceneSparsePixels" || task == L"StandaloneXeFGGuidePixels" || layers)) {
+        // TraceLoggingBinary has a USHORT length prefix. TDH may expose that
+        // prefix as a separate scalar immediately before the binary field.
+        const auto bytes = layers ? 2u * 4u * 64u * 64u : (task == L"SceneSparsePixels" ? 9u : 10u) * 64u * 16u;
+        if (remaining == bytes + 2 && ReadScalar<uint16_t>(data, 0) == bytes) {
+          data += 2;
+          remaining -= 2;
+        }
+        if (remaining != bytes) throw std::runtime_error("Unexpected scene pixel payload");
+        constexpr char HEX[] = "0123456789abcdef";
+        xml += "<Data Name=\"Pixels\">";
+        for (ULONG j = 0; j < bytes; ++j) {
+          xml += HEX[data[j] >> 4];
+          xml += HEX[data[j] & 15];
+        }
+        xml += "</Data>";
+        remaining = 0;
+        continue;
+      }
       if (name.empty() || remaining == 0 || property.count != 1
           || (property.Flags & (PropertyStruct | PropertyParamLength | PropertyParamCount | PropertyHasCustomSchema)) != 0) {
         throw std::runtime_error("Unsupported or missing scalar ETW property at index " + std::to_string(i));

@@ -53,6 +53,29 @@ int main(int argc, char** argv) {
     Require(report::RedactText("fps=60 token_count=42 shader=abc123", privacy)
                 == "fps=60 token_count=42 shader=abc123", "Preserve text diagnostics");
     Require(report::RedactText("token=opaque", {}) == "token=<redacted>", "No environment required for credentials");
+    Require(report::RedactText("ProfileGameId=private-profile\nNRIntensity=0.51", {})
+                == "ProfileGameId=<redacted>\nNRIntensity=0.51","private game identity redacted without dropping configured strength");
+    Require(report::RedactText("ip_address=192.0.2.17 SteamID=76561198000000000 gpu_serial=SYNTH123 driver=1.2.3.4 pci_device_id=0x2b87", {})
+        == "ip_address=<redacted> SteamID=<redacted> gpu_serial=<redacted> driver=1.2.3.4 pci_device_id=0x2b87",
+        "Known network/account/serial fields excluded without hiding driver or GPU identity");
+    const auto endpoints=report::RedactText(
+        "https://u:p@192.0.2.17:443/log?fps=60 http://[2001:db8::17]:8080/live http://127.0.0.1:4200/status", {});
+    Require(endpoints=="https://<redacted>@<redacted>:443/log?fps=60 http://<redacted>:8080/live http://127.0.0.1:4200/status"
+        && report::RedactText(endpoints,{})==endpoints,"Numeric URL host privacy with endpoint-independent evidence and idempotence");
+    std::string network_json;
+    Require(report::RedactJson(R"({"network":{"remote_ip":"192.0.2.17","mac_address":"00:11:22:33:44:55"},
+        "account_id":"fixture-private-id","serial_number":"fixture-private-serial","device_id":11143})",{},&network_json),
+        "Structured network and device identity fixture");
+    const auto network=Json::parse(network_json);
+    Require(network["network"]["remote_ip"]=="<redacted>" && network["network"]["mac_address"]=="<redacted>"
+        && network["account_id"]=="<redacted>" && network["serial_number"]=="<redacted>" && network["device_id"]==11143,
+        "Remove explicit private structured fields, retain technical device ID");
+    auto local=privacy;
+    local.install_roots={"D:\\Private library\\game","D:\\Private library\\game\\NR-Nexus-Carrier"};
+    Require(report::RedactText("D:/Private library/game/NR-Nexus-Carrier/ReShade.ini",local)=="%GAME_DIR%/ReShade.ini",
+            "known install root redaction preserves relative diagnostics and chooses longest owner path");
+    Require(report::RedactText("%GAME_DIR%/ReShade.ini",local)=="%GAME_DIR%/ReShade.ini",
+            "final export preserves the exact reviewed location marker");
     for (const auto nested : {R"({"credentials":{"value":"opaque-secret"},"fps":60})",
                               R"({"credentials":[{"value":"opaque-secret"},["opaque-secret",{"other":true}]],"fps":60})",
                               R"({"credentials":{"value":"opaque-secret \"quoted\" } ] \\ tail"},"fps":60})",

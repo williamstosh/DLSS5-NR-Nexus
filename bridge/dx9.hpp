@@ -22,6 +22,8 @@
 #include <type_traits>
 
 #include "depth_source_dx9.hpp"
+#include "scene_legacy_dx9.hpp"
+#include "scene_legacy_on12.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -160,24 +162,31 @@ class Dx9Source {
     }
     if (latest == nullptr) return false;
     latest->owner = Slot::READING;
-    // The EVENT covers both images. A delayed completion may only consume
-    // its own plane, never a candidate from the current Present.
+    // Only the EVENT's own color slot can supply a delayed plane.
+    const bool paired = latest->depth.source_qpc == latest->capture_qpc && latest->plane.Owns(latest->depth);
+    if (!paired) latest->depth = {};
+    auto* context = context_.Get();
+    auto* color = latest->color.Get();
+    const auto stamp = latest->capture_qpc;
+    constexpr bool has_fields = requires { sink->Submit9(context, color, stamp, latest->depth, latest->scene.ready); };
+    constexpr bool has_depth = requires { sink->Submit9(context, color, stamp, latest->depth); };
     const auto submit = [&] {
-      if constexpr (requires { sink->Submit9(context_.Get(), latest->color.Get(), latest->capture_qpc, latest->depth); }) {
-        if (latest->depth.source_qpc == latest->capture_qpc && latest->plane.Owns(latest->depth)) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-          ++status_.depth_pairs_forwarded;
-#endif
-          const bool submitted = sink->Submit9(context_.Get(), latest->color.Get(), latest->capture_qpc, latest->depth);
-#if defined(NR_NEXUS_DEV_CONTROL)
-          status_.depth_pairs_color_accepted += submitted;
-#endif
-          return submitted;
+      if constexpr (has_fields) {
+        if (paired || latest->scene.ready.sequence) {
+          return sink->Submit9(context, color, stamp, latest->depth, latest->scene.ready);
         }
+      } else if constexpr (has_depth) {
+        if (paired) return sink->Submit9(context, color, stamp, latest->depth);
       }
-      return sink->Submit11(context_.Get(), latest->color.Get(), latest->capture_qpc);
+      return sink->Submit11(context, color, stamp);
     };
     const bool accepted = submit();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if constexpr (has_fields || has_depth) {
+      status_.depth_pairs_forwarded += paired;
+      status_.depth_pairs_color_accepted += paired && accepted;
+    }
+#endif
     if (accepted) {
       if (latest->capture_qpc == current_qpc_) {
         ++status_.same_frame;
@@ -210,7 +219,8 @@ class Dx9Source {
 
  public:
   template <class Sink, bool FLUSH_AFTER_DELAY = true, class Begin = std::nullptr_t, class Capture = std::nullptr_t>
-  bool Present(IDirect3DSurface9* back_buffer, Sink* sink, Begin begin_frame = nullptr, Capture capture_depth = nullptr) {
+  bool Present(IDirect3DSurface9* back_buffer, Sink* sink, Begin begin_frame = nullptr, Capture capture_depth = nullptr,
+               const legacy::Frame& fields = {}) {
     if (back_buffer == nullptr || sink == nullptr) {
       status_.error = E_POINTER;
       return false;
@@ -265,6 +275,7 @@ class Dx9Source {
         if (SUCCEEDED(hr) && SUCCEEDED(hr = underlying->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue_)))
             && SUCCEEDED(hr = underlying->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&returned_)))) {
           status_.path = Path::ON12;
+          depth_ = depth9::Converter(desc.Width, desc.Height);
           status_.luid = underlying->GetAdapterLuid();
         } else {
           status_.interop_error = hr;
@@ -293,6 +304,7 @@ class Dx9Source {
         if (slot.owner == Slot::FREE) {
           slot.depth = {};
           slot.plane.ReleaseIfIdle();
+          slot.scene.Retire();
           if (!next) {
             next = &slot;
           }
@@ -302,10 +314,22 @@ class Dx9Source {
         hr = device->StretchRect(back_buffer, nullptr, next->surface.Get(), nullptr, D3DTEXF_NONE);
         if (SUCCEEDED(hr)) {
           if constexpr (!std::is_same_v<Capture, std::nullptr_t>) {
-            auto depth = capture_depth(device.Get(), relay_.Get(), next->plane);
+            auto depth = [&] {
+              if constexpr (requires { capture_depth(device.Get(), relay_.Get(), next->plane, next->scene.spare); }) {
+                return capture_depth(device.Get(), relay_.Get(), next->plane, next->scene.spare);
+              } else {
+                return capture_depth(device.Get(), relay_.Get(), next->plane);
+              }
+            }();
             if (next->plane.Owns(depth)) {
               depth.source_qpc = capture.QuadPart;
               next->depth = depth;
+            }
+          }
+          if constexpr (requires { sink->GetSceneTicket(capture.QuadPart); }) {
+            if (const auto ticket = sink->GetSceneTicket(capture.QuadPart); ticket.sequence) {
+              next->scene.Capture(device.Get(), relay_.Get(), fields, ticket.generation, ticket.sequence,
+                                  format9_, format11_, next->depth);
             }
           }
           hr = next->ready->Issue(D3DISSUE_END);
@@ -374,29 +398,18 @@ class Dx9Source {
       source = converted_.Get();
     }
     if (status_.path == Path::ON12) {
-      Ptr<ID3D12Resource> color;
-      hr = on12_->UnwrapUnderlyingResource(source, queue_.Get(), IID_PPV_ARGS(&color));
+      auto frame = resolve_.PrepareFrame(*sink, device.Get(), format9_, desc.Width, desc.Height, fields);
+      bool accepted = false;
+      {
+        legacy::Checkout9On12 checkout(on12_.Get(), queue_.Get(), returned_.Get(), value_, status_.error);
+        hr = checkout.Open(source);
+        if (SUCCEEDED(hr)) accepted = checkout.Submit(*sink, capture.QuadPart, frame, depth_);
+      }
       if (SUCCEEDED(hr)) {
-        // The translation layer orders prior D3D9 writes on our queue. Check
-        // the resource back in even if the sink refuses the frame or throws.
-        bool accepted = false;
-        {
-          struct Checkout {
-            Dx9Source* owner;
-            IDirect3DSurface9* surface;
-            ~Checkout() {
-              auto* fence = owner->returned_.Get();
-              const auto signal = owner->queue_->Signal(fence, ++owner->value_);
-              const auto result = owner->on12_->ReturnUnderlyingResource(
-                  surface, (SUCCEEDED(signal) ? 1u : 0u), &owner->value_, &fence);
-              owner->status_.error = (FAILED(signal) ? signal : result);
-            }
-          } checkout{this, source};
-          accepted = sink->Submit12(queue_.Get(), color.Get(), D3D12_RESOURCE_STATE_COMMON, capture.QuadPart);
-        }
         if (FAILED(status_.error)) return Fail(status_.error);
         return accepted;
       }
+      resolve_ = {};
       status_.interop_error = hr;
       hr = OpenRelay(device.Get());
       if (FAILED(hr)) return Fail(hr);
@@ -448,6 +461,18 @@ class Dx9Source {
     QueryPerformanceCounter(&end);
     status_.readback_qpc += end.QuadPart - begin.QuadPart;
     status_.readback_bytes += static_cast<uint64_t>(row_bytes) * desc.Height;
+    // A plain D3D9 readback already synchronized the base color. Preserve
+    // its observed camera and raster facts without reading back more planes.
+    if constexpr (requires(legacy::Relay11 relay) {
+      sink->GetSceneTicket(capture.QuadPart);
+      sink->SubmitLegacy11(context_.Get(), upload_.Get(), capture.QuadPart, relay);
+    }) {
+      const auto ticket = sink->GetSceneTicket(capture.QuadPart);
+      if (ticket.sequence) {
+        const legacy::Relay11 relay{.fields = fields, .generation = ticket.generation, .sequence = ticket.sequence};
+        return sink->SubmitLegacy11(context_.Get(), upload_.Get(), capture.QuadPart, relay);
+      }
+    }
     return sink->Submit11(context_.Get(), upload_.Get(), capture.QuadPart);
   }
 
@@ -463,6 +488,7 @@ class Dx9Source {
     Ptr<ID3D11Texture2D> color;
     depth9::Plane plane;
     depth9::Ready depth;
+    legacy::Slot9 scene;
     Ptr<ID3D11Fence> consumed;
     uint64_t consumed_value = 0;
   };
@@ -605,6 +631,7 @@ class Dx9Source {
   uint64_t retry_at_ = 0;
   Ptr<IDirect3DSurface9> converted_;
 
+  legacy::Resolve9On12 resolve_;
   Ptr<IDirect3DDevice9On12> on12_;
   Ptr<ID3D12CommandQueue> queue_;
   Ptr<ID3D12Fence> returned_;

@@ -17,6 +17,7 @@
 
 #include "../../bridge/vulkan_wsi/contract.hpp"
 #include "../vulkan_test_device.hpp"
+#include "source_depth_vulkan.hpp"
 #include "source_frame.hpp"
 #include "source_signal.hpp"
 
@@ -160,8 +161,9 @@ class Vulkan final : public Renderer {
 
  public:
   Vulkan(HWND window, bool external_semaphore, uint32_t requested, Vsync sync, Signal signal, bool metadata,
-         VulkanFullscreenRequest fse = VulkanFullscreenRequest::OFF)
-      : Renderer(sync), window_(window), signal_(signal), image_(signal), fse_(fse),
+         VulkanFullscreenRequest fse = VulkanFullscreenRequest::OFF, DepthSchedule depth = {}, bool scene_fields = false)
+      : Renderer(sync), window_(window), signal_(signal), image_(signal), fse_(fse), depth_schedule_(depth),
+        scene_fields_(scene_fields),
         gpu_(false, [signal, metadata, fse](VkInstance instance, VkPhysicalDevice) -> std::vector<std::string> {
           if (!instance) {
             std::vector<std::string> required{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
@@ -240,6 +242,8 @@ class Vulkan final : public Renderer {
 
   void Resize(Size size) override { Rebuild(size, fse_ != Fse::OFF); }
   Size Extent() const { return size_; }
+  const DepthScene& Depth() const { return depth_; }
+  SceneFieldCounts SceneCounts() const { return fields_; }
 
   Size ResizeWindow(Size requested, uint32_t frame, int64_t before) {
     // SetWindowPos can succeed while WM_WINDOWPOSCHANGING keeps the existing
@@ -436,6 +440,7 @@ class Vulkan final : public Renderer {
     Require(images(gpu_.device, chain_, &count, nullptr), "image count");
     images_.resize(count);
     Require(images(gpu_.device, chain_, &count, images_.data()), "images");
+    images_.resize(count);
     const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     auto create = gpu_.DeviceProc<PFN_vkCreateSemaphore>("vkCreateSemaphore");
     Require(create(gpu_.device, &semaphore, nullptr, &acquired_), "acquire semaphore");
@@ -445,9 +450,12 @@ class Vulkan final : public Renderer {
     }
     const VkFenceCreateInfo fence{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
     Require(gpu_.DeviceProc<PFN_vkCreateFence>("vkCreateFence")(gpu_.device, &fence, nullptr, &done_), "upload fence");
+    // The uniform range starts at offset zero. The color copy skips it.
+    VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (depth_schedule_.camera) usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     const VkBufferCreateInfo upload{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = static_cast<VkDeviceSize>(size.width) * size.height * image_.Bytes(),
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        .size = ColorOffset() + static_cast<VkDeviceSize>(size.width) * size.height * image_.Bytes(),
+        .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     Require(gpu_.DeviceProc<PFN_vkCreateBuffer>("vkCreateBuffer")(gpu_.device, &upload, nullptr, &upload_), "upload buffer");
     VkMemoryRequirements need{};
     gpu_.DeviceProc<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(gpu_.device, upload_, &need);
@@ -457,9 +465,16 @@ class Vulkan final : public Renderer {
     Require(gpu_.DeviceProc<PFN_vkAllocateMemory>("vkAllocateMemory")(gpu_.device, &allocate, nullptr, &memory_), "upload memory");
     Require(gpu_.DeviceProc<PFN_vkBindBufferMemory>("vkBindBufferMemory")(gpu_.device, upload_, memory_, 0), "bind upload");
     Require(gpu_.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(gpu_.device, memory_, 0, VK_WHOLE_SIZE, 0, &mapped_), "map upload");
+    if (depth_schedule_.enabled || scene_fields_) {
+      depth_.Create(size, format_.format, images_, depth_schedule_.reversed, scene_fields_,
+                    depth_schedule_.camera ? upload_ : VK_NULL_HANDLE);
+      consecutive_ = false;
+    }
     image_.Resize(size.width);
     size_ = size;
   }
+
+  size_t ColorOffset() const { return depth_schedule_.camera ? sizeof(VulkanDepthScene::CameraInput) : 0; }
 
  public:
   void Configure(Size size, const MetadataSchedule& schedule, uint32_t frame, bool new_buffers, bool replay = false) {
@@ -519,7 +534,11 @@ class Vulkan final : public Renderer {
     }
     constexpr uint64_t timeout_ns = 5000000000ULL;
     Require(gpu_.DeviceProc<PFN_vkWaitForFences>("vkWaitForFences")(gpu_.device, 1, &done_, VK_TRUE, timeout_ns), "wait upload");
-    image_.Draw(pattern, mapped_, size_.width * image_.Bytes(), size_, frame, still);
+    if (depth_schedule_.camera) {
+      pattern.Draw(static_cast<uint8_t*>(mapped_) + ColorOffset(), size_.width * image_.Bytes(), size_, frame, still, true);
+    } else {
+      image_.Draw(pattern, mapped_, size_.width * image_.Bytes(), size_, frame, still);
+    }
     if (format_.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) {
       SwapRedBlue10(mapped_, static_cast<size_t>(size_.width) * size_.height);
     }
@@ -544,15 +563,35 @@ class Vulkan final : public Renderer {
         .image = images_.at(index_), .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     const auto transition = gpu_.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
     transition(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-    const VkBufferImageCopy copy{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+    const VkBufferImageCopy copy{.bufferOffset = ColorOffset(), .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .imageExtent = {size_.width, size_.height, 1}};
     gpu_.DeviceProc<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(
         cmd, upload_, barrier.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    const bool draw_depth = scene_fields_ || depth_schedule_.DrawAt(frame);
+    VkPipelineStageFlags color_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (draw_depth) {
+      // The RenderPass loads the color uploaded into this acquired image.
+      color_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+      barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      transition(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, color_stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+      const auto pan = still ? 0u : frame;
+      const auto box = depth_schedule_.camera ? Pattern::Foreground(size_, pan, true) : DepthScene::Foreground(signal_, size_, pan);
+      if (depth_schedule_.camera) {
+        // The same fence protects the coherent upload and its vertex uniforms.
+        const VulkanDepthScene::CameraInput camera{
+            DepthScene::Matrices(size_, box, depth_schedule_.reversed), DepthScene::Bounds(size_, box, true)};
+        std::memcpy(mapped_, &camera, sizeof(camera));
+      }
+      depth_.Draw(cmd, index_, size_, box, depth_schedule_, pan, consecutive_);
+      barrier.srcAccessMask = barrier.dstAccessMask;
+    }
     barrier.dstAccessMask = 0;
-    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.oldLayout = barrier.newLayout;
     barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    transition(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    transition(cmd, color_stage, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     Require(gpu_.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cmd), "end upload");
     Require(gpu_.DeviceProc<PFN_vkResetFences>("vkResetFences")(gpu_.device, 1, &done_), "reset upload");
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -561,6 +600,7 @@ class Vulkan final : public Renderer {
         .pWaitSemaphores = &acquired_, .pWaitDstStageMask = &stage, .commandBufferCount = 1, .pCommandBuffers = &cmd,
         .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered_[index_]};
     Require(gpu_.DeviceProc<PFN_vkQueueSubmit>("vkQueueSubmit")(gpu_.queue, 1, &submit, done_), "submit upload");
+    depth_.bound = draw_depth;
   }
 
   HRESULT Present() override {
@@ -575,6 +615,13 @@ class Vulkan final : public Renderer {
       TraceFse("present_lost", result);
     }
     if (result != VK_SUBOPTIMAL_KHR) Require(result, "present");
+    // A failed Present can retry the same stamp after a swapchain rebuild.
+    if (depth_schedule_.camera && depth_.bound) ++depth_.camera_frames;
+    if (scene_fields_ && depth_.bound) {
+      ++fields_.frames;
+      fields_.resets += !consecutive_;
+      consecutive_ = true;
+    }
     return (result == VK_SUCCESS ? S_OK : S_FALSE);
   }
 
@@ -628,6 +675,7 @@ class Vulkan final : public Renderer {
     if (!chain_) return VK_NULL_HANDLE;
     const auto idle = gpu_.DeviceProc<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(gpu_.device);
     if (replace) Require(idle, "wait for retired Vulkan swapchain");
+    depth_.Reset();
     if (exclusive_) {
       const auto result = release_exclusive_(gpu_.device, chain_);
       if (result == VK_SUCCESS) exclusive_ = false;
@@ -666,6 +714,9 @@ class Vulkan final : public Renderer {
   Signal signal_;
   SignalPattern image_;
   Fse fse_ = Fse::OFF;
+  DepthSchedule depth_schedule_;
+  bool scene_fields_ = false, consecutive_ = false;
+  SceneFieldCounts fields_;
   Fse attempt_ = Fse::OFF;
   bool exclusive_ = false;
   bool supported_ = false;
@@ -675,6 +726,7 @@ class Vulkan final : public Renderer {
   PFN_vkAcquireFullScreenExclusiveModeEXT acquire_exclusive_ = nullptr;
   PFN_vkReleaseFullScreenExclusiveModeEXT release_exclusive_ = nullptr;
   vk::VulkanContext gpu_;
+  VulkanDepthScene depth_{gpu_};
   PFN_vkSetHdrMetadataEXT set_device_ = nullptr;
   PFN_vkSetHdrMetadataEXT set_instance_ = nullptr;
   VkSurfaceFormatKHR format_{};

@@ -17,54 +17,82 @@ struct RenderPassAlternates {
 inline RenderPassAlternates render_pass_alternates;
 
 struct NativeDepthPassMetadata {
-  struct Attachment { uint32_t index; VkFormat format; VkImageLayout final_layout; bool separate_stencil; };
+  using Attachment = temporal_backend::vulkan::ClassicDepthAttachment;
   struct View { VkImage image; VkFormat format; VkImageSubresourceRange range; };
+  struct Velocity {
+    uint32_t index;
+    VkFormat format;
+    VkImageLayout layout;
+    bool cleared;
+  };
   std::shared_mutex mutex;
+  std::map<std::pair<VkDevice, VkRenderPass>, std::vector<Velocity>> velocities;
   std::map<std::pair<VkDevice,VkRenderPass>,std::vector<Attachment>> passes;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::map<std::pair<VkDevice, VkRenderPass>, DevDepthDeclaration> dev_declarations;
+#endif
   std::map<std::pair<VkDevice,VkFramebuffer>,std::vector<VkImageView>> buffers;
   std::map<std::pair<VkDevice,VkImageView>,View> views;
 };
 inline NativeDepthPassMetadata native_depth_pass;
-inline void BeginNativeDepthPass(VkCommandBuffer, const VkRenderPassBeginInfo&, VkRenderPass);
+inline void BeginNativeDepthPass(VkCommandBuffer, VkRenderPassBeginInfo&);
 inline void EndNativeDepthPass(VkCommandBuffer);
 template <typename Barrier>
 inline void ObserveNativeDepthImageBarriers(VkCommandBuffer, uint32_t, const Barrier*, bool publish_layout = true);
 
+// Defined with the Vulkan command observations below the native WSI entry points.
+inline void ForgetAttachmentDepthDevice(VkDevice device);
+
 inline void ForgetNativeDepthDevice(VkDevice device) {
+  ForgetAttachmentDepthDevice(device);
   std::unique_lock lock(native_depth_pass.mutex);
   const auto same=[&](const auto& entry) {return entry.first.first==device;};
+  std::erase_if(native_depth_pass.velocities, same);
   std::erase_if(native_depth_pass.passes,same);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::erase_if(native_depth_pass.dev_declarations, same);
+#endif
   std::erase_if(native_depth_pass.buffers,same);
   std::erase_if(native_depth_pass.views,same);
 }
 
+using temporal_backend::vulkan::NativeDepthPassFormat;
+
+// Adapt ReadPass and VelocityRank from MFG Unlocker vulkan_observer.cpp
+// (Michael Robles, MIT). Match the raw formats supported by our snapshot.
+inline uint32_t VelocityRankVk(VkFormat format) noexcept {
+  return ::scene_feed::live_policy::VelocityRank(temporal_backend::vulkan::VelocityFormat(format).view);
+}
+
 template <typename Info>
 inline void RememberNativeDepthPass(VkDevice device,VkRenderPass pass,const Info& source) {
-  std::vector<NativeDepthPassMetadata::Attachment> stored;
-  // No claimed proof for multiview or separate depth/stencil layouts.
-  if (source.pNext || !source.pAttachments || !source.attachmentCount || source.attachmentCount>32 || !source.pSubpasses)
-    return;
-  for(uint32_t sub=0;sub<source.subpassCount;++sub) {
-    if constexpr (requires { source.pSubpasses[sub].viewMask; }) {
-      if (source.pSubpasses[sub].viewMask || source.pSubpasses[sub].pNext) return;
+  auto stored = temporal_backend::vulkan::ClassicDepthPass(source);
+  std::vector<NativeDepthPassMetadata::Velocity> velocities;
+  if (source.pAttachments && source.pSubpasses) {
+    for (const auto& sub : std::span(source.pSubpasses, source.subpassCount)) {
+      if (!sub.pColorAttachments) continue;
+      for (const auto& ref : std::span(sub.pColorAttachments, sub.colorAttachmentCount)) {
+        if (ref.attachment >= source.attachmentCount) continue;
+        const auto& a = source.pAttachments[ref.attachment];
+        if (!VelocityRankVk(a.format) || a.storeOp != VK_ATTACHMENT_STORE_OP_STORE
+            || a.samples != VK_SAMPLE_COUNT_1_BIT || a.finalLayout == VK_IMAGE_LAYOUT_UNDEFINED
+            || std::ranges::find(velocities, ref.attachment, &NativeDepthPassMetadata::Velocity::index) != velocities.end()) continue;
+        velocities.push_back({ref.attachment, a.format, a.finalLayout, a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR});
+      }
     }
-    const auto* ref=source.pSubpasses[sub].pDepthStencilAttachment;
-    if (!ref || ref->attachment==VK_ATTACHMENT_UNUSED || ref->attachment>=source.attachmentCount) continue;
-    if constexpr (requires { ref->aspectMask; }) {
-      if (ref->pNext || (ref->aspectMask != 0 && ref->aspectMask != (VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT))) continue;
-    }
-    const auto& a=source.pAttachments[ref->attachment];
-    if (a.format!=VK_FORMAT_D24_UNORM_S8_UINT) continue;
-    if (a.storeOp!=VK_ATTACHMENT_STORE_OP_STORE) return;
-    if (a.flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT) return;
-    bool separate=false;
-    if constexpr (requires { a.pNext; }) separate=a.pNext!=nullptr;
-    if (std::ranges::none_of(stored,[&](const auto& x){return x.index==ref->attachment;}))
-      stored.push_back({ref->attachment,a.format,a.finalLayout,separate});
   }
+  if (stored.empty() && velocities.empty()) return;
   std::unique_lock lock(native_depth_pass.mutex);
+  if (!velocities.empty()) native_depth_pass.velocities.insert_or_assign({device, pass}, std::move(velocities));
   if (stored.size()==1 && native_depth_pass.passes.size()<4096)
     native_depth_pass.passes.insert_or_assign({device,pass},std::move(stored));
+}
+
+// Ordinary devices share the trampoline, but must not add or retire a
+// replacement device's alternate pass, framebuffer or image view.
+inline bool UsesRenderPassAlternates(VkDevice device) {
+  const auto owner = NativeWsiDeviceFor(device);
+  return owner && owner->dispatch.acquire_queue;
 }
 
 template <typename Fn, typename Info, typename Attachment>
@@ -74,12 +102,20 @@ inline VkResult CreateAlternateRenderPass(Fn create, VkDevice device, const Info
   const auto result = create(device, original, allocator, pass);
   if (result==VK_SUCCESS && original && pass) {
     try { RememberNativeDepthPass(device,*pass,*original); } catch (...) {}
+#if defined(NR_NEXUS_DEV_CONTROL)
+    try {
+      const auto declaration = DevDepthDeclaration::Describe(*original);
+      std::unique_lock lock(native_depth_pass.mutex);
+      if (native_depth_pass.dev_declarations.size() < 4096) {
+        native_depth_pass.dev_declarations.insert_or_assign({device, *pass}, declaration);
+      }
+    } catch (...) {}
+#endif
   }
-  const auto owner = NativeWsiDeviceFor(device);
   // Engines can create a render-pass layout before creating their first
   // window. Prepare the compatible form on a device with an actual reserved
   // presentation route, then select it only for a proved replacement image.
-  if (result != VK_SUCCESS || owner == nullptr || owner->dispatch.acquire_queue == VK_NULL_HANDLE) return result;
+  if (result != VK_SUCCESS || !UsesRenderPassAlternates(device)) return result;
   try {
     std::vector<Attachment> adjusted;
     RenderPassAlternates::Pass alternate;
@@ -161,7 +197,7 @@ inline void VKAPI_CALL HookedNativeDestroyRenderPass(VkDevice device, VkRenderPa
   const auto destroy = UnownedNativeEntry<PFN_vkDestroyRenderPass>("vkDestroyRenderPass", Slot);
   if (destroy == nullptr) return;
   VkRenderPass alternate = VK_NULL_HANDLE;
-  {
+  if (UsesRenderPassAlternates(device)) {
     std::unique_lock lock(render_pass_alternates.mutex);
     if (auto owner = render_pass_alternates.passes.extract(pass); !owner.empty()) {
       alternate = owner.mapped().alternate;
@@ -172,7 +208,11 @@ inline void VKAPI_CALL HookedNativeDestroyRenderPass(VkDevice device, VkRenderPa
   }
   {
     std::unique_lock lock(native_depth_pass.mutex);
+    native_depth_pass.velocities.erase({device, pass});
     native_depth_pass.passes.erase({device,pass});
+#if defined(NR_NEXUS_DEV_CONTROL)
+    native_depth_pass.dev_declarations.erase({device, pass});
+#endif
   }
   destroy(device, pass, allocator);
 }
@@ -187,11 +227,10 @@ inline VkResult VKAPI_CALL HookedNativeCreateFramebuffer(VkDevice device, const 
     try {
       std::unique_lock lock(native_depth_pass.mutex);
       const auto attachments = std::span(info->pAttachments, info->attachmentCount);
-      // Only D24S8 render passes produce a final-layout witness. Other
-      // packed views are tracked for SR sampling, not framebuffer matching.
+      // D32S8 views are tracked for SR sampling only.
       const bool has_depth = std::ranges::any_of(attachments, [device](VkImageView view) {
         const auto found = native_depth_pass.views.find({device, view});
-        return found != native_depth_pass.views.end() && found->second.format == VK_FORMAT_D24_UNORM_S8_UINT;
+        return found != native_depth_pass.views.end() && (NativeDepthPassFormat(found->second.format) || VelocityRankVk(found->second.format));
       });
       if (has_depth && native_depth_pass.buffers.size() < 8192) {
         native_depth_pass.buffers.emplace(std::make_pair(device, *framebuffer),
@@ -200,7 +239,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateFramebuffer(VkDevice device, const 
     } catch (...) {}
   }
   if (result == VK_SUCCESS && info->pAttachments != nullptr && info->attachmentCount != 0
-      && replacement_images.active.load(std::memory_order_relaxed)) {
+      && replacement_images.active.load(std::memory_order_relaxed) && UsesRenderPassAlternates(device)) {
     try {
       std::unique_lock lock(render_pass_alternates.mutex);
       const auto end = info->pAttachments + info->attachmentCount;
@@ -215,7 +254,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateFramebuffer(VkDevice device, const 
 template <size_t Slot>
 inline void VKAPI_CALL HookedNativeDestroyFramebuffer(VkDevice device, VkFramebuffer framebuffer,
     const VkAllocationCallbacks* allocator) {
-  {
+  if (UsesRenderPassAlternates(device)) {
     std::unique_lock lock(render_pass_alternates.mutex);
     render_pass_alternates.framebuffers.erase(framebuffer);
   }
@@ -234,7 +273,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateImageView(VkDevice device, const Vk
   if (create == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
   const auto result = create(device, info, allocator, view);
   if (result == VK_SUCCESS && info && view
-      && (info->format == VK_FORMAT_D24_UNORM_S8_UINT || info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)) {
+      && (NativeDepthPassFormat(info->format) || info->format == VK_FORMAT_D32_SFLOAT_S8_UINT || VelocityRankVk(info->format))) {
     try {
       std::unique_lock lock(native_depth_pass.mutex);
       if (native_depth_pass.views.size()<4096)
@@ -242,7 +281,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateImageView(VkDevice device, const Vk
             NativeDepthPassMetadata::View{info->image,info->format,info->subresourceRange});
     } catch (...) {}
   }
-  if (result == VK_SUCCESS && replacement_images.active.load(std::memory_order_relaxed)) {
+  if (result == VK_SUCCESS && replacement_images.active.load(std::memory_order_relaxed) && UsesRenderPassAlternates(device)) {
     try {
       std::shared_lock lock(replacement_images.mutex);
       if (replacement_images.images.contains(info->image)) {
@@ -256,7 +295,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateImageView(VkDevice device, const Vk
 }
 template <size_t Slot>
 inline void VKAPI_CALL HookedNativeDestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
-  {
+  if (UsesRenderPassAlternates(device)) {
     std::unique_lock lock(render_pass_alternates.mutex);
     render_pass_alternates.views.erase(view);
   }
@@ -274,8 +313,7 @@ inline void VKAPI_CALL HookedNativeCmdBeginRenderPass(VkCommandBuffer commands, 
   const auto begin = UnownedNativeEntry<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass", Slot);
   if (begin == nullptr) return;
   auto actual = *info;
-  actual.renderPass = CompatibleRenderPass(*info);
-  BeginNativeDepthPass(commands, actual, info->renderPass);
+  BeginNativeDepthPass(commands, actual);
   begin(commands, &actual, contents);
 }
 template <size_t Slot>
@@ -284,8 +322,7 @@ inline void VKAPI_CALL HookedNativeCmdBeginRenderPass2(VkCommandBuffer commands,
   const auto begin = UnownedNativeEntry<PFN_vkCmdBeginRenderPass2>("vkCmdBeginRenderPass2", Slot);
   if (begin == nullptr) return;
   auto actual = *info;
-  actual.renderPass = CompatibleRenderPass(*info);
-  BeginNativeDepthPass(commands, actual, info->renderPass);
+  BeginNativeDepthPass(commands, actual);
   begin(commands, &actual, subpass);
 }
 template <size_t Slot>
@@ -294,8 +331,7 @@ inline void VKAPI_CALL HookedNativeCmdBeginRenderPass2KHR(VkCommandBuffer comman
   const auto begin = UnownedNativeEntry<PFN_vkCmdBeginRenderPass2KHR>("vkCmdBeginRenderPass2KHR", Slot);
   if (begin == nullptr) return;
   auto actual = *info;
-  actual.renderPass = CompatibleRenderPass(*info);
-  BeginNativeDepthPass(commands, actual, info->renderPass);
+  BeginNativeDepthPass(commands, actual);
   begin(commands, &actual, subpass);
 }
 

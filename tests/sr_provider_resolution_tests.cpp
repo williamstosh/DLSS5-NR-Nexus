@@ -40,6 +40,8 @@ bool LegacyEnabled(HMODULE module) noexcept { return available && module == GetM
 bool fail = false;
 bool fail_range = false;
 Extent sdk_minimum = TARGET;
+Extent xess_plus = GAME;
+bool fail_plus = false;
 uint32_t optimal_calls = 0;
 ffxContext* last_context = nullptr;
 ffxApiHeader* last_next = nullptr;
@@ -126,13 +128,14 @@ TEST_EXPORT int32_t ffxFsr3GetRenderResolutionFromQualityMode(uint32_t* w, uint3
   inner_size = {*w, *h};
   return status;
 }
-TEST_EXPORT int32_t xessGetOptimalInputResolution(void*, const Extent*, uint32_t, Extent* best, Extent* low, Extent* high) {
+TEST_EXPORT int32_t xessGetOptimalInputResolution(void*, const Extent*, uint32_t mode,
+                                                 Extent* best, Extent* low, Extent* high) {
   ++optimal_calls;
   if (fail) return -7;
-  *best = GAME;
+  *best = (mode == 105 ? xess_plus : GAME);
   if (low) *low = sdk_minimum;
-  if (high) *high = UPPER;
-  return fail_range ? -9 : 0;
+  if (high) *high = (mode == 105 && xess_plus != GAME ? DISPLAY : UPPER);
+  return fail_range || (fail_plus && mode == 105) ? -9 : 0;
 }
 TEST_EXPORT int32_t xessGetInputResolution(void*, const Extent*, uint32_t, Extent* best) {
   if (fail) return -6;
@@ -257,8 +260,75 @@ int main() {
   CHECK(input(module, &DISPLAY, 106, &actual) == 0 && actual == ROUNDED);
   sr::global_ratio = 0;
   CHECK(ratio2(1) == 1.5f && input(module, &DISPLAY, 103, &actual) == 0 && actual == GAME);
+  {
+    // An application can enumerate every quality before selecting one.
+    // Neither a valid 1:1 input nor Performance belongs to the profile.
+    auto owner = sr::sizing::Register(sr::Source::FFX, sr::Api::DX12, module, context, 0, nullptr, DISPLAY);
+    CHECK(owner);
+    for (const auto profile : {BALANCED, QUALITY}) {
+      sr::profile_mode = profile;
+      for (uint32_t mode = 0; mode <= 4; ++mode) {
+        ratio_query.qualityMode = size_query.qualityMode = mode;
+        CHECK(query(&context, &ratio_query.header) == 0 && ratio == SdkRatio(mode));
+        CHECK(query(&context, &size_query.header) == 0 && actual == SdkSize(DISPLAY.width, DISPLAY.height, mode));
+        CHECK(ratio3(mode) == SdkRatio(mode) && (!mode || ratio2(mode) == SdkRatio(mode)));
+      }
+      CHECK(input(module, &DISPLAY, 103, &actual) == 0 && actual == GAME);
+    }
+    sr::profile_mode = UNKNOWN;
+  }
   sr::unified_ratio = false;
   CHECK(ratio2(1) == 2.f && ratio3(0) == 1.f);
+
+  // A quality request redirects the recommendation, never the game's SDK
+  // arguments. FFX Balanced is exactly 1.7x, not the DLSS 58% scale.
+  sr::requested_mode = static_cast<uint32_t>(BALANCED) + 1;
+  ratio_query.qualityMode = size_query.qualityMode = 1;
+  CHECK(query(&context, &ratio_query.header) == 0 && ratio == 1.7f && last_next == &version);
+  CHECK(query(&context, &size_query.header) == 0 && actual == SdkSize(DISPLAY.width, DISPLAY.height, 2));
+  CHECK(ratio_query.qualityMode == 1 && size_query.qualityMode == 1 && last_context == &context);
+  const auto requested = sr::SizeQuerySnapshot(sr::Source::FFX, QUALITY);
+  CHECK(requested.size_mode == 1 && requested.ratio_mode == 1 && requested.size_requested == BALANCED
+        && requested.ratio_requested == BALANCED && requested.original == GAME && requested.returned == actual
+        && requested.original_ratio == 1.5f && requested.returned_ratio == 1.7f && !requested.size_basis_points);
+  CHECK(ratio2(1) == 1.7f && ratio2(0) == 0.f && ratio3(1) == 1.7f && inner_ratio == 1.5f);
+  CHECK(size2(&actual.width, &actual.height, DISPLAY.width, DISPLAY.height, 1) == 0
+        && actual == SdkSize(DISPLAY.width, DISPLAY.height, 2));
+  CHECK(size3(&actual.width, &actual.height, DISPLAY.width, DISPLAY.height, 1) == 0
+        && actual == SdkSize(DISPLAY.width, DISPLAY.height, 2) && inner_size == GAME);
+  configure(BALANCED, 7500);
+  CHECK(ratio2(1) == 10000.f / 7500.f && query(nullptr, &size_query.header) == 0 && actual == UPPER);
+  sr::unified_ratio = true;
+  sr::global_ratio = 5000;
+  CHECK(ratio3(1) == 2.f && query(nullptr, &size_query.header) == 0 && actual == TARGET);
+  sr::unified_ratio = false;
+  sr::global_ratio = 0;
+  configure(BALANCED, 0);
+  sr::requested_mode = static_cast<uint32_t>(ULTRA_QUALITY_PLUS) + 1;
+  CHECK(ratio2(1) == 1.5f && query(nullptr, &size_query.header) == 0 && actual == GAME);
+  xess_plus = {1367, 767};
+  const auto before_target = optimal_calls;
+  CHECK(optimal(module, &DISPLAY, 103, &actual, &low, &high) == 0 && actual == xess_plus && low == TARGET && high == UPPER);
+  CHECK(input(module, &DISPLAY, 103, &actual) == 0 && actual == xess_plus && optimal_calls == before_target + 4);
+  const auto requested_xess = sr::SizeQuerySnapshot(sr::Source::XESS, QUALITY);
+  CHECK(requested_xess.size_mode == 103 && requested_xess.size_requested == ULTRA_QUALITY_PLUS
+        && requested_xess.original == GAME && requested_xess.returned == xess_plus && requested_xess.maximum == UPPER);
+  fail_plus = true;
+  CHECK(optimal(module, &DISPLAY, 103, &actual, &low, &high) == 0 && actual == GAME && low == TARGET && high == UPPER);
+  CHECK(input(module, &DISPLAY, 103, &actual) == 0 && actual == GAME);
+  fail_plus = false;
+  xess_plus = {1536, 864};
+  CHECK(input(module, &DISPLAY, 103, &actual) == 0 && actual == GAME);
+  const auto before_same = optimal_calls;
+  CHECK(optimal(module, &DISPLAY, 105, &actual, &low, &high) == 0 && actual == xess_plus
+        && optimal_calls == before_same + 1);
+  CHECK(optimal(module, &DISPLAY, 103, &actual, nullptr, &high) == 0 && actual == GAME
+        && optimal_calls == before_same + 2);
+  sr::enabled = false;
+  CHECK(input(module, &DISPLAY, 103, &actual) == 0 && actual == GAME && optimal_calls == before_same + 2);
+  sr::enabled = true;
+  sr::requested_mode = 0;
+  xess_plus = GAME;
 
   constexpr std::array modes{ULTRA_PERFORMANCE, PERFORMANCE, BALANCED, QUALITY,
                              ULTRA_QUALITY, ULTRA_QUALITY_PLUS, NATIVE_AA};

@@ -92,7 +92,7 @@ inline void Draw() {
     mask |= 1u << static_cast<uint32_t>(plan.groups[group].stage);
   }
   ImGui::BeginChild("gpu_comparison", ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 24.f), true);
-  ImGui::TextUnformatted(ui::Tr("Manual GPU comparison"));
+  ImGui::TextWrapped("%s", ui::Tr("Manual GPU comparison"));
   ImGui::BeginDisabled(active || !plan.valid || vulkan_present_seen.load() || stage_source_rr.load());
   const auto start = [&](bool baseline) {
     gpu_timers::comparison_settings = CaptureSettings;
@@ -101,18 +101,20 @@ inline void Draw() {
       gpu_timers::comparison_result = {};
     }
   };
-  if (ImGui::Button(ui::Tr("Capture baseline"))) start(true);
-  ImGui::SameLine();
+  if (ui::ActionButton(ui::Tr("Capture baseline"))) start(true);
+  ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Capture comparison")).x
+                     + ImGui::GetStyle().FramePadding.x * 2.f);
   bool baseline_ready = mask != 0 && engine.baseline_mask == mask;
   for (uint32_t stage = 0; stage < 3; ++stage) {
     if ((mask & (1u << stage)) != 0) baseline_ready &= engine.baseline[stage].status == comparison::Status::COMPLETE;
   }
   ImGui::BeginDisabled(!baseline_ready);
-  if (ImGui::Button(ui::Tr("Capture comparison"))) start(false);
+  if (ui::ActionButton(ui::Tr("Capture comparison"))) start(false);
   ImGui::EndDisabled();
   ImGui::EndDisabled();
-  ImGui::SameLine();
-  if (ImGui::Button(ui::Tr("Clear comparison"))) {
+  ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Clear comparison")).x
+                     + ImGui::GetStyle().FramePadding.x * 2.f);
+  if (ui::ActionButton(ui::Tr("Clear comparison"))) {
     engine.Reset();
     gpu_timers::comparison_result = {};
   }
@@ -125,31 +127,46 @@ inline void Draw() {
   }
   ImGui::TextWrapped("%s", ui::Tr(active ? "Collecting stable, GPU-complete samples..." : ReasonText(reason)));
   const bool comparable = gpu_timers::comparison_result.reason == comparison::Reason::NONE;
-  if (ImGui::BeginTable("gpu_ab_results", 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerH)) {
-    ImGui::TableSetupColumn(ui::Tr("GPU metric"), 0, 1.4f);
-    ImGui::TableSetupColumn(ui::Tr("Baseline A"));
-    ImGui::TableSetupColumn(ui::Tr("Comparison B"));
-    ImGui::TableSetupColumn(ui::Tr("B - A"));
-    ImGui::TableHeadersRow();
+  // Narrow docks and large fonts need the same comparisons without a horizontal scrollbar.
+  const float heading_width = ImGui::CalcTextSize(ui::Tr("GPU metric")).x
+      + ImGui::CalcTextSize(ui::Tr("Baseline A")).x + ImGui::CalcTextSize(ui::Tr("Comparison B")).x
+      + ImGui::CalcTextSize(ui::Tr("B - A")).x + 8.f * ImGui::GetStyle().CellPadding.x;
+  const bool compact = ImGui::GetContentRegionAvail().x < (std::max)(heading_width, ImGui::GetFontSize() * 30.f);
+  if (ImGui::BeginTable("gpu_ab_results", compact ? 1 : 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerH)) {
+    if (!compact) {
+      ImGui::TableSetupColumn(ui::Tr("GPU metric"), 0, 1.4f);
+      ImGui::TableSetupColumn(ui::Tr("Baseline A"));
+      ImGui::TableSetupColumn(ui::Tr("Comparison B"));
+      ImGui::TableSetupColumn(ui::Tr("B - A"));
+      ImGui::TableHeadersRow();
+    }
     const auto metric_cells = [&](const comparison::MetricComparison* metric,
                                   const comparison::Pass* const* dimensions = nullptr) {
       for (uint32_t side = 0; side < 2; ++side) {
-        ImGui::TableNextColumn();
+        if (compact) {
+          ImGui::TextWrapped("%s", ui::Tr(side == 0 ? "Baseline A" : "Comparison B"));
+        } else {
+          ImGui::TableNextColumn();
+        }
         if (metric != nullptr) {
           const auto& statistics = (side == 0 ? metric->a : metric->b);
-          ImGui::Text("%.3f ms", statistics.median_us / 1000.0);
+          ImGui::TextWrapped("%.3f ms", statistics.median_us / 1000.0);
           if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("MAD %.3f ms (%.1f%%)", statistics.mad_us / 1000.0, statistics.relative_mad * 100);
           }
         } else ImGui::TextUnformatted("--");
         if (dimensions != nullptr) {
-          if (dimensions[side] != nullptr) ImGui::Text("%ux%u", dimensions[side]->width, dimensions[side]->height);
+          if (dimensions[side] != nullptr) ImGui::TextWrapped("%ux%u", dimensions[side]->width, dimensions[side]->height);
           else ImGui::TextUnformatted("--");
         }
       }
-      ImGui::TableNextColumn();
+      if (compact) {
+        ImGui::TextWrapped("%s", ui::Tr("B - A"));
+      } else {
+        ImGui::TableNextColumn();
+      }
       if (metric != nullptr && metric->percent_valid) {
-        ImGui::Text("%+.3f ms\n%+.1f%%", metric->delta_us / 1000.0, metric->percent);
+        ImGui::TextWrapped("%+.3f ms\n%+.1f%%", metric->delta_us / 1000.0, metric->percent);
       } else ImGui::TextUnformatted("--\n--");
     };
     for (uint32_t id = 0; id < comparison::MAX_PASSES; ++id) {
@@ -169,15 +186,15 @@ inline void Draw() {
       }
       ImGui::TableNextRow();
       ImGui::TableNextColumn();
-      ImGui::Text("Pass %u / %s", id + 1, passes[0] != nullptr ? stage_plan::Name(static_cast<stage_plan::Stage>(actual_stage)) : "--");
-      ImGui::Text("%s: %s", ui::Tr("Request"), passes[0] != nullptr ? nr_model::PresetName(passes[0]->model) : "--");
+      ImGui::TextWrapped("Pass %u / %s", id + 1, passes[0] != nullptr ? stage_plan::Name(static_cast<stage_plan::Stage>(actual_stage)) : "--");
+      ImGui::TextWrapped("%s: %s", ui::Tr("Request"), passes[0] != nullptr ? nr_model::PresetName(passes[0]->model) : "--");
       metric_cells(metric, passes);
     }
     for (uint32_t stage = 0; stage < 3; ++stage) {
       ImGui::TableNextRow();
       ImGui::TableNextColumn();
-      ImGui::Text("%s / StageGroup", stage_plan::Name(static_cast<stage_plan::Stage>(stage)));
-      ImGui::Text("A %u/16 | B %u/16", static_cast<unsigned>(engine.baseline[stage].count), static_cast<unsigned>(engine.control[stage].count));
+      ImGui::TextWrapped("%s / StageGroup", stage_plan::Name(static_cast<stage_plan::Stage>(stage)));
+      ImGui::TextWrapped("A %u/16 | B %u/16", static_cast<unsigned>(engine.baseline[stage].count), static_cast<unsigned>(engine.control[stage].count));
       metric_cells(comparable && gpu_timers::comparison_result.stages[stage].selected
           ? &gpu_timers::comparison_result.stages[stage].total : nullptr);
     }
@@ -199,7 +216,7 @@ inline void Draw() {
       }
     }
   }
-  ImGui::Text(ui::Tr("Median; max MAD / median: A %.1f%% | B %.1f%%"), variation_a * 100, variation_b * 100);
+  ImGui::TextWrapped(ui::Tr("Median; max MAD / median: A %.1f%% | B %.1f%%"), variation_a * 100, variation_b * 100);
   ImGui::TextWrapped("%s", ui::Tr(advice && metric_reason == comparison::Reason::NONE
       ? "The lower-resolution pass measured less NGX GPU time. Check whether its image quality is acceptable."
       : ReasonText(comparable ? (metric_reason == comparison::Reason::NONE ? comparison::Reason::INSUFFICIENT_DIFFERENCE : metric_reason) : reason)));

@@ -29,6 +29,7 @@ enum class GameMode : uint8_t {
   UNKNOWN = 255,
 };
 inline constexpr size_t GAME_MODE_COUNT = static_cast<size_t>(GameMode::COUNT);
+inline constexpr uint32_t FIRST_XESS_MODE = 100;
 
 inline constexpr GameMode GameModeFor(Source source, uint32_t raw_mode) noexcept {
   using enum GameMode;
@@ -42,17 +43,32 @@ inline constexpr GameMode GameModeFor(Source source, uint32_t raw_mode) noexcept
     case Source::XESS: {
       constexpr std::array modes{ULTRA_PERFORMANCE, PERFORMANCE, BALANCED, QUALITY,
                                  ULTRA_QUALITY, ULTRA_QUALITY_PLUS, NATIVE_AA};
-      return raw_mode >= 100 && raw_mode - 100 < modes.size() ? modes[raw_mode - 100] : UNKNOWN;
+      return raw_mode >= FIRST_XESS_MODE && raw_mode - FIRST_XESS_MODE < modes.size()
+          ? modes[raw_mode - FIRST_XESS_MODE] : UNKNOWN;
     }
+    case Source::TEMPORAL:
+      // A replaced temporal dispatch has no provider quality query.
+      return UNKNOWN;
   }
   return UNKNOWN;
 }
 
 // Independent preferences in hundredths of a percent per axis. The common
-// scale runs from 3:1 (Ultra Performance) to native. Zero keeps the SDK reply.
+// scale runs from 3:1 (Ultra Performance) to native. Zero uses the mode default.
 inline std::array<std::atomic_uint32_t, GAME_MODE_COUNT> game_ratios{};
 inline std::atomic_bool unified_ratio{false};
 inline std::atomic_uint32_t global_ratio{0};
+// Zero follows the game. The settings editor has its own independent index.
+inline std::atomic_uint32_t requested_mode{0};
+
+// A live official profile can suggest a fallback without changing the
+// saved mode, the ratio editor, or the game's reported mode.
+inline std::atomic<GameMode> profile_mode{GameMode::UNKNOWN};
+
+inline GameMode RequestedMode(uint32_t value = requested_mode.load()) noexcept {
+  return value && value <= GAME_MODE_COUNT ? static_cast<GameMode>(value - 1) : GameMode::UNKNOWN;
+}
+
 // A preset can change the active scope and both sets of values together.
 // SDK queries must see one complete batch without taking the runtime lock.
 inline std::shared_mutex ratio_batch_mutex;
@@ -61,22 +77,109 @@ inline constexpr bool ValidRenderRatio(uint32_t value) noexcept {
   return value == 0 || (value >= 3333 && value <= 10000);
 }
 
+// Map a requested or submitted render area to a legal NGX quality.
+// This does not identify which mode the player selected in the game.
+inline constexpr int QualityFromDimensions(uint32_t render_width, uint32_t render_height,
+                                           uint32_t output_width, uint32_t output_height) noexcept {
+  if (render_width == 0 || render_height == 0 || render_width > output_width || render_height > output_height) {
+    return -1;
+  }
+  if (render_width == output_width && render_height == output_height) return 5;  // DLAA
+  // Match the recommendation boundaries for a dimension-derived mode.
+  const uint64_t input = render_width, output = output_width;
+  if (input * 8 >= output * 5) return 2;     // Quality
+  if (input * 50 >= output * 27) return 1;  // Balanced
+  if (input * 12 >= output * 5) return 0;   // Performance
+  return 3;                      // Ultra Performance
+}
+
+// NGX has no independent query object for a second mode. These are the
+// existing engine scale choices, subject to both SDK resolution bounds.
+inline constexpr uint32_t NativeModeRatio(GameMode mode) noexcept {
+  switch (mode) {
+    case GameMode::ULTRA_PERFORMANCE: return 3333;
+    case GameMode::PERFORMANCE: return 5000;
+    case GameMode::BALANCED: return 5800;
+    case GameMode::QUALITY: return 6667;
+    case GameMode::NATIVE_AA: return 10000;
+    default: return 0;
+  }
+}
+
 struct RatioSelection {
   GameMode mode = GameMode::UNKNOWN;
   uint32_t basis_points = 0;
   bool unified = false;
+  GameMode requested = GameMode::UNKNOWN;
+  GameMode profile = GameMode::UNKNOWN;
+  bool native_default = false;
+
+  bool Automatic() const noexcept { return !basis_points && requested == GameMode::UNKNOWN; }
+  uint32_t EngineRatio() const noexcept {
+    return basis_points ? basis_points : NativeModeRatio(Automatic() ? profile : requested);
+  }
+
+  bool WantsModeDefault() const noexcept {
+    return !basis_points && requested < GameMode::COUNT && requested != mode;
+  }
 };
 
-inline RatioSelection ResolveRatio(GameMode mode) noexcept {
+inline RatioSelection ResolveRatio(GameMode mode, bool native_default = false) noexcept {
   const std::shared_lock lock(ratio_batch_mutex);
-  if (!enabled.load() || mode >= GameMode::COUNT) return {.mode = mode};
+  if (!enabled.load() || (mode >= GameMode::COUNT && !native_default)) return {.mode = mode};
+  const auto index = requested_mode.load();
+  if (index > GAME_MODE_COUNT) return {.mode = mode};
+  const auto requested = RequestedMode(index);
+  const auto target = (requested == GameMode::UNKNOWN ? mode : requested);
   const bool unified = unified_ratio.load();
-  const auto value = (unified ? global_ratio.load() : game_ratios[static_cast<size_t>(mode)].load());
-  return {.mode = mode, .basis_points = (ValidRenderRatio(value) ? value : 0), .unified = unified};
+  if (!unified && target >= GameMode::COUNT) return {.mode = mode};
+  const auto value = (unified ? global_ratio.load() : game_ratios[static_cast<size_t>(target)].load());
+  if (!ValidRenderRatio(value)) return {.mode = mode};
+  // A known quality belongs to the game, including each mode of a menu
+  // probe. Only a mode-less native callback can use an official fallback.
+  const auto profile = native_default && !value && requested == GameMode::UNKNOWN
+      ? profile_mode.load(std::memory_order_acquire) : GameMode::UNKNOWN;
+  return {.mode = mode, .basis_points = value, .unified = unified, .requested = requested,
+          .profile = profile, .native_default = native_default};
 }
 
 inline RatioSelection ResolveRatio(Source source, uint32_t raw_mode) noexcept {
   return ResolveRatio(GameModeFor(source, raw_mode));
+}
+
+struct LegacyDlaaSelection {
+  uint32_t mode;
+  bool unified;
+};
+
+// Old standalone DLAA did not consult dormant SR ratios. Leave active SR
+// alone. Otherwise keep the scales saved and avoid activating a reduced size.
+inline constexpr LegacyDlaaSelection MigrateLegacyDlaa(bool sr_active, bool unified,
+                                                       uint32_t global, uint32_t native_aa) noexcept {
+  if (sr_active) return {.mode = 0u, .unified = unified};
+  const bool keep_global = unified && (global == 0u || global == 10000u);
+  const bool use_native = keep_global || native_aa == 0u || native_aa == 10000u;
+  return {.mode = use_native ? static_cast<uint32_t>(GameMode::NATIVE_AA) + 1u : 0u, .unified = keep_global};
+}
+
+// Neither a temporal pass nor a final image has an SDK quality query.
+// Only the game can resize an existing view. Never substitute same-size
+// antialiasing for requested upscaling, or upscaling for native AA.
+inline bool AllowsTemporalInput(bool native_size) noexcept {
+  const std::shared_lock lock(ratio_batch_mutex);
+  const auto index = requested_mode.load();
+  if (index > GAME_MODE_COUNT) return false;
+  const auto requested = RequestedMode(index);
+  const bool unified = unified_ratio.load();
+  if (!unified && requested == GameMode::UNKNOWN) return true;
+  const auto points = (unified ? global_ratio.load() : game_ratios[static_cast<size_t>(requested)].load());
+  if (!ValidRenderRatio(points)) return false;
+  if (points) return native_size == (points == 10000);
+  return requested == GameMode::UNKNOWN || native_size == (requested == GameMode::NATIVE_AA);
+}
+
+inline bool AllowPresentDlaa() noexcept {
+  return AllowsTemporalInput(true);
 }
 
 struct RenderExtent {
@@ -113,6 +216,13 @@ inline constexpr RenderExtent TargetRenderSize(uint32_t basis_points, RenderExte
   return result.width && result.height ? result : RenderExtent{};
 }
 
+// FidelityFX computes the quotient in float and truncates each axis.
+inline constexpr RenderExtent FfxRenderSize(float ratio, RenderExtent output) noexcept {
+  if (!(ratio >= 1.f && ratio <= 3.f) || output.width > INT32_MAX || output.height > INT32_MAX) return {};
+  return {static_cast<uint32_t>(static_cast<float>(output.width) / ratio),
+          static_cast<uint32_t>(static_cast<float>(output.height) / ratio)};
+}
+
 inline constexpr bool MatchesRenderSize(RenderExtent actual, RenderExtent target) noexcept {
   // The SDK and the engine can round a fractional result in opposite directions.
   const auto matches = [](uint32_t a, uint32_t b) {
@@ -132,6 +242,10 @@ struct QueryStatus {
   uint32_t ratio_basis_points = 0;
   bool size_unified = false;
   bool ratio_unified = false;
+  GameMode size_requested = GameMode::UNKNOWN;
+  GameMode ratio_requested = GameMode::UNKNOWN;
+  GameMode size_profile = GameMode::UNKNOWN;
+  bool native_default = false;
   RenderExtent output{}, original{}, returned{}, minimum{}, maximum{};
   float original_ratio = 0.f;
   float returned_ratio = 0.f;
@@ -143,26 +257,34 @@ struct Queries {
   QueryStatus latest;
   std::array<QueryStatus, GAME_MODE_COUNT> modes{};
 };
-inline std::array<Queries, static_cast<unsigned>(Source::XESS) + 1> queries{};
+inline std::array<Queries, static_cast<unsigned>(Source::TEMPORAL) + 1> queries{};
 }  // namespace resolution
 
-inline void RecordSizeQuery(Source source, uint32_t raw_mode, RatioSelection selection, RenderExtent output,
+inline QueryStatus RecordSizeQuery(Source source, uint32_t raw_mode, RatioSelection selection, RenderExtent output,
                             RenderExtent original, RenderExtent returned, RenderExtent minimum = {},
                             RenderExtent maximum = {}) noexcept {
-  if (selection.mode >= GameMode::COUNT) return;
+  if (selection.mode >= GameMode::COUNT && !selection.native_default) return {};
   auto& queries = resolution::queries[static_cast<unsigned>(source)];
   std::unique_lock lock(queries.mutex);
-  for (auto* item : {&queries.latest, &queries.modes[static_cast<size_t>(selection.mode)]}) {
+  // A provider default has no game quality slot and must not overwrite
+  // the last Performance / Balanced / Quality query made by the game.
+  auto* mode = selection.native_default ? nullptr : &queries.modes[static_cast<size_t>(selection.mode)];
+  for (auto* item : {&queries.latest, mode}) {
+    if (!item) continue;
     ++item->size_queries;
-    item->size_mode = static_cast<int>(raw_mode);
+    item->size_mode = selection.native_default ? -1 : static_cast<int>(raw_mode);
+    item->size_profile = selection.profile;
+    item->native_default = selection.native_default;
     item->size_basis_points = selection.basis_points;
     item->size_unified = selection.unified;
+    item->size_requested = selection.requested;
     item->output = output;
     item->original = original;
     item->returned = returned;
     item->minimum = minimum;
     item->maximum = maximum;
   }
+  return mode ? *mode : queries.latest;
 }
 
 inline void RecordRatioQuery(Source source, uint32_t raw_mode, RatioSelection selection,
@@ -175,6 +297,7 @@ inline void RecordRatioQuery(Source source, uint32_t raw_mode, RatioSelection se
     item->ratio_mode = static_cast<int>(raw_mode);
     item->ratio_basis_points = selection.basis_points;
     item->ratio_unified = selection.unified;
+    item->ratio_requested = selection.requested;
     item->original_ratio = original;
     item->returned_ratio = returned;
   }

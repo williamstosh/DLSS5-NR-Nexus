@@ -11,6 +11,21 @@ $work = Join-Path $scratch ([Guid]::NewGuid().ToString('N'))
 $cache = [IO.Path]::GetFullPath($SourceCache)
 $oldTemp = @($env:TEMP, $env:TMP, $env:TMPDIR)
 $oldTelemetry = $env:VSCMD_SKIP_SENDTELEMETRY
+$providerLock = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'provider-sources.json') -Raw | ConvertFrom-Json
+foreach ($entry in $providerLock.files) {
+  $file = Join-Path $PSScriptRoot $entry.path
+  if ((Get-Item -LiteralPath $file).Length -ne $entry.bytes -or
+      (Get-FileHash -LiteralPath $file).Hash -ine $entry.sha256) { throw "Provider source changed: $($entry.path)" }
+}
+function Copy-ProviderNotices {
+  param([string]$Directory)
+  $licenses = Join-Path $Directory 'licenses'
+  [IO.Directory]::CreateDirectory($licenses) | Out-Null
+  foreach ($entry in $providerLock.files | Where-Object { $_.path -match '^vendor/([^/]+)/LICENSE$' }) {
+    $name = $entry.path.Split('/')[1].ToUpperInvariant() + '.txt'
+    [IO.File]::Copy((Join-Path $PSScriptRoot $entry.path), (Join-Path $licenses $name), $true)
+  }
+}
 try {
   [IO.Directory]::CreateDirectory($work) | Out-Null
   $env:TEMP = $env:TMP = $env:TMPDIR = $work
@@ -20,12 +35,16 @@ try {
   $reuseLockPath = Join-Path $PSScriptRoot 'released-collector.lock.json'
   if (-not $DevControl -and -not $VerifyWriterMatch -and -not $PSBoundParameters.ContainsKey('SourceCache') -and (Test-Path -LiteralPath $reuseLockPath)) {
     $reuse = Get-Content -Raw -LiteralPath $reuseLockPath | ConvertFrom-Json -AsHashtable
-    $inputs = @('build.ps1', 'upstream.lock.json', 'standalone.patch', '.gitattributes')
-    $inputs += @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Extension -in '.cpp', '.hpp' -and $_.Name -notlike 'test-*' } | ForEach-Object Name)
+    $inputs = @('build.ps1', 'upstream.lock.json', 'standalone.patch', '.gitattributes', 'provider-sources.json')
+    $inputs += @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Recurse |
+      Where-Object { $_.Extension -in '.cpp', '.hpp', '.h' -and $_.Name -notlike 'test-*' } |
+      ForEach-Object { [IO.Path]::GetRelativePath($PSScriptRoot,$_.FullName).Replace('\','/') })
+    $inputs += @('../../presentmon_trace_ownership.hpp','../../presentmon_hardware.hpp','../../adapter_identity.hpp')
     $unchanged = $inputs.Count -eq $reuse.inputs.Count
     foreach ($name in $inputs) {
-      $relative = "tools/presentmon/$name"
-      $blob = & git -C $repo hash-object "--path=$relative" (Join-Path $PSScriptRoot $name)
+      $file = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $name))
+      $relative = [IO.Path]::GetRelativePath($repo,$file).Replace('\','/')
+      $blob = & git -C $repo hash-object "--path=$relative" $file
       if ($LASTEXITCODE -ne 0 -or $blob -cne $reuse.inputs[$name]) { $unchanged = $false; break }
     }
     if ($unchanged) {
@@ -48,6 +67,7 @@ try {
       }
       [IO.Directory]::CreateDirectory($output) | Out-Null
       [IO.File]::Copy($cached, (Join-Path $output 'nexus-presentmon.exe'), $true)
+      Copy-ProviderNotices $output
       Write-Host "Reused released PresentMon collector $($reuse.release): $($reuse.collectorSha256)"
       Get-Item -LiteralPath (Join-Path $output 'nexus-presentmon.exe')
       $target = (Resolve-Path -LiteralPath $work).Path
@@ -106,6 +126,7 @@ try {
   } finally { Pop-Location }
   [IO.Directory]::CreateDirectory($output) | Out-Null
   [IO.File]::Copy($exe,(Join-Path $output nexus-presentmon.exe),$true)
+  Copy-ProviderNotices $output
   Get-Item -LiteralPath (Join-Path $output nexus-presentmon.exe)
   $target = (Resolve-Path -LiteralPath $work).Path
   if ([IO.Path]::GetDirectoryName($target) -ne $scratch -or [IO.Path]::GetFileName($target) -notmatch '^[0-9a-f]{32}$') {

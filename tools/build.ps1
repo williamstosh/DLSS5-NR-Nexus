@@ -107,11 +107,19 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "dlss5 build failed: $LASTEXITCODE" }
     & (Join-Path $PSScriptRoot 'build-bridge.ps1') -RenodxRoot $taskSource -BuildDirectory $taskBuild -Configuration $Configuration -DevControl:$DevControl
     if (-not $ForTest) {
+        . (Join-Path $PSScriptRoot 'gameinput-package.ps1')
+        $null = Install-GameInputBuild -Root $taskRoot -OutputDirectory (Join-Path $taskBuild $Configuration)
         # Both ordinary and DEV candidates carry the same native, portable ETW collector.
         $taskMonitorDirectory = Resolve-NexusProjectPath -Root $taskRoot -Path (Join-Path $taskBuild "$Configuration/NR-Nexus/monitor")
         & (Join-Path $PSScriptRoot 'presentmon/build.ps1') -OutputDirectory $taskMonitorDirectory | Out-Null
         & $taskCmake -E copy_if_different (Join-Path $PSScriptRoot 'presentmon/LICENSE-PresentMon.txt') (Join-Path $taskMonitorDirectory 'LICENSE-PresentMon.txt')
         if ($LASTEXITCODE -ne 0) { throw 'PresentMon license deployment failed.' }
+        foreach ($taskName in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'scene-database-files.txt')) {
+            $taskDestination = Join-Path $taskBuild "$Configuration/NR-Nexus/Database/$taskName"
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskDestination))
+            & $taskCmake -E copy_if_different (Join-Path $taskRoot "database/$taskName") $taskDestination
+            if ($LASTEXITCODE -ne 0) { throw "Scene Feed database deployment failed: $taskName" }
+        }
         # A clean ReShade installation searches the base directory for effects.
         & $taskCmake -E copy_if_different (Join-Path $taskRoot 'distribution/NR Nexus.fx') (Join-Path $taskBuild "$Configuration/NR Nexus.fx")
         if ($LASTEXITCODE -ne 0) { throw "NR Nexus.fx deployment failed: $LASTEXITCODE" }
@@ -129,9 +137,9 @@ try {
         $null = Read-FrayxelBuildIdentity $taskRoot (Join-Path $taskFrayxelDir 'frayxel_d3d12.dll') $taskFrayxelReceipt
         # Both ordinary and DEV builds ship the same standalone performance worker.
         # Its SDK inputs are already prepared by setup-temporal; deploy only the
-        # two shared private runtimes and leave the research DA2 graph behind.
+        # two shared private inference runtimes.
         $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
-        foreach ($taskRuntime in @($taskTemporalLock.depth.runtime_files | Where-Object package -clike '*.dll')) {
+        foreach ($taskRuntime in @($taskTemporalLock.inference_runtime.runtime_files)) {
             $taskRuntimeSource = Join-Path $taskRoot ".local/temporal/$($taskRuntime.source)"
             if (-not (Test-Path -LiteralPath $taskRuntimeSource -PathType Leaf) -or (Get-FileHash -LiteralPath $taskRuntimeSource).Hash -ine $taskRuntime.sha256) {
                 throw "Missing or changed VFG Performance runtime: $($taskRuntime.source). Run setup-temporal.ps1."

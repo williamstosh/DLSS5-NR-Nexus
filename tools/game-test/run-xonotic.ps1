@@ -5,7 +5,7 @@ param(
     [ValidateRange(320,16384)][int]$Width = 1280,
     [ValidateRange(200,16384)][int]$Height = 720,
     [ValidateSet('Windowed','DesktopFullscreen','Fullscreen')][string]$DisplayMode = 'Windowed',
-    [ValidateSet('Follow','Borderless')][string]$FullscreenMode,
+    [ValidateSet('Follow','Borderless','Auto')][string]$FullscreenMode,
     [switch]$ProcessDpiAware,
     [ValidateRange(1,100)][int]$BenchmarkRuns = 3,
     [ValidateRange(0,1000000)][int]$BenchmarkPackets = 0,

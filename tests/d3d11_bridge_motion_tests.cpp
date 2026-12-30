@@ -80,6 +80,7 @@ int main() { return ProbeFormats(); }
 #include <d3dcompiler.h>
 #include <DirectXPackedVector.h>
 #include <nlohmann/json.hpp>
+#define NR_NEXUS_TEST_SCENE_INPUTS
 #include <dlssnr.hpp>
 #include "inline_execution_trace.hpp"
 // Reuse the established host types and checks, without executing its matrix.
@@ -129,6 +130,9 @@ struct ModelObservation {
   float jitter_y = 0.f;
   ID3D12Resource* motion = nullptr;
   float motion_scale_x = 0.f;
+  float motion_scale_y = 0.f;
+  renodx::addons::dlss5::temporal_guides::Rect motion_view, depth_view;
+  int depth_inverted = 0;
 };
 std::vector<ModelObservation> model_observations;
 uint32_t fail_model_call = 0;
@@ -287,7 +291,13 @@ NVSDK_NGX_Result NVSDK_CONV MotionEvaluateModel(ID3D12GraphicsCommandList* list,
       native::GetD3D12Resource(parameters, "DLSSNR.Depth"),
       native::GetD3D12Resource(parameters, "DLSSNR.ControlMask"),
       native::GetFloat(parameters, "DLSSNR.JitterOffsetX"), native::GetFloat(parameters, "DLSSNR.JitterOffsetY"),
-      native::GetD3D12Resource(parameters, "DLSSNR.MVec"), native::GetFloat(parameters, "DLSSNR.MVecScaleX")});
+      native::GetD3D12Resource(parameters, "DLSSNR.MVec"), native::GetFloat(parameters, "DLSSNR.MVecScaleX"),
+      native::GetFloat(parameters, "DLSSNR.MVecScaleY"),
+      {native::GetUInt(parameters, "DLSSNR.MVecSubrectBaseX"), native::GetUInt(parameters, "DLSSNR.MVecSubrectBaseY"),
+       native::GetUInt(parameters, "DLSSNR.MVecSubrectWidth"), native::GetUInt(parameters, "DLSSNR.MVecSubrectHeight")},
+      {native::GetUInt(parameters, "DLSSNR.DepthSubrectBaseX"), native::GetUInt(parameters, "DLSSNR.DepthSubrectBaseY"),
+       native::GetUInt(parameters, "DLSSNR.DepthSubrectWidth"), native::GetUInt(parameters, "DLSSNR.DepthSubrectHeight")},
+      native::GetInt(parameters, "DLSSNR.DepthInverted")});
   if (model_calls == fail_model_call) return NVSDK_NGX_Result_Fail;
   if (fail_model_width_once != 0 && model_observations.back().width == fail_model_width_once) {
     fail_model_width_once = 0;
@@ -427,6 +437,119 @@ std::vector<unsigned char> Read12(ID3D12Resource* texture, UINT pixel_bytes,
   readback->Unmap(0, nullptr);
   return result;
 }
+
+void CheckInlineGuideSelection(ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle,
+                               params::OwnedParameters& parameters) {
+  namespace sr = renodx::addons::dlss5::sr;
+  auto* color = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Color);
+  auto* output = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Output);
+  auto* motion = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_MotionVectors);
+  auto* depth = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Depth);
+  const auto old_legacy = native::present_guides.load();
+  const auto old_estimation = native::temporal_guide_estimation_enabled.load();
+  const auto old_policy = native::scene_motion_comparison.load();
+  const auto verify = [](ID3D12Resource* texture, ID3D12Resource* twin, uint32_t expected) {
+    Check(texture != nullptr, "an inline NR guide has a real D3D12 binding");
+    const auto bytes = Read12(texture, 4, texture == twin ? D3D12_RESOURCE_STATE_COMMON
+                                                        : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Check(!bytes.empty(), "an inline NR guide has a nonempty GPU image");
+    for (size_t offset = 0; offset < bytes.size(); offset += 4) {
+      Check(std::memcmp(bytes.data() + offset, &expected, 4) == 0, "inline NR reads the requested guide pixels");
+    }
+  };
+  const auto evaluate = [&](const NVSDK_NGX_Handle* source, bool accept, uint32_t expected_motion = 0,
+                            uint32_t expected_depth = 0, int expected_reset = -1) {
+    auto* game_motion = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_MotionVectors);
+    auto* game_depth = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Depth);
+    for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 12; ++attempt) {
+      ++native::present_generation;
+      const auto before = model_calls;
+      uint32_t sr_calls = 0;
+      bool redirected = false;
+      const auto result = native::Ngx11Evaluate(0, "inline guide policy", context, source, &parameters, [&] {
+        ++sr_calls;
+        auto* input = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Color);
+        redirected = input != color;
+        Check(params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_MotionVectors) == game_motion
+                  && params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Depth) == game_depth,
+            "SR keeps its game guides while NR substitutes its own guides");
+        context->CopySubresourceRegion(output, 0, 0, 0, 0, input, 0, nullptr);
+        return NVSDK_NGX_Result_Success;
+      });
+      Check(NVSDK_NGX_SUCCEED(result) && sr_calls == 1
+                && params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Color) == color,
+          "inline guide selection preserves SR and restores its Color");
+      WaitForGpu(native::bridge.fence_done12, native::bridge_submitted_value.load());
+      if (!accept) {
+        Check(model_calls == before && !redirected, "ineligible input runs SR alone in a mixed chain");
+        return;
+      }
+      if (model_calls != before + 2 || !redirected) continue;
+      for (uint32_t pass = 0; pass < 2; ++pass) {
+        const auto& set = native::bridge_sets.at(handle)[1 - pass];
+        const auto& observed = model_observations[before + pass];
+        Check(expected_reset < 0 || observed.reset == expected_reset,
+            "both inline histories reset on a source change and ignore legacy profile values");
+        Check((set.depth11 == nullptr) == !game_depth && (set.depth12 == nullptr) == !game_depth,
+            "missing game depth allocates no bridge twin");
+        Check(observed.motion_view.x == 0 && observed.motion_view.y == 0
+                  && observed.depth_view.x == 0 && observed.depth_view.y == 0,
+            "a synthetic guide cannot inherit stale subrect bases");
+        verify(observed.motion, set.motion12, expected_motion);
+        verify(observed.depth, set.depth12, expected_depth);
+      }
+      return;
+    }
+    Check(false, "both NR stages reach their model with the selected guides");
+  };
+
+  constexpr uint32_t game_motion = 0x34003400;  // RG16F (0.25, 0.25).
+  constexpr uint32_t game_depth = 0x3ec00000;   // R32F 0.375.
+  constexpr uint32_t plane = 0x3f000000;        // R32F 0.5.
+  native::temporal_guide_estimation_enabled.store(true);
+  native::scene_motion_comparison.store(0);
+  for (uint32_t legacy : {2u, 1u, 0u}) {
+    native::present_guides.store(legacy);
+    evaluate(handle, true, game_motion, game_depth, 0);
+  }
+  native::scene_motion_comparison.store(1);
+  native::present_guides.store(1);
+  evaluate(handle, true, 0, game_depth, 1);
+  native::present_guides.store(2);
+  evaluate(handle, true, 0, game_depth, 0);
+  native::scene_motion_comparison.store(0);
+  evaluate(handle, true, game_motion, game_depth, 1);
+  sr::FrameDx11 temporal{.source = sr::Source::TEMPORAL, .immediate = context, .color = {color},
+                         .motion = {motion}, .depth = {depth}, .output = {output}};
+  {
+    const sr::SourceScope scope(temporal.source, {}, UINT32_MAX, {}, sr::GameMode::UNKNOWN, &temporal);
+    native::present_guides.store(1);
+    evaluate(handle, true, game_motion, game_depth);
+    temporal.discovered_motion = true;
+    evaluate(handle, true, game_motion, game_depth);
+    temporal.motion.resource = color;
+    evaluate(handle, false);
+  }
+  parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(nullptr));
+  parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 5u);
+  evaluate(reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xd588}), false);
+  evaluate(handle, true, game_motion, plane);
+  native::scene_motion_comparison.store(1);
+  evaluate(handle, true, 0, plane);
+  native::present_guides.store(2);
+  evaluate(handle, true, 0, plane, 0);
+  parameters.Set(NVSDK_NGX_Parameter_MotionVectors, color);
+  evaluate(handle, false);
+  parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(nullptr));
+  evaluate(handle, false);
+  parameters.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
+  parameters.Set(NVSDK_NGX_Parameter_Depth, depth);
+  parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 0u);
+  native::scene_motion_comparison.store(old_policy);
+  native::temporal_guide_estimation_enabled.store(old_estimation);
+  native::present_guides.store(old_legacy);
+  std::cout << "PASS mixed DX11 NR guides, native SR isolation, temporal provenance and depth-only fallback\n";
+}
 }
 #include "d3d11_present_stage_resolution_cases.hpp"
 #include "d3d11_bridge_adaptive_cases.hpp"
@@ -440,6 +563,7 @@ int main(int argc, char** argv) {
   try {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
     if (argc == 3 && std::strcmp(argv[1], "--sr-runtime-dx11") == 0) return sr_runtime_dx11_cases::Run(argv[2]);
+    if (argc == 3 && std::strcmp(argv[1], "--sr-runtime-dx11-single") == 0) return sr_runtime_dx11_cases::Run(argv[2], true);
 #endif
 #if defined(NR_NEXUS_DEV_CONTROL)
     constexpr int dev = 1;
@@ -1610,6 +1734,7 @@ int main(int argc, char** argv) {
         }
         Check(native::bridge_timeouts.load() == timeouts_before, "all short gates released before the watchdog");
         {
+          OfflineMenuRuntime menu;
           struct Runtime final : OutputRuntimeFixture {
             explicit Runtime(host::Swapchain* owner) : OutputRuntimeFixture(false), owner(owner) {}
             uint64_t get_native() const override { return owner->get_native(); }
@@ -1634,7 +1759,6 @@ int main(int argc, char** argv) {
           application.queue.native = context.Get();
           nr::test::vk::CommandListApiStubs commands, other_commands;
           application.queue.immediate = &commands;
-          native::present_guides = native::kPresentGuidesOptional;
           native::present_frames = 0;
           native::independent_fg_enabled = 0;
           native::OnInitEffectRuntime(&runtime);
@@ -1802,8 +1926,6 @@ int main(int argc, char** argv) {
       namespace accumulation = renodx::addons::dlss5::look;
       namespace companion = renodx::addons::dlss5::temporal_backend::client;
       application.queue.native = raw_context;
-      native::debug_bypass_host_look.store(false);
-      native::look_accumulation_mode.store(0);
       {
         std::unique_lock lock(companion::modules.mutex);
         // The application clock requires the companion to be present. This
@@ -1811,8 +1933,88 @@ int main(int argc, char** argv) {
         companion::modules.current = std::make_shared<companion::Module>();
       }
       native::temporal_guide_estimation_enabled.store(false);
-      native::present_guides.store(native::kPresentGuidesOptional);
+      namespace scene = renodx::addons::dlss5::scene_feed;
+      {
+        namespace backend = renodx::addons::dlss5::temporal_backend;
+        const auto saved_target = target;
+        const auto& twins = native::bridge_sets.at(stream.Handle())[0];
+        auto reader = std::make_shared<companion::Module>();
+        reader->create = +[](const backend::CreateDx12* info, void** out) noexcept {
+          *out = info->device;
+          return backend::Result::READY;
+        };
+        reader->destroy = +[](void*) noexcept {};
+        reader->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+        reader->record_shared_guides = +[](void*, const backend::FrameDx12* source, backend::AmdFlowRefinement,
+            backend::OutputDx12* result, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+            backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+          *origin = source->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::UNAVAILABLE;
+          *result = {.result = source->native_motion ? backend::Result::READY : backend::Result::WARMING,
+              .motion = source->native_motion, .depth = source->native_depth, .source_color = source->color,
+              .source_generation = source->source_generation, .source_sequence = source->source_sequence,
+              .motion_ready = source->native_motion != nullptr, .depth_ready = source->native_depth != nullptr};
+          return result->result;
+        };
+        {
+          std::unique_lock lock(companion::modules.mutex);
+          reader.swap(companion::modules.current);
+        }
+        const auto guide = [&](DXGI_FORMAT format) {
+          ComPtr<ID3D12Resource> texture;
+          Check(native::CreateScratchTexture(native::bridge.device12, adaptive_output_width, adaptive_output_height, format,
+                    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, texture.GetAddressOf(),
+                    L"early NR fixture"), "allocate an independent normalized guide");
+          return texture;
+        };
+        const auto motion = guide(DXGI_FORMAT_R16G16_FLOAT);
+        const auto depth = guide(DXGI_FORMAT_R32_FLOAT);
+        companion::GuideSubmission submission;
+        companion::Delivery early;
+        target.temporal_source_generation = 4;
+        target.early_dx11_guide_queue = native::bridge.queue;
+        target.early_dx11_guides = &early;
+        target.scene_motion = scene::Source::NEUTRAL;
+        target.scene_depth = scene::Source::PLANE;
+        const auto check_field = [&](bool motion_only, bool stale) {
+          const auto sequence = ++target.temporal_source_sequence;
+          backend::FrameDx12 source{.color = twins.output12, .source_generation = 4, .source_sequence = sequence};
+          source.native_motion = motion_only ? motion.Get() : nullptr;
+          source.native_depth = motion_only ? nullptr : depth.Get();
+          Check(submission.Submit(native::bridge.queue, source, {}, &early, nullptr, 0, nullptr, {},
+                    nullptr, nullptr, {}, nullptr, nullptr, false, false, backend::DepthPolicy::FIXED_PLANE)
+                    && early.HasGuides(4, sequence), "submit a single normalized field before the color edit");
+          early.reconstructed_motion = motion_only;
+          early.discovered_depth = !motion_only;
+          if (stale) ++target.temporal_source_sequence;
+          native::PresentNrColorWrite written;
+          target.nr_color_write = &written;
+          const auto before = model_observations.size();
+          Check(frame() && consume() == healthy_pixels, "the two-pass group reaches the original application consumer");
+          target.nr_color_write = nullptr;
+          check_group(before, -1);
+          for (size_t i = before; i < model_observations.size(); ++i) {
+            const auto& binding = model_observations[i];
+            Check(binding.motion == (motion_only && !stale ? motion.Get() : twins.motion12)
+                      && binding.depth == (!motion_only && !stale ? depth.Get() : twins.depth12),
+                "both evaluations bind only the available current field and the remaining fallback");
+          }
+          Check(written.scene_motion == (motion_only && !stale ? scene::Source::RECONSTRUCTED : scene::Source::NEUTRAL)
+                    && written.scene_depth == (!motion_only && !stale ? scene::Source::DISCOVERED : scene::Source::PLANE),
+              "the actual two-pass color receipt preserves the individual field origins");
+        };
+        check_field(true, false);
+        check_field(false, false);
+        check_field(false, true);
+        target = saved_target;
+        std::unique_lock lock(companion::modules.mutex);
+        reader.swap(companion::modules.current);
+      }
+      native::debug_bypass_host_look.store(false);
+      native::look_accumulation_mode.store(0);
       native::stack_passes.store(1);
+      const auto nr_receipt = [&] {
+        return scene::Read(identity).consumers[static_cast<size_t>(scene::Consumer::NR)];
+      };
       native::look_accumulation_ms.store(accumulation::kAccumulationMaxMs);
       native::dedupe_mode.store(renodx::addons::dlss5::kDedupePerEvaluate);
       native::ngx11_slot_real[0].create = reinterpret_cast<void*>(&MotionCreateSource);
@@ -1879,6 +2081,10 @@ int main(int argc, char** argv) {
               "the current native capture actually reaches the widened, completed Bridge Present");
           Check(model_observations.back().jitter_x == 0.f && model_observations.back().jitter_y == 0.f,
               "ordinary Present does not pass game raster jitter to the de-jittered NR model");
+          const auto receipt = nr_receipt();
+          Check(receipt.sequence == stream.application_sequence && receipt.motion == scene::Source::GAME
+                    && receipt.depth == scene::Source::GAME,
+              "only the delivered NR model publishes this application's game motion and depth");
         }
         return delivered;
       };
@@ -1934,6 +2140,435 @@ int main(int argc, char** argv) {
                     < stream.temporal_source.pair.current.source.sequence && consume() == current,
           "missing jitter on the same source leaves the previous observation and preserves exact current RGBA");
       std::cout << "PASS FG-off D3D11 Present native SR jitter, actual history and current-only partial-jitter fallback\n";
+
+      native::look_accumulation_mode.store(0);
+      using Rect = renodx::addons::dlss5::temporal_guides::Rect;
+      const Rect full{.width = adaptive_output_width, .height = adaptive_output_height};
+      const Rect render{.width = width, .height = height};
+      const auto matches = [&](uint64_t epoch, uint32_t w, uint32_t h) {
+        return native::SceneFieldsMatchDx11({.frame = {.sequence = 7, .epoch = epoch,
+                                                       .width = full.width, .height = full.height},
+                                             .width = w, .height = h}, 3, 7, full.width, full.height);
+      };
+      Check(matches(3, render.width, render.height) && matches(3, full.width, full.height)
+                && !matches(2, render.width, render.height) && !matches(3, 0, render.height)
+                && !matches(3, full.width, full.height + 1),
+          "decoded guides require the current generation and a bounded render grid");
+      std::vector<uint32_t> uv_pixels(width * height, 0x3000B400u);
+      std::vector<float> reversed_z(width * height, .75f);
+      uv_pixels.back() = 0xB0003400u;
+      reversed_z.back() = .125f;
+      const auto low_motion = make_texture(width, height, DXGI_FORMAT_R16G16_FLOAT,
+          D3D11_BIND_SHADER_RESOURCE, uv_pixels.data(), width * sizeof(uint32_t));
+      const auto low_depth = make_texture(width, height, DXGI_FORMAT_R32_FLOAT,
+          D3D11_BIND_SHADER_RESOURCE, reversed_z.data(), width * sizeof(float));
+      namespace upscaler = renodx::addons::dlss5::sr;
+      enum class Link { NONE, EXACT, COLOR, DEPTH, PHASE, SECOND, CUT };
+      const auto private_output = make_texture(full.width, full.height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, output_pixels.data(), full.width * 8);
+      {
+        // No SR replacement, no independent FG and no decoded scene. The
+        // game's successful NGX call writes a private intermediate on the
+        // immediate context before the ordinary application composites it.
+        const bool saved_discovery = scene::Enabled();
+        const bool saved_hooks = native::hooks_enabled.exchange(true);
+        const bool saved_sr = upscaler::enabled.exchange(false);
+        namespace activity = upscaler::provider_activity;
+        const auto* saved_reader = activity::original_reader11.exchange(&native::original_reader11);
+        const auto provider = activity::OriginalContext::Create();
+        Check(provider != nullptr, "allocate original FFX fixture context");
+        const auto padded = make_texture(full.width + 8, full.height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0);
+        enum class Guides11 { PAIR, MOTION, DEPTH, PADDED };
+        const auto original_frame = [&](bool second_view, bool failed, bool ffx = false, bool without_timeline = false,
+                                        Guides11 fields = Guides11::PAIR) {
+          const bool expect_motion = fields != Guides11::DEPTH;
+          const bool expect_depth = fields != Guides11::MOTION;
+          const bool padded_output = (ffx && without_timeline) || fields == Guides11::PADDED;
+          for (uint32_t i = 0; i < native::kContractDebounceFrames + 8; ++i) {
+            ++native::present_generation;
+            const auto calls = model_calls;
+            auto inputs = sr;
+            inputs.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(padded_output ? padded.Get() : private_output.Get()));
+            inputs.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, .25f);
+            inputs.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, -.25f);
+            uint64_t sequence = 0;
+            if (ffx) {
+              const auto ticket = activity::BeginOriginal11(provider);
+              const activity::OriginalScope11 section(ticket, raw_context);
+              upscaler::FrameDx11 frame{.source = upscaler::Source::FFX, .context = 79, .immediate = raw_context,
+                  .color = {output.Get()}, .motion = {guide.Get()}, .depth = {present_depth.Get()},
+                  .output = {padded_output ? padded.Get() : private_output.Get()},
+                  .render_width = full.width, .render_height = full.height,
+                  .output_width = full.width, .output_height = full.height, .jitter_x = .25f, .jitter_y = -.25f};
+              auto alias = frame;
+              alias.depth = alias.color;
+              Check(section.Ready() && !section.Observe(alias), "an aliased original descriptor grants no guide read");
+              raw_context->UpdateSubresource(private_output.Get(), 0, nullptr, output_pixels.data(), full.width * 8, 0);
+              if (padded_output) raw_context->CopySubresourceRegion(padded.Get(), 0, 0, 0, 0, private_output.Get(), 0, nullptr);
+              if (!expect_motion) frame.mv_scale_y = 0.f;
+              if (!expect_depth) frame.depth = {};
+              Check(section.Observe(frame), "an accepted FFX original uses the same private Bridge capture");
+              sequence = ticket.sequence;
+            } else {
+              Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "original offscreen NGX", context.Get(), sr_handle, &inputs, [&] {
+                      raw_context->UpdateSubresource(private_output.Get(), 0, nullptr, output_pixels.data(), full.width * 8, 0);
+                      if (padded_output) {
+                        raw_context->CopySubresourceRegion(padded.Get(), 0, 0, 0, 0, private_output.Get(), 0, nullptr);
+                      }
+                      return NVSDK_NGX_Result_Success;
+                    })), "registered game SR finishes without a translation scope");
+              sequence = native::features.at(sr_handle).sr_sequence;
+            }
+            const auto capture = std::ranges::find_if(native::present_guide_sets, [&](const auto& set) {
+              return set.source_handle == (ffx ? nullptr : sr_handle) && set.sr_sequence == sequence && set.serial
+                  && (!ffx || (set.provider11.sequence == sequence && set.contract.sr_binding.source == upscaler::Source::FFX));
+            });
+            Check(capture != std::end(native::present_guide_sets)
+                      && (capture->motion11 != nullptr) == expect_motion && (capture->depth11 != nullptr) == expect_depth
+                      && (capture->native_motion_source != 0) == expect_motion && (capture->native_depth_source != 0) == expect_depth
+                      && !capture->output && !capture->dx11_ordered_sr_output && !capture->dx11_scene.color,
+                  "an ordinary candidate acquires no direct output, translated scene or FG rights");
+            if (second_view) {
+              native::ObserveUpstreamDx11({.source = upscaler::Source::FFX, .context = 1, .immediate = raw_context,
+                  .output = {.resource = private_output.Get()}, .output_width = full.width, .output_height = full.height});
+            }
+            if (failed && ffx) {
+              activity::BeginOriginal11(provider);
+              Check(!capture->CurrentSrSource(), "a newer original attempt revokes an unconsumed FFX pair");
+            } else if (failed) {
+              Check(NVSDK_NGX_FAILED(native::Ngx11Evaluate(0, "failed later call", context.Get(), sr_handle, &inputs,
+                    [] { return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature; })), "a failed later call invalidates the sequence");
+            }
+            if (padded_output) {
+              Check(capture->output_width == full.width && capture->output_height == full.height,
+                    "ordinary NR uses the SDK active view, not the padded allocation");
+              const D3D11_BOX area{0, 0, 0, full.width, full.height, 1};
+              raw_context->CopySubresourceRegion(backbuffer, 0, 0, 0, 0, padded.Get(), 0, &area);
+              Check(!capture->dx11_full_sr_output, "the SDK grid need not fill the allocation used by the compositor");
+            } else {
+              raw_context->CopyResource(backbuffer, private_output.Get());
+            }
+            const auto attempt = native::BeginOrdinaryPresentAttempt(&application.queue, &application);
+            native::ObserveTemporalApplication(&application.queue, &application, native::SteadyNowNs(), nullptr, true);
+            const auto* immediate = renodx::utils::directx::NativeIdentity(raw_context);
+            const bool accept = !second_view && !failed;
+            const auto other = reinterpret_cast<uintptr_t>(&inputs);
+            if (accept) {
+              // An unrelated window and missing observer metadata do not
+              // revoke the copies already ordered on the game context.
+              rate::RegisterPresentOutput(other, identity.device, other, std::array{other});
+              stream.present_sr_activity = {};
+              if (without_timeline) {
+                // Erase optional information after a real snapshot. NR has
+                // no dependency on the monitor, camera or source label.
+                stream.temporal_source_new = false;
+                capture->sr_source = {};
+                capture->sr_configuration = 0;
+                capture->dx11_full_sr_output = false;
+              }
+              if (expect_motion && expect_depth) {
+                Check(!stream.scene_observing, "the SDK pair already supplies the requested scene fields");
+              }
+            }
+            Check(native::ConflictingNrCapture11(stream, *capture, immediate, identity, buffer) == !accept
+                      && native::ConflictingNrCapture11(stream, *capture, device.Get(), identity, buffer),
+                "only a conflicting immediate, superseding pass or invalidated lifetime blocks the current SDK pair");
+            // The game's padded composition also uses CopySubresourceRegion.
+            // Count only the Bridge's later copy into the application buffer.
+            const auto copies = copy_backs;
+            auto* const copied_motion = capture->motion11;
+            auto* const copied_depth = capture->depth11;
+            native::RunPresentPath(&application.queue, &application, false, native::OrdinaryPresentColorTurn::PRESENT);
+            native::EndOrdinaryPresentAttempt(attempt);
+            if (accept) rate::DestroyPresentOutput(other);
+            if (model_calls == calls || copy_backs == copies) continue;
+            const auto& twins = native::bridge_sets.at(stream.Handle())[0];
+            WaitForGpu(native::bridge.fence_done12, twins.last_value);
+            const auto receipt = nr_receipt();
+            if (!without_timeline) {
+              Check(receipt.sequence == stream.application_sequence
+                        && receipt.motion == (accept && expect_motion ? scene::Source::GAME : scene::Source::NEUTRAL)
+                        && receipt.depth == (accept && expect_depth ? scene::Source::GAME : scene::Source::PLANE),
+                    "the active application reports only the resources actually delivered");
+            }
+            const auto* input_motion = params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_MotionVectors);
+            const auto* input_depth = params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_Depth);
+            const auto& actual = model_observations.back();
+            std::cout << "OBS Bridge original ffx=" << ffx << " multiple=" << second_view << " failed=" << failed
+                      << " timeline=" << !without_timeline << " fields=" << static_cast<int>(fields)
+                      << " calls=" << model_calls - calls << " copies=" << copy_backs - copies
+                      << " app=" << (input_motion == copied_motion) << (input_depth == copied_depth)
+                      << " neutral=" << (input_motion == stream.neutral_motion11) << (input_depth == stream.neutral_depth11)
+                      << " twins=" << (actual.motion == twins.motion12) << (actual.depth == twins.depth12) << '\n';
+            Check(model_calls == calls + 1 && copy_backs == copies + 1, "one NR model and one Bridge copy-back");
+            Check(input_motion == (accept && expect_motion ? copied_motion : stream.neutral_motion11),
+                  "the Bridge reads the current game's motion or the fixed motion texture");
+            Check(input_depth == (accept && expect_depth ? copied_depth : stream.neutral_depth11),
+                  "the Bridge reads the current game's depth or the fixed depth texture");
+            Check(actual.motion == twins.motion12 && actual.depth == twins.depth12,
+                  "the NR model reads both Bridge twins");
+            return;
+          }
+          Check(false, "original offscreen NGX reaches actual single-pass copy-back");
+        };
+        scene::SetEnabled(false);
+        original_frame(false, false, false, true);
+        original_frame(false, false, true, true);
+        original_frame(false, false, true, false, Guides11::DEPTH);
+        original_frame(false, false, true, false, Guides11::MOTION);
+        original_frame(false, false, false, false, Guides11::PADDED);
+        original_frame(false, false);
+        original_frame(true, false);
+        original_frame(false, true);
+        original_frame(false, false, true);
+        original_frame(false, true, true);
+        original_frame(true, false, true);
+        scene::SetEnabled(true);
+        original_frame(false, false, true);
+        original_frame(false, false);
+        activity::original_reader11.store(saved_reader);
+        scene::SetEnabled(saved_discovery);
+        native::hooks_enabled.store(saved_hooks);
+        upscaler::enabled.store(saved_sr);
+        std::cout << "PASS DX11 original NGX offscreen Present NR, second view and stale-sequence veto, recovery\n";
+      }
+      NVSDK_NGX_Handle* translated_handle = nullptr;
+      auto translated = sr;
+      translated.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(private_output.Get()));
+      translated.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+          int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+              | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
+      translated.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, 0u);
+      translated.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, 0u);
+      translated.Set(NVSDK_NGX_Parameter_Reset, 0);
+      struct DecodedCase {
+        uint32_t legacy = 0;
+        bool stale = false, wrong_output = false, force_flow = false, taau = false;
+        bool game_motion = false, game_depth = false;
+        bool audited = false, no_motion = false, no_depth = false, reset_history = false;
+        Link link = Link::NONE;
+      };
+      const auto decoded_frame = [&](DecodedCase test) {
+        // Only the later successful SDK pass supersedes this capture.
+        // Decoder disagreement affects display attribution, not the SDK pair.
+        if (test.link != Link::NONE && test.link != Link::SECOND) test.game_motion = test.game_depth = true;
+        native::present_guides.store(test.legacy);
+        native::temporal_guide_estimation_enabled.store(test.force_flow);
+        native::scene_motion_comparison.store(test.force_flow ? 1u : 0u);
+        const auto grid = (test.taau ? render : full);
+        const auto& motion = (test.taau ? low_motion : present_motion);
+        const auto& depth = (test.taau ? low_depth : present_depth);
+        const bool aligned = !test.stale && !test.wrong_output;
+        const bool use_game_motion = test.game_motion && !test.force_flow;
+        const bool supplied = aligned && !test.game_motion && !test.force_flow && !test.no_motion;
+        const bool discover = aligned && !test.game_depth && !test.no_depth;
+        const auto before = nr_receipt();
+        const auto outside = native::guide_depth_window_outside_frames.load();
+        for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8; ++attempt) {
+          const auto calls = model_calls;
+          const auto copies = copy_backs;
+          ++native::present_generation;
+          const auto write = [&] {
+            raw_context->UpdateSubresource(backbuffer, 0, nullptr, output_pixels.data(), adaptive_output_width * 8, 0);
+            return NVSDK_NGX_Result_Success;
+          };
+          ID3D11Texture2D* game_motion = nullptr;
+          ID3D11Texture2D* game_depth = nullptr;
+          const bool offscreen = test.link != Link::NONE;
+          if (test.game_motion || test.game_depth || offscreen) {
+            const auto* const handle = offscreen ? translated_handle : sr_handle;
+            std::optional<upscaler::SourceScope> scope;
+            if (offscreen) scope.emplace(upscaler::Source::FFX, upscaler::ReadSettings());
+            auto inputs = offscreen ? translated : sr;
+            inputs.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, .25f);
+            inputs.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, -.25f);
+            if (!offscreen && !test.game_motion) inputs.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(nullptr));
+            if (!offscreen && !test.game_depth) inputs.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(nullptr));
+            Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "Present mixed guides", context.Get(), handle, &inputs, [&] {
+              if (!offscreen) return write();
+              raw_context->UpdateSubresource(private_output.Get(), 0, nullptr, output_pixels.data(), full.width * 8, 0);
+              return NVSDK_NGX_Result_Success;
+            })), "the game writes this application's SR output before Present");
+            if (offscreen) {
+              scope.reset();
+              write();
+              if (test.link == Link::SECOND) {
+                native::ObserveUpstreamDx11({.source = upscaler::Source::XESS,
+                    .context = reinterpret_cast<uintptr_t>(handle), .immediate = raw_context,
+                    .output = {.resource = private_output.Get()}, .output_width = full.width, .output_height = full.height});
+              }
+            }
+            const auto sequence = native::features.at(handle).sr_sequence;
+            const auto capture = std::ranges::find_if(native::present_guide_sets, [&](const auto& set) {
+              return set.source_handle == handle && set.sr_sequence == sequence && set.serial != 0;
+            });
+            Check(capture != std::ranges::end(native::present_guide_sets), "the SR observation captures individual fields");
+            if (offscreen) Check(!capture->output && !capture->dx11_ordered_sr_output
+                    && capture->dx11_scene.color && capture->dx11_scene.depth,
+                "the translated scene owns no presentation color or FG guide route");
+            game_motion = capture->motion11;
+            game_depth = capture->depth11;
+          } else {
+            write();
+          }
+          const auto present = native::BeginOrdinaryPresentAttempt(&application.queue, &application);
+          native::ObserveTemporalApplication(&application.queue, &application, native::SteadyNowNs(), nullptr, true);
+          Check(stream.temporal_source_new && stream.temporal_source.pair.continuous, "decoded guide fixture observes a new application");
+          stream.scene_fields = scene::dx11::ue4::Fields{
+              .frame = {.sequence = stream.application_sequence - test.stale, .epoch = identity.generation,
+                        .width = full.width + test.wrong_output, .height = full.height},
+              .width = grid.width, .height = grid.height, .jitter_x = -.375f, .jitter_y = .125f,
+              .motion = motion, .depth = depth, .discovered_motion = test.audited, .jitter_known = !test.audited};
+          if (offscreen) {
+            // Supply only the observer's same-frame UE4 pass evidence. The
+            // model must still use the actual, independently cloned resources.
+            auto& fields = *stream.scene_fields;
+            fields.color_id = scene::dx11::internal::SurfaceId(test.link == Link::COLOR ? private_output.Get() : output.Get());
+            fields.depth_id = scene::dx11::internal::SurfaceId(test.link == Link::DEPTH ? low_depth.Get() : present_depth.Get());
+            fields.jitter_x = test.link == Link::PHASE ? -.25f : .25f;
+            fields.jitter_y = -.25f;
+            stream.nr_scene_view = test.link != Link::CUT;
+          }
+          const auto sr_status = [&] {
+            return native::DescribeSrOutput(scene::Read(identity), stream.application_time_ns, &stream, nullptr);
+          };
+          if (offscreen) Check(!sr_status().size.Valid(), "an unconsumed scene pair cannot publish the SR size");
+          if (test.reset_history) stream.temporal_game_reset = true;
+          if (test.no_motion) stream.scene_fields->motion.Reset();
+          if (test.no_depth) stream.scene_fields->depth.Reset();
+          native::RunPresentPath(&application.queue, &application, false, native::OrdinaryPresentColorTurn::PRESENT);
+          native::EndOrdinaryPresentAttempt(present);
+          const auto receipt = nr_receipt();
+          if (model_calls == calls || copy_backs == copies) {
+            Check(receipt.sequence == before.sequence, "preparation alone has no model receipt");
+            if (offscreen) Check(!sr_status().size.Valid(), "preparation alone cannot publish a translated path");
+            continue;
+          }
+          const auto& model = model_observations.back();
+          const auto& twins = native::bridge_sets.at(stream.Handle())[0];
+          WaitForGpu(native::bridge.fence_done12, twins.last_value);
+          std::cout << "DX11 NR decoded frame=" << stream.application_sequence << " receipt=" << receipt.sequence
+                    << " motion=" << scene::Name(receipt.motion) << " depth=" << scene::Name(receipt.depth)
+                    << " motion_grid=" << model.motion_view.width << 'x' << model.motion_view.height
+                    << " depth_grid=" << model.depth_view.width << 'x' << model.depth_view.height
+                    << " inverted=" << model.depth_inverted << " color=" << model.width << 'x' << model.height
+                    << " scale=" << model.motion_scale_x << " jitter=" << model.jitter_x << ',' << model.jitter_y
+                    << " calls=" << model_calls - calls << " copies=" << copy_backs - copies << '\n';
+          Check(model_calls == calls + 1 && copy_backs == copies + 1 && model.motion && model.depth,
+              "decoded guides reach a single D3D11 bridge model and color write");
+          const auto expected_motion = (supplied ? grid : full);
+          const auto expected_depth = (discover ? grid : full);
+          Check(model.motion == twins.motion12 && model.depth == twins.depth12
+                    && model.motion_view == expected_motion && model.depth_view == expected_depth
+                    && model.motion->GetDesc().Width == expected_motion.width && model.motion->GetDesc().Height == expected_motion.height
+                    && model.depth->GetDesc().Width == expected_depth.width && model.depth->GetDesc().Height == expected_depth.height
+                    && native::guide_depth_window_outside_frames.load() == outside
+                    && model.width == full.width && model.height == full.height,
+              "the DX11 bridge preserves both unpadded guide grids and the output-size color");
+          Check(model.motion_scale_x == (use_game_motion ? 1.f : static_cast<float>(expected_motion.width))
+                    && model.motion_scale_y == (use_game_motion ? 1.f : static_cast<float>(expected_motion.height))
+                    && model.jitter_x == 0.f && model.jitter_y == 0.f && model.depth_inverted == (offscreen || !test.game_depth),
+              "UV motion scales by the bound grid, current color has no jitter and the current depth convention is preserved");
+          if (test.taau && supplied) {
+            Check(std::memcmp(Read11(twins.motion11, 4).data(), uv_pixels.data(), uv_pixels.size() * sizeof(uint32_t)) == 0,
+                "the shared motion texture retains both signed UV channels through the last texel");
+          }
+          if (test.taau && discover) {
+            Check(std::memcmp(Read11(twins.depth11, 4).data(), reversed_z.data(), reversed_z.size() * sizeof(float)) == 0,
+                "the shared depth texture retains the reversed Z field through the last texel");
+          }
+          if (!use_game_motion && !supplied) {
+            const auto pixels = Read11(twins.motion11, 4);
+            Check(!pixels.empty() && std::ranges::all_of(pixels, [](auto byte) { return byte == 0; }),
+                "missing motion reaches the Present model as a zero field");
+          }
+          if (!test.game_depth && !discover) {
+            const auto pixels = Read11(twins.depth11, 4);
+            constexpr float plane = .5f;
+            Check(pixels.size() == size_t{full.width} * full.height * sizeof(plane), "Present fallback depth grid");
+            for (size_t offset = 0; offset < pixels.size(); offset += sizeof(plane)) {
+              Check(std::memcmp(pixels.data() + offset, &plane, sizeof(plane)) == 0,
+                  "missing depth reaches the Present model as a 0.5 plane");
+            }
+          }
+          Check(params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_MotionVectors)
+                    == (use_game_motion ? game_motion : (supplied ? motion.Get() : stream.neutral_motion11))
+                    && params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_Depth)
+                    == (test.game_depth ? game_depth : (discover ? depth.Get() : stream.neutral_depth11)),
+              "the selected DX11 textures match the frame, independently of source diagnostics");
+          Check(receipt.count == before.count + 1 && receipt.sequence == stream.application_sequence
+                    && receipt.motion == (use_game_motion ? scene::Source::GAME
+                        : (supplied ? (test.audited ? scene::Source::DISCOVERED : scene::Source::RECONSTRUCTED)
+                                    : scene::Source::NEUTRAL))
+                    && receipt.depth == (test.game_depth ? scene::Source::GAME
+                        : (discover ? scene::Source::DISCOVERED : scene::Source::PLANE)),
+              "the actual NR receipt follows each verified field independently");
+          if (offscreen) {
+            const auto status = sr_status();
+            if (test.link == Link::EXACT && !test.stale) {
+              Check(status.path && std::string_view(status.path) == "FSR -> DLSS SR"
+                        && status.size.NativeSize() && status.size.render_width == full.width
+                        && status.size.render_height == full.height && !status.in_game_write
+                        && !stream.present_sr_activity.observation.exact_output,
+                  "the delivered NR pair identifies this translated view without claiming a direct backbuffer");
+            } else {
+              Check(!status.size.Valid(), "guide consumption alone does not attribute a display size or SR route");
+            }
+          }
+          return;
+        }
+        Check(false, "decoded guide fixture reaches single-pass copy-back");
+      };
+      decoded_frame({});
+      decoded_frame({.legacy = 1});
+      decoded_frame({.legacy = 2});
+      decoded_frame({.legacy = 1, .taau = true, .audited = true, .no_depth = true});
+      decoded_frame({.legacy = 1, .stale = true, .audited = true});
+      decoded_frame({.no_depth = true, .reset_history = true});
+      decoded_frame({.audited = true, .reset_history = true});
+      decoded_frame({.legacy = 1, .audited = true, .no_motion = true});
+      decoded_frame({.legacy = 2, .audited = true, .no_motion = true});
+      decoded_frame({.taau = true, .game_depth = true, .audited = true});
+      decoded_frame({.taau = true, .game_motion = true, .audited = true});
+      decoded_frame({.stale = true});
+      decoded_frame({.taau = true});
+      decoded_frame({.wrong_output = true, .taau = true});
+      decoded_frame({.taau = true, .game_depth = true});
+      decoded_frame({.legacy = 2, .taau = true, .game_motion = true});
+      decoded_frame({.taau = true, .game_motion = true, .game_depth = true});
+      {
+        const auto was_enabled = upscaler::enabled.exchange(true);
+        source_create_result = reinterpret_cast<NVSDK_NGX_Handle*>(uintptr_t{0xD524});
+        {
+          const upscaler::SourceScope scope(upscaler::Source::FFX, upscaler::ReadSettings());
+          Check(NVSDK_NGX_SUCCEED(native::HookedCreateFeature11Slot<0>(context.Get(), native::kFeatureDlss,
+                    &translated, &translated_handle)) && translated_handle == source_create_result,
+              "the translated SR source has a live generation");
+        }
+        decoded_frame({.game_motion = true, .game_depth = true, .link = Link::EXACT});
+        for (const auto reason : {Link::COLOR, Link::DEPTH, Link::PHASE, Link::SECOND, Link::CUT}) {
+          decoded_frame({.link = reason});
+        }
+        decoded_frame({.stale = true, .link = Link::EXACT});
+        decoded_frame({.game_motion = true, .game_depth = true, .link = Link::EXACT});
+        Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(translated_handle)), "release translated SR");
+        upscaler::enabled.store(was_enabled);
+        source_create_result = sr_handle;
+        std::cout << "PASS FG-off Present separates valid SDK guides from independently verified UE4 display attribution\n";
+      }
+      companion::modules.current->create = +[](const renodx::addons::dlss5::temporal_backend::CreateDx12*, void**) noexcept {
+        return renodx::addons::dlss5::temporal_backend::Result::UNSUPPORTED;
+      };
+      decoded_frame({.legacy = 1, .force_flow = true, .game_motion = true, .game_depth = true});
+      decoded_frame({.legacy = 1, .force_flow = true, .taau = true});
+      // The downstream FG fixture borrows these twins as full-size game guides.
+      decoded_frame({.force_flow = true});
+      native::scene_motion_comparison.store(0);
+      native::temporal_guide_estimation_enabled.store(false);
+      stream.scene_fields.reset();
+      std::cout << "PASS DX11 NR decoded UV motion, reversed depth, stale frame, legacy values and forced flow\n";
+      std::cout << "PASS DX11 NR TAAU output and guide grids, game priority and mixed-field receipts\n";
 
       // Luma can finish the scene after DLSS writes an intermediate color.
       // A standalone consumer needs the SR pair even without a Streamline camera.
@@ -2032,8 +2667,40 @@ int main(int argc, char** argv) {
                   && estimated.motion == trial.standalone_guides.guides.motion,
             "standalone FG receives the pre-effects motion estimate and the edited scene color");
         std::cout << "PASS standalone DX11 pre-effects motion with composed NR color\n";
-        native::present_streams.erase(frontend.Get());
-
+        {
+          namespace feed = renodx::addons::dlss5::scene_feed;
+          trial.temporal_registered_frontend = address;
+          trial.temporal_fg_owner = true;
+          trial.application_sequence = sequence;
+          const auto& receipt_frame = trial.temporal_source.pair.current;
+          trial.application_output = receipt_frame.output;
+          auto& early = trial.standalone_guides;
+          early.motion_source = backend::MotionSourceDx12::NATIVE;
+          early.reconstructed_motion = true;
+          early.native_depth = early.discovered_depth = true;
+          feed::Observe(receipt_frame, receipt_frame.output.generation, feed::Resolve(receipt_frame, {.fg = true}, {}), native::SteadyNowNs());
+          const auto receipt = [&] {
+            return feed::Read(receipt_frame.output).consumers[static_cast<size_t>(feed::Consumer::FG)];
+          };
+          backend::WindowReceiptDx12 published{.result = backend::WindowResult::READY,
+              .source_epoch = 1, .source_sequence = sequence};
+          published.first_color_read_submitted = true;
+          auto prepared = close_base();
+          Check(native::PrepareIndependentWindow(frontend.Get(), &source, &prepared) && prepared.enabled,
+                "the current DX11 scene is available to the independent window");
+          native::PublishIndependentWindowFrame(address, source.buffer_generation, published, S_OK, {}, 0., -1, 0);
+          Check(!receipt().count, "a base-only presentation cannot acknowledge guide consumption");
+          prepared = close_base();
+          Check(native::PrepareIndependentWindow(frontend.Get(), &source, &prepared) && prepared.enabled,
+                "preparing another delivery retains decoded provenance");
+          published.generation_scheduled = true;
+          native::PublishIndependentWindowFrame(address, source.buffer_generation, published, S_OK, {}, 0., -1, 0);
+          const auto fg_use = receipt();
+          Check(fg_use.sequence == sequence && fg_use.count == 1 && fg_use.motion == feed::Source::RECONSTRUCTED
+                    && fg_use.depth == feed::Source::DISCOVERED && !trial.temporal_fg_motion.source,
+                "only a matching generation receipt records reconstructed FG motion and discovered depth");
+          feed::Forget(receipt_frame.output);
+        }
         // Stub the snapshot and missing guide. Present still selects the current
         // SR capture and transports its available guide on the Bridge queue.
         static backend::Dx11PreEffectsSource scene{.frontend = frontend.Get(), .application_color = backbuffer,
@@ -2053,16 +2720,44 @@ int main(int argc, char** argv) {
           *result = &substitute;
           return backend::Result::READY;
         };
+        reader->create_native_guides = reader->create;
+        reader->record_native_guides = +[](void*, const backend::FrameDx12* frame, backend::OutputDx12* result,
+            backend::MotionSourceDx12* origin) noexcept {
+          if (frame->want_estimated_depth || (!frame->native_motion && !frame->native_depth)) return backend::Result::INVALID_INPUT;
+          *origin = frame->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::UNAVAILABLE;
+          *result = {.result = frame->native_motion ? backend::Result::READY : backend::Result::WARMING,
+              .motion = frame->native_motion, .depth = frame->native_depth, .source_color = frame->color,
+              .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+              .width = frame->visible_width, .height = frame->visible_height,
+              .motion_ready = frame->native_motion != nullptr, .depth_ready = frame->native_depth != nullptr};
+          return result->result;
+        };
         reader->destroy = +[](void*) noexcept {};
         reader->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+        static uint32_t shared_records = 0, secondary_records = 0;
+        reader->record_amd_flow = +[](void*, const backend::FrameDx12* frame, const backend::MediaTicketDx12*,
+            backend::AmdFlowRefinement, backend::OutputDx12* result, backend::MotionSourceDx12* origin,
+            backend::AmdFlowReceiptDx12*) noexcept {
+          if (frame->native_motion || frame->color != scene.color || frame->want_estimated_depth) {
+            return backend::Result::FAILED;
+          }
+          ++secondary_records;
+          *origin = backend::MotionSourceDx12::AMD_ESTIMATED;
+          *result = {.result = backend::Result::READY, .motion = substitute.motion, .source_color = frame->color,
+              .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+              .width = frame->visible_width, .height = frame->visible_height, .motion_ready = true};
+          return result->result;
+        };
         reader->record_shared_guides = +[](void*, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
             backend::OutputDx12* result, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
             backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+          ++shared_records;
           *origin = (frame->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::AMD_ESTIMATED);
           *result = {.result = backend::Result::READY,
               .motion = (frame->native_motion ? frame->native_motion : substitute.motion),
               .depth = (frame->native_depth ? frame->native_depth : substitute.depth), .source_color = frame->color,
               .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+              .width = frame->visible_width, .height = frame->visible_height,
               .motion_ready = true, .depth_ready = frame->native_depth || frame->want_estimated_depth};
           return result->result;
         };
@@ -2070,6 +2765,278 @@ int main(int argc, char** argv) {
           std::unique_lock lock(companion::modules.mutex);
           reader.swap(companion::modules.current);
         }
+        {
+          namespace feed = renodx::addons::dlss5::scene_feed;
+          namespace adapter = backend::standalone_xefg_present;
+          const auto previous_estimation = native::temporal_guide_estimation_enabled.exchange(false);
+          auto& source_pair = trial.temporal_source.pair;
+          source_pair.previous = source_pair.current;
+          --source_pair.previous.source.sequence;
+          source_pair.continuous = true;
+          const auto& region = source_pair.current.region;
+          const auto record = [&](companion::GuideSubmission& submit, bool motion) {
+            companion::Delivery result;
+            const backend::FrameDx12 input{.color = scene.color, .color_state = D3D12_RESOURCE_STATE_COMMON,
+                .color_space = scene.color_space, .source_generation = trial.temporal_epoch, .source_sequence = sequence,
+                .native_motion = motion ? twins.motion12 : nullptr, .native_depth = motion ? nullptr : twins.depth12,
+                .visible_width = region.width, .visible_height = region.height};
+            Check(submit.Submit(native::bridge.queue, input, {}, &result, scene.producer_fence, scene.producer_value,
+                      nullptr, {}, nullptr, nullptr, {}, nullptr, nullptr, false, false, backend::DepthPolicy::FIXED_PLANE,
+                      false, false, true, nullptr, nullptr, false, {}, true)
+                      && result.guides.motion_ready == motion && result.guides.depth_ready == !motion,
+                  "record a single normalized field on its own submission fence");
+            WaitForGpu(result.fence.Get(), result.value);
+            return result;
+          };
+          auto direct = std::make_unique<native::PresentStream>();
+          auto& vectors = direct->standalone_submission;
+          auto& depths = direct->temporal_nr_submission;
+          auto vector_packet = record(vectors, true);
+          const auto depth_packet = record(depths, false);
+          Check(vector_packet.fence.Get() != depth_packet.fence.Get(), "the two producers have distinct queue receipts");
+          {
+            direct->standalone_guides = vector_packet;
+            direct->temporal_delivery = depth_packet;
+            Check(native::SameFgGuideQueue12(*direct), "DX12 FSR can reuse both receipts on one ordered queue");
+            auto queue = std::move(depths.queue);
+            Check(!native::SameFgGuideQueue12(*direct), "a fence alone cannot establish the second producer's queue");
+            depths.queue = std::move(queue);
+            direct->temporal_delivery.fence = vectors.fence;
+            Check(!native::SameFgGuideQueue12(*direct), "an unrelated receipt cannot inherit this queue's ordering");
+          }
+          for (bool early_motion : {false, true}) {
+            vector_packet.reconstructed_motion = early_motion;
+            trial.standalone_guides = early_motion ? vector_packet : depth_packet;
+            trial.temporal_delivery = early_motion ? depth_packet : vector_packet;
+            trial.temporal_delivery.edited = true;
+            auto& d = early_motion ? trial.temporal_delivery : trial.standalone_guides;
+            d.discovered_depth = !early_motion;
+            d.native_depth_inverted = true;
+            d.reset = early_motion;
+            auto frame = close_base();
+            Check(native::PrepareIndependentWindow(frontend.Get(), &source, &frame) && frame.enabled && frame.nr_edited
+                      && frame.discontinuity == d.reset
+                      && frame.motion == vector_packet.guides.motion && frame.depth == depth_packet.guides.depth
+                      && trial.prepared_fg_motion.scene_motion == (early_motion ? feed::Source::RECONSTRUCTED : feed::Source::GAME)
+                      && trial.prepared_fg_motion.scene_depth == (early_motion ? feed::Source::GAME : feed::Source::DISCOVERED),
+                  "independent XeFG selects each current field without requiring an SDK pair");
+            const auto resolve = [&] {
+              adapter::FrameInputs inputs{.complete_base = {.texture = frame.complete_base},
+                  .motion = {.texture = frame.motion}, .depth = {.texture = frame.depth}, .complete_base_known = true};
+              native::ResolveStandaloneXeFGInputs(&frame, nullptr, &inputs, nullptr);
+              return adapter::BuildGuidedFrame(&frame, inputs, {}, 1, {}, true);
+            };
+            for (int read = 0; read < 2; ++read) {
+              const auto sdk = resolve();
+              Check(sdk.enabled && sdk.camera_valid && sdk.camera_domain == backend::standalone_xefg::CameraDomain::SR_APPROXIMATION
+                        && sdk.constants.resetHistory == static_cast<uint32_t>(d.reset)
+                        && sdk.constants.jitterOffsetX == 0.f && sdk.constants.jitterOffsetY == 0.f
+                        && sdk.motion.texture == vector_packet.guides.motion && sdk.depth.texture == depth_packet.guides.depth
+                        && sdk.guides_fence == vector_packet.fence.Get() && sdk.guides_value == vector_packet.value
+                        && sdk.depth.producer_fence == depth_packet.fence.Get() && sdk.depth.producer_value == depth_packet.value
+                        && !sdk.early_guides && !sdk.shared_depth_policy && !sdk.relative_depth_device_scale,
+                    "both XeFG reads retain the real textures and both producer dependencies");
+            }
+            ++d.value;
+            Check(!resolve().camera_valid, "a recycled depth texture cannot borrow the prepared fence");
+            --d.value;
+            const auto current_depth = d;
+            --d.guides.source_sequence;
+            frame = close_base();
+            Check(!native::PrepareIndependentWindow(frontend.Get(), &source, &frame),
+                  "a prior guide packet cannot complete the next frame");
+            d = current_depth;
+            ++d.guides.width;
+            frame = close_base();
+            Check(!native::PrepareIndependentWindow(frontend.Get(), &source, &frame),
+                  "different normalized grids cannot be paired by pointer identity");
+            --d.guides.width;
+            auto& m = early_motion ? trial.standalone_guides : trial.temporal_delivery;
+            // A replacement plane can even alias the texture returned by
+            // another packet. Only the original owner proves its provenance.
+            m.guides.depth_ready = true;
+            m.guides.depth = depth_packet.guides.depth;
+            m.depth_binding = companion::DepthBindingDx12::FIXED_PLANE;
+            m.depth_policy = backend::DepthPolicy::FIXED_PLANE;
+            d.guides.motion_ready = true;
+            d.guides.motion = scene_motion.Get();
+            d.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
+            native::temporal_guide_estimation_enabled.store(true);
+            frame = close_base();
+            Check(native::PrepareIndependentWindow(frontend.Get(), &source, &frame)
+                      && frame.motion == vector_packet.guides.motion && frame.depth == depth_packet.guides.depth,
+                  "both supplied fields outrank the two substitutes when estimates are enabled");
+            const auto selected = resolve();
+            Check(selected.camera_valid && selected.guides_fence == vector_packet.fence.Get()
+                      && selected.depth.producer_fence == depth_packet.fence.Get() && !selected.shared_depth_policy,
+                  "texture aliases cannot replace a selected field's producer or its device-depth contract");
+            const auto intel = native::standalone_xefg_frontend.exchange(0);
+            const auto original = trial.temporal_fg_ui.installed_engine;
+            trial.temporal_fg_ui.installed_engine = fg_panel::Engine::AMD_FSR;
+            source_pair.previous.time.ticks = source_pair.current.time.ticks - 16'000'000;
+            auto fsr = close_base();
+            Check(native::PrepareIndependentWindow(frontend.Get(), &source, &fsr) && fsr.enabled
+                      && fsr.motion == vector_packet.guides.motion && fsr.depth == depth_packet.guides.depth
+                      && fsr.discontinuity == d.reset && !trial.prepared_fg_motion.xefg_motion.fence
+                      && trial.prepared_fg_motion.scene_motion == (early_motion ? feed::Source::RECONSTRUCTED : feed::Source::GAME)
+                      && trial.prepared_fg_motion.scene_depth == (early_motion ? feed::Source::GAME : feed::Source::DISCOVERED),
+                  "FSR uses both supplied fields on the same bridge queue without XeFG-specific state");
+            trial.temporal_fg_ui.installed_engine = original;
+            native::standalone_xefg_frontend.store(intel);
+            native::temporal_guide_estimation_enabled.store(false);
+          }
+          trial.standalone_guides = {};
+          trial.temporal_delivery = {};
+          native::temporal_guide_estimation_enabled.store(previous_estimation);
+        }
+        {
+          namespace video = renodx::addons::dlss5::sr::video;
+          const auto previous_mode = video::mode.exchange(static_cast<uint32_t>(video::Mode::ENHANCE));
+          const auto previous_policy = native::scene_motion_comparison.exchange(1);
+          const auto previous_estimation = native::temporal_guide_estimation_enabled.exchange(true);
+          const auto previous_guides = native::present_guides.exchange(1);
+          trial.temporal_source_new = true;
+          trial.standalone_dx11_early.color_space = scene.color_space;
+          auto& source_pair = trial.temporal_source.pair;
+          source_pair.previous = source_pair.current;
+          --source_pair.previous.source.sequence;
+          source_pair.continuous = true;
+          trial.temporal_delivery = {};
+          trial.standalone_guides = {};
+          auto& primary = trial.standalone_guides;
+          const backend::FrameDx12 input_frame{
+              .color = scene.color, .color_state = D3D12_RESOURCE_STATE_COMMON, .color_space = scene.color_space,
+              .source_generation = trial.temporal_epoch, .source_sequence = sequence,
+              .native_motion = native::PreferEstimatedMotion() ? nullptr : twins.motion12, .native_depth = twins.depth12,
+              .visible_width = source_pair.current.region.width, .visible_height = source_pair.current.region.height};
+          const auto produce = [&] {
+            return trial.standalone_submission.Submit(native::bridge.queue, input_frame, {}, &primary,
+                scene.producer_fence, scene.producer_value, nullptr, {}, nullptr, nullptr, {}, nullptr,
+                nullptr, false, false, backend::DepthPolicy::FIXED_PLANE);
+          };
+          shared_records = secondary_records = 0;
+          Check(produce() && produce() && shared_records == 1 && secondary_records == 0
+                    && primary.motion_source == backend::MotionSourceDx12::AMD_ESTIMATED
+                    && primary.guides.motion == scene_motion.Get() && primary.guides.depth == twins.depth12,
+                "shared guide recording retains game depth and estimates motion exactly once");
+          WaitForGpu(primary.fence.Get(), primary.value);
+          native::video::D3DGuides video_guides;
+          const auto* borrowed = video_guides.Acquire({.application = frontend.Get(), .application_color = backbuffer,
+              .queue = native::bridge.queue, .input = scene.color, .color_space = scene.color_space,
+              .buffer_generation = source.buffer_generation, .application_attempt = source.application_attempt}, false);
+          Check(borrowed && !borrowed->HasNativeMotion() && borrowed->guides.motion == scene_motion.Get()
+                    && borrowed->native_depth && borrowed->guides.depth == twins.depth12,
+              "video NR reserves the shared estimate and the current game depth");
+          renodx::addons::dlss5::native_dlaa::PresentInputDx12 upscale;
+          video::Observation carrier{.input_width = source_pair.current.region.width,
+                                     .input_height = source_pair.current.region.height};
+          Check(native::video::PresentSr::BindGuides(borrowed, carrier, upscale)
+                    && upscale.guides == &borrowed->guides && upscale.guides->motion == scene_motion.Get()
+                    && upscale.guides->depth == twins.depth12 && shared_records == 1 && secondary_records == 0,
+              "Carrier SR and video NR share one estimate and the actual game depth");
+          namespace feed = renodx::addons::dlss5::scene_feed;
+          const auto scene_base = video_guides.Scene();
+          Check(scene_base.output == trial.application_output && scene_base.sequence == sequence,
+              "video receipts keep the application clock independently of the frontend attempt");
+          trial.temporal_source_pending = true;
+          Check(!native::video::SceneBase::Current(trial).output, "pending color cannot supply a neutral NR receipt");
+          trial.temporal_source_pending = false;
+          feed::Observe(source_pair.current, scene_base.output.generation,
+              feed::Resolve(source_pair.current, {.nr = true, .sr = true, .fg = true, .allow_estimation = true,
+                                                 .prefer_estimated_motion = native::PreferEstimatedMotion()}, {}),
+              native::SteadyNowNs());
+          const auto video_use = [&](feed::Consumer consumer) {
+            return feed::Read(scene_base.output).consumers[static_cast<size_t>(consumer)];
+          };
+          const auto report = [&](ID3D12Fence* fence, uint64_t point) {
+            scene_base.Record(fence, point, feed::Consumer::NR, native::StandaloneMotionSource(*borrowed),
+                              native::StandaloneDepthSource(*borrowed));
+            scene_base.Record(fence, point, feed::Consumer::SR, feed::MotionSource(upscale.motion_source),
+                              native::StandaloneDepthSource(*borrowed));
+          };
+          report(nullptr, 0);
+          report(nullptr, UINT64_MAX);
+          report(primary.fence.Get(), 0);
+          Check(!video_use(feed::Consumer::NR).count && !video_use(feed::Consumer::SR).count,
+              "a staged, discarded or unconfirmed video recording cannot confirm scene inputs");
+          Check(!Read12(borrowed->guides.motion, sizeof(uint32_t)).empty()
+                    && !Read12(borrowed->guides.depth, sizeof(uint32_t)).empty(),
+                "the video consumer can read the estimate and retained depth");
+          ComPtr<ID3D12Fence> video_tail;
+          Check(SUCCEEDED(native::bridge.device12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&video_tail)))
+                    && SUCCEEDED(native::bridge.queue->Signal(video_tail.Get(), 1)), "the video consumer queue signs its own tail");
+          report(video_tail.Get(), 1);
+          const auto nr_use = video_use(feed::Consumer::NR);
+          const auto sr_use = video_use(feed::Consumer::SR);
+          Check(nr_use.count == 1 && nr_use.sequence == sequence && nr_use.motion == feed::Source::AMD
+                    && nr_use.depth == feed::Source::GAME && sr_use.count == 1 && sr_use.sequence == sequence
+                    && sr_use.motion == feed::Source::AMD && sr_use.depth == feed::Source::GAME,
+                "Carrier SR keeps the same game depth as NR when no local substitute is needed");
+          scene_base.Record(video_tail.Get(), 1, feed::Consumer::SR, feed::MotionSource(upscale.motion_source),
+                            feed::Source::DISCOVERED);
+          Check(video_use(feed::Consumer::SR).depth == feed::Source::DISCOVERED
+                    && video_use(feed::Consumer::NR).depth == feed::Source::GAME,
+                "a Carrier-local depth receipt is confined to the SR reader");
+          feed::Forget(scene_base.output);
+          auto forced = close_base();
+          Check(native::PrepareIndependentWindow(frontend.Get(), &source, &forced) && forced.enabled
+                    && forced.motion == scene_motion.Get() && forced.depth == borrowed->guides.depth,
+                "the guided window uses forced flow and the very same depth while NR holds its reader");
+          backend::standalone_xefg_present::FrameInputs inputs{
+              .complete_base = {.texture = scene.color}, .motion = {.texture = forced.motion},
+              .depth = {.texture = forced.depth}, .complete_base_known = true};
+          native::ResolveStandaloneXeFGInputs(&forced, nullptr, &inputs, nullptr);
+          Check(inputs.camera.available && inputs.guides_fence == borrowed->fence.Get()
+                    && inputs.guides_value == borrowed->value && inputs.estimate_reference_sequence == sequence - 1,
+              "XeFG resolves the shared motion on the original queue tail");
+          auto stale = primary;
+          ++stale.guides.source_sequence;
+          Check(!stale.HasGuides(trial.temporal_epoch, sequence), "an estimate cannot cross source sequences");
+          video_guides.Submitted(video_tail.Get(), 1);
+          Check(!video_guides.Scene().output, "retiring the video reader removes the previous scene identity");
+          auto tagged = input_frame;
+          tagged.native_motion = twins.motion12;
+          tagged.source_sequence = trial.application_sequence = trial.standalone_source.source_sequence
+              = trial.standalone_dx11_early.source_sequence = ++sequence;
+          const companion::GuideSubmission::NativeStates states;
+          Check(trial.standalone_submission.Submit(native::bridge.queue, tagged, {}, &primary,
+                    scene.producer_fence, scene.producer_value, nullptr, {}, nullptr, nullptr, {}, nullptr,
+                    nullptr, false, false, std::nullopt, false, false, true, &states, nullptr, true, {}, true)
+                    && primary.StampNativePair(7, reinterpret_cast<uintptr_t>(twins.motion12),
+                        reinterpret_cast<uintptr_t>(twins.depth12), trial.temporal_epoch, sequence, {.25f, jitter_y}),
+                "game tags and video NR submit separate motion on the same queue tail");
+          WaitForGpu(primary.fence.Get(), primary.value);
+          const auto* override_flow = video_guides.Acquire({.application = frontend.Get(), .application_color = backbuffer,
+              .queue = native::bridge.queue, .input = scene.color, .color_space = scene.color_space,
+              .buffer_generation = source.buffer_generation, .application_attempt = source.application_attempt}, false);
+          Check(override_flow && override_flow->guides.motion == scene_motion.Get()
+                    && override_flow->motion_source == backend::MotionSourceDx12::AMD_ESTIMATED
+                    && override_flow->guides.depth == twins.depth12 && override_flow->native_depth
+                    && !override_flow->HasNativePair(trial.temporal_epoch, sequence)
+                    && primary.HasNativePair(trial.temporal_epoch, sequence) && primary.guides.motion == twins.motion12
+                    && override_flow->fence == primary.fence && override_flow->value == primary.value && secondary_records == 1,
+                "forced video NR reads only alternate motion while the FG protocol retains its original pair");
+          Check(native::video::PresentSr::BindGuides(override_flow, carrier, upscale)
+                    && upscale.guides->motion == scene_motion.Get() && upscale.guides->depth == twins.depth12,
+                "the explicit comparison uses the existing alternate motion and preserves depth");
+          video_guides.Submitted(nullptr, 0);
+          native::scene_motion_comparison.store(0);
+          const auto* retained_pair = video_guides.Acquire({.application = frontend.Get(), .application_color = backbuffer,
+              .queue = native::bridge.queue, .input = scene.color, .color_space = scene.color_space,
+              .buffer_generation = source.buffer_generation, .application_attempt = source.application_attempt}, false);
+          Check(native::video::PresentSr::BindGuides(retained_pair, carrier, upscale)
+                    && upscale.guides->motion == twins.motion12 && upscale.guides->depth == twins.depth12
+                    && upscale.motion_source == backend::MotionSourceDx12::NATIVE
+                    && retained_pair->HasNativePair(trial.temporal_epoch, sequence) && secondary_records == 1,
+                "the same slot keeps its game pair even when an alternate estimate is already available");
+          video_guides.Submitted(nullptr, 0);
+          native::present_guides.store(previous_guides);
+          native::temporal_guide_estimation_enabled.store(previous_estimation);
+          native::scene_motion_comparison.store(previous_policy);
+          video::mode.store(previous_mode);
+          std::cout << "PASS video NR and FG share one motion estimate and the current game depth\n";
+        }
+        native::present_streams.erase(frontend.Get());
         constexpr auto engine = static_cast<uint32_t>(fg_panel::Engine::INTEL_XEFG);
         Check(SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendEngine, sizeof(engine), &engine)),
             "register the standalone DX11 frontend for the pre-effects reader");
@@ -2093,6 +3060,14 @@ int main(int argc, char** argv) {
                     && mixed.guides.depth_ready && mixed.guides.source_color == scene.color
                     && mixed.guides.source_color != source.shared_color && mixed.native_pair_capture == 0,
               "the shared HDR guide producer reads the pre-effects scene for this partial capture");
+          auto incomplete = mixed;
+          incomplete.guides.motion_ready = false;
+          Check(!fallback.Needed(&mixed) && fallback.Needed(&incomplete),
+                "a queue receipt without usable motion cannot suppress the pre-effects scene reader");
+          const auto existing = native::SubmittedStandaloneFields(stream, fallback.sequence, false);
+          Check(existing.motion == native_motion && existing.depth != native_motion
+                    && !native::SubmittedStandaloneFields(stream, fallback.sequence + 1, false).Any(),
+                "only an actual supplied field suppresses its own same-frame read");
           WaitForGpu(mixed.fence.Get(), mixed.value);
           if (native_motion) {
             Check(mixed.motion_source == backend::MotionSourceDx12::NATIVE && mixed.guides.motion
@@ -2112,6 +3087,280 @@ int main(int argc, char** argv) {
                 "the partial scene estimates motion while retaining the original SR depth");
           }
         }
+        {
+          namespace video = renodx::addons::dlss5::sr::video;
+          const auto previous_mode = video::mode.exchange(static_cast<uint32_t>(video::Mode::ENHANCE));
+          const auto previous_estimation = native::temporal_guide_estimation_enabled.exchange(false);
+          const auto full_records = shared_records;
+          const auto flow_records = secondary_records;
+          constexpr UINT video_attached = 1;
+          Check(native::video::OwnsNr()
+                    && SUCCEEDED(frontend->SetPrivateData(backend::VIDEO_OUTPUT_DXGI, sizeof(video_attached), &video_attached)),
+              "the video frontend owns Present NR without optical flow");
+          for (const bool motion_only : {true, false}) {
+            auto partial = sr;
+            partial.Set(motion_only ? NVSDK_NGX_Parameter_Depth : NVSDK_NGX_Parameter_MotionVectors,
+                        static_cast<ID3D11Resource*>(nullptr));
+            Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "video native field", context.Get(), sr_handle,
+                      &partial, [] { return NVSDK_NGX_Result_Success; })), "capture a single SR field before video NR");
+            scene.application_attempt = ++source.application_attempt;
+            const backend::ApplicationFrameIdentityDxgi current{source.buffer_generation, source.application_attempt};
+            Check(SUCCEEDED(frontend->SetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, sizeof(current), &current)),
+                  "publish the video frame identity");
+            native::Dx11PreEffectsFallback fallback;
+            native::ObserveTemporalApplication(&application.queue, &application, 0, &fallback, true);
+            native::video::D3DGuides video_guides;
+            const auto* field = video_guides.Acquire({.application = frontend.Get(), .application_color = backbuffer,
+                .queue = native::bridge.queue, .input = scene.color, .color_space = scene.color_space,
+                .buffer_generation = source.buffer_generation, .application_attempt = source.application_attempt}, false);
+            Check(field && field->context->native_only && field->guides.motion_ready == motion_only
+                      && field->guides.depth_ready == !motion_only && field->native_depth == !motion_only
+                      && !field->HasNativePair(stream.temporal_epoch, stream.application_sequence)
+                      && shared_records == full_records && secondary_records == flow_records,
+                  "a single video NR field requires neither a complete FG pair nor an estimate");
+            WaitForGpu(field->fence.Get(), field->value);
+            Check(!Read12(motion_only ? field->guides.motion : field->guides.depth,
+                          motion_only ? sizeof(velocities[0]) : sizeof(float)).empty(),
+                  "the single video NR field reaches a readable Bridge texture");
+            video_guides.Submitted(nullptr, 0);
+          }
+          Check(SUCCEEDED(frontend->SetPrivateData(backend::VIDEO_OUTPUT_DXGI, 0, nullptr))
+                    && SUCCEEDED(frontend->SetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, 0, nullptr)),
+                "retire the video-only frame association");
+          companion::modules.current->create_native_guides = nullptr;
+          companion::modules.current->record_native_guides = nullptr;
+          native::temporal_guide_estimation_enabled.store(previous_estimation);
+          video::mode.store(previous_mode);
+        }
+        {
+          // A translated FSR call can supply the entire SR pair through an
+          // intermediate image with no Streamline camera or active NR pass.
+          const auto intermediate = make_texture(adaptive_output_width, adaptive_output_height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+              D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, output_pixels.data(), adaptive_output_width * 8);
+          const auto previous_nr = native::enabled.exchange(false);
+          const auto previous_hooks = native::hooks_enabled.exchange(true);
+          const auto pair_frame = [&](ID3D11Texture2D* target, bool complete, bool original = false,
+                                      bool depth_only = false) {
+            if (target && !original) {
+              auto parameters = sr;
+              parameters.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(target));
+              if (!complete) parameters.Set(depth_only ? NVSDK_NGX_Parameter_MotionVectors : NVSDK_NGX_Parameter_Depth,
+                                             static_cast<ID3D11Resource*>(nullptr));
+              Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "standalone DX11 SR pair", context.Get(), sr_handle,
+                        &parameters, [] { return NVSDK_NGX_Result_Success; })), "record SR inside this application interval");
+            }
+            scene.application_attempt = ++source.application_attempt;
+            native::Dx11PreEffectsFallback fallback;
+            native::ObserveTemporalApplication(&application.queue, &application, 0, &fallback, true);
+            const auto* selected = native::SelectStandaloneNativeGuides(stream, backbuffer,
+                renodx::utils::directx::NativeIdentity(raw_context), true);
+            Check((selected != nullptr) == (target != nullptr)
+                      && (!selected || !original || (!selected->source_handle && selected->provider11.sequence
+                          && selected->CurrentSrSource() && selected->contract.sr_binding.source == upscaler::Source::FFX))
+                      && stream.scene_observing == !complete
+                      && !stream.scene_fields && stream.temporal_fg_owner,
+                "only a complete current SR pair suppresses extra scene discovery");
+            if (selected && !complete) {
+              auto& observer = upscaler::scene_dx11::internal::window;
+              std::shared_lock lock(observer.mutex);
+              Check(observer.needs_fields && observer.needs_motion == depth_only,
+                    "an SDK motion-only packet needs depth without another motion decode, and conversely");
+            }
+            const auto& delivery = stream.standalone_guides;
+            Check(delivery.HasNativePair(stream.temporal_epoch, stream.application_sequence) == complete
+                      && (!complete || (selected->standalone_only && !selected->streamline_camera
+                          && delivery.native_pair_capture == selected->serial
+                          && static_cast<bool>(selected->dx11_ordered_sr_output) == (target != backbuffer))),
+                "the same pair supplies standalone XeFG on the current application turn");
+            if (delivery.HasGuides(stream.temporal_epoch, stream.application_sequence)) WaitForGpu(delivery.fence.Get(), delivery.value);
+          };
+          {
+            // Separate provider fixture on the same physical frontend. None
+            // of the preceding direct captures grants an offscreen lease.
+            namespace activity = upscaler::provider_activity;
+            const auto* external = activity::original_reader11.exchange(&native::original_reader11);
+            const auto saved_primary = stream.dx11_ordered_sr_primary;
+            const auto saved_provider = stream.dx11_ordered_provider;
+            const auto first = activity::OriginalContext::Create();
+            const auto other = activity::OriginalContext::Create();
+            const auto dispatch_original = [&](const auto& owner, uintptr_t lifetime) {
+              const auto ticket = activity::BeginOriginal11(owner);
+              const activity::OriginalScope11 section(ticket, raw_context);
+              const upscaler::FrameDx11 frame{.source = upscaler::Source::FFX, .context = lifetime, .immediate = raw_context,
+                  .color = {output.Get()}, .motion = {guide.Get()}, .depth = {present_depth.Get()},
+                  .output = {private_output.Get()}, .render_width = full.width, .render_height = full.height,
+                  .output_width = full.width, .output_height = full.height, .jitter_x = .25f, .jitter_y = -.25f};
+              Check(section.Ready() && section.Observe(frame), "standalone upstream FFX packet while NR is off");
+            };
+            dispatch_original(first, 80);
+            pair_frame(private_output.Get(), true, true);
+            Check(!stream.dx11_ordered_sr_primary.handle && stream.dx11_ordered_sr_primary.generation == 80
+                      && stream.dx11_ordered_provider.lock() == first,
+                  "the ordered XeFG pair keeps its game context and no NGX handle");
+            dispatch_original(other, 81);
+            pair_frame(nullptr, false, true);
+            stream.dx11_ordered_sr_primary = saved_primary;
+            stream.dx11_ordered_provider = saved_provider;
+            activity::original_reader11.store(external);
+          }
+          pair_frame(intermediate.Get(), true);
+          pair_frame(nullptr, false);
+          pair_frame(intermediate.Get(), false);
+          pair_frame(intermediate.Get(), false, false, true);
+          pair_frame(backbuffer, true);
+          native::hooks_enabled.store(previous_hooks);
+          native::enabled.store(previous_nr);
+          std::cout << "PASS DX11 XeFG native pair suppresses extra decode and rearms on missing or partial input\n";
+        }
+        {
+          namespace feed = renodx::addons::dlss5::scene_feed;
+          const auto* fixture = static_cast<const void*>(&scene);
+          auto& sample = native::present_streams[fixture];
+          sample.temporal_frontend = reinterpret_cast<uintptr_t>(fixture);
+          const auto previous_writer = native::standalone_xefg_frontend.exchange(sample.temporal_frontend);
+          sample.application_output = stream.application_output;
+          sample.temporal_epoch = 6;
+          sample.standalone_source.complete_scene = true;
+          auto& pair = sample.temporal_source.pair;
+          pair.current = stream.temporal_source.pair.current;
+          pair.continuous = true;
+          auto& fields = sample.scene_fields.emplace();
+          fields.frame.epoch = sample.application_output.generation;
+          fields.width = fields.frame.width = adaptive_output_width;
+          fields.height = fields.frame.height = adaptive_output_height;
+          fields.jitter_y = -.125f;
+          fields.motion = make_texture(fields.width, fields.height, DXGI_FORMAT_R16G16_FLOAT,
+              D3D11_BIND_SHADER_RESOURCE, zeros.data(), fields.width * sizeof(uint32_t));
+          fields.depth = present_depth;
+          std::vector<uint8_t> tags(size_t{fields.width} * fields.height, 2);
+          tags.front() = 0;
+          fields.coverage = make_texture(fields.width, fields.height, DXGI_FORMAT_R8_UINT,
+              D3D11_BIND_SHADER_RESOURCE, tags.data(), fields.width);
+          static bool fill_mask = false;
+          static uint32_t tag_reads = 0;
+          auto& scene_module = *companion::modules.current;
+          scene_module.submit_scene_compose = +[](void*, ID3D12CommandQueue*) noexcept {};
+          scene_module.record_scene_compose_options = +[](void*, const backend::FrameDx12* frame, const backend::SceneMotionDx12*,
+              uint64_t, backend::SceneCompositionDx12* result, const backend::SparseMotionDx12* sparse,
+              backend::CompositionSourceDx12, uint32_t) noexcept {
+            if (!sparse || !sparse->Masked() || !frame->native_motion || sparse->width != frame->visible_width
+                || sparse->height != frame->visible_height || sparse->packed->GetDesc().Format != DXGI_FORMAT_R8_UINT) return false;
+            ++tag_reads;
+            if (!fill_mask) return false;
+            *result = {.motion = substitute.motion, .width = sparse->width, .height = sparse->height, .with_vectors = true};
+            return true;
+          };
+          const native::BridgeDeviceLock section(context.Get());
+          Check(section.OwnsSection(), "the fixture owns the immediate context for decoded fields");
+          struct SceneCase {
+            bool force = false, audited = false, missing_phase = false;
+            float phase_x = .25f;
+            bool fill = false;
+          };
+          for (const auto& [force, audited, missing_phase, phase_x, fill] : {SceneCase{}, SceneCase{.force = true},
+                   SceneCase{.missing_phase = true}, SceneCase{.phase_x = .75f},
+                   SceneCase{.audited = true}, SceneCase{.audited = true, .missing_phase = true},
+                   SceneCase{.audited = true, .fill = true}}) {
+            fill_mask = fill;
+            const auto prior_reads = tag_reads;
+            fields.discovered_motion = audited;
+            fields.jitter_known = !missing_phase;
+            fields.jitter_x = phase_x;
+            const auto previous_secondary = secondary_records;
+            pair.previous = pair.current;
+            sample.application_sequence = ++pair.current.source.sequence;
+            Check(!native::StandaloneSceneFieldsDx11(sample), "an older decode cannot supply the current source");
+            fields.frame.sequence = sample.application_sequence;
+            const auto* selected = native::StandaloneSceneFieldsDx11(sample);
+            Check(selected == &fields, "scene fields match the complete current application");
+            backend::FrameDx12 scene_input{.color = scene.color, .color_state = D3D12_RESOURCE_STATE_COMMON,
+                .color_space = scene.color_space, .source_generation = sample.temporal_epoch,
+                .source_sequence = sample.application_sequence, .visible_width = fields.width, .visible_height = fields.height};
+            auto& scene_delivery = sample.standalone_guides;
+            Check(native::ReadStandaloneFieldsDx11(&sample, &scene_input, nullptr, selected, true, force, [&](const auto* states) {
+                    Check(scene_input.native_depth && scene_input.native_depth_inverted && scene_input.native_jitter_known == !missing_phase
+                              && (missing_phase || (scene_input.native_jitter_u == fields.jitter_x / fields.width
+                                  && scene_input.native_jitter_v == fields.jitter_y / fields.height))
+                              && (scene_input.native_motion != nullptr) == !force && !scene_input.motion_includes_jitter
+                              && scene_input.motion_to_uv_x == 1.f && scene_input.motion_to_uv_y == 1.f,
+                        "decoded device depth and unjittered UV vectors keep their field units");
+                    return sample.standalone_submission.Submit(native::bridge.queue, scene_input, {}, &scene_delivery,
+                        scene.producer_fence, scene.producer_value, nullptr, {}, nullptr, nullptr, {}, nullptr,
+                        nullptr, false, false, backend::DepthPolicy::FIXED_PLANE, false, false, false, states);
+                  }) && scene_delivery.HasGuides(sample.temporal_epoch, sample.application_sequence),
+                "decoded DX11 fields cross the actual fenced bridge");
+            WaitForGpu(scene_delivery.fence.Get(), scene_delivery.value);
+            Check(tag_reads == prior_reads + !force && (!fill || scene_delivery.guides.motion == substitute.motion),
+                  "only the selected decoded DX11 vectors reach sparse composition with their R8 tags");
+            Check(scene_delivery.discovered_depth && !scene_delivery.HasGameMotion() && !scene_delivery.native_pair_capture
+                      && native::StandaloneDepthSource(scene_delivery) == feed::Source::DISCOVERED
+                      && secondary_records == previous_secondary
+                      && scene_delivery.HasNativeMotion() == (audited && !force && !fill)
+                      && scene_delivery.reconstructed_motion == ((!audited || fill) && !force)
+                      && native::StandaloneMotionSource(scene_delivery) == (force ? feed::Source::AMD
+                          : (audited && !fill ? feed::Source::DISCOVERED : feed::Source::RECONSTRUCTED)),
+                "forcing optical flow replaces only motion and clears the previous reconstruction receipt");
+            const backend::WindowFrameDx12 guided_frame{.motion = scene_delivery.guides.motion, .depth = scene_delivery.guides.depth,
+                .source_epoch = sample.temporal_epoch, .source_sequence = sample.application_sequence};
+            for (bool known : {false, true}) {
+              fields.camera_known = known;
+              fields.view_to_clip = {1.2f, 0, 0, 0, 0, 1.6f, 0, 0, 0, 0, 0, 1, 0, 0, .025f, 0};
+              backend::standalone_xefg_present::FrameInputs inputs{
+                  .complete_base = {.texture = scene.color}, .motion = {.texture = guided_frame.motion},
+                  .depth = {.texture = guided_frame.depth}, .complete_base_known = true};
+              native::ResolveStandaloneXeFGInputs(&guided_frame, nullptr, &inputs, nullptr);
+              const auto projection = (known ? fields.view_to_clip
+                  : backend::standalone_xefg_camera::VirtualCamera::Projection(fields.width, fields.height));
+              const auto phase = (force || missing_phase || phase_x > .5f
+                  ? std::array{0.f, 0.f} : std::array{fields.jitter_x, fields.jitter_y});
+              using Domain = backend::standalone_xefg::CameraDomain;
+              Check(inputs.camera.available && inputs.camera.jitter_pixels == phase
+                        && inputs.camera.domain == (force ? Domain::ESTIMATED_GUIDES : Domain::SR_APPROXIMATION)
+                        && !scene_delivery.game_motion_phase_known && (!missing_phase || !scene_delivery.raster_jitter_uv)
+                        && inputs.motion.texture == scene_delivery.guides.motion && inputs.depth.texture == scene_delivery.guides.depth
+                        && std::ranges::equal(inputs.camera.projection, projection)
+                        && inputs.guides_fence == scene_delivery.fence.Get() && inputs.guides_value == scene_delivery.value,
+                    "XeFG accepts de-jittered motion without a raw phase and only adopts a verified projection");
+              if (fill && known) {
+                const auto original_depth_source = scene_delivery.native_depth_source;
+                scene_delivery.native_depth_source = 0;
+                inputs.camera = {};
+                native::ResolveStandaloneXeFGInputs(&guided_frame, nullptr, &inputs, nullptr);
+                Check(inputs.camera.available
+                          && std::ranges::equal(inputs.camera.projection,
+                              backend::standalone_xefg_camera::VirtualCamera::Projection(fields.width, fields.height)),
+                    "sparse completion cannot adopt an unrelated depth camera");
+                scene_delivery.native_depth_source = original_depth_source;
+              }
+              if (missing_phase) {
+                ++fields.frame.sequence;
+                const auto read = [&] {
+                  inputs.camera = {};
+                  native::ResolveStandaloneXeFGInputs(&guided_frame, nullptr, &inputs, nullptr);
+                  return inputs.camera.available;
+                };
+                Check(read() && read() && inputs.camera.domain == Domain::SR_APPROXIMATION
+                          && inputs.camera.jitter_pixels == std::array{0.f, 0.f}
+                          && std::ranges::equal(inputs.camera.projection,
+                              backend::standalone_xefg_camera::VirtualCamera::Projection(fields.width, fields.height))
+                          && inputs.guides_fence == scene_delivery.fence.Get() && inputs.guides_value == scene_delivery.value,
+                      "repeated reads use the same current bridge packet after observation advances");
+                --scene_delivery.guides.source_sequence;
+                Check(!read(), "an older guide delivery cannot borrow the current window");
+                ++scene_delivery.guides.source_sequence;
+                pair.continuous = false;
+                Check(!read(), "an unpaired source cannot reuse decoded motion");
+                pair.continuous = true;
+                --fields.frame.sequence;
+              }
+            }
+          }
+          scene_module.record_scene_compose_options = nullptr;
+          scene_module.submit_scene_compose = nullptr;
+          native::standalone_xefg_frontend.store(previous_writer);
+          native::present_streams.erase(fixture);
+          std::cout << "PASS DX11 scene FG reconstructed and forced motion over discovered depth\n";
+        }
         stream.standalone_submission.RetireCompleted(&stream.standalone_guides);
         stream.standalone_dx11_early = {};
         {
@@ -2128,7 +3377,7 @@ int main(int argc, char** argv) {
           fg_panel::DlssMfgChoice installed{fg_panel::kDlssMfgFrayxelModel, 3};
           Check(SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendEngine, sizeof(mfg_engine), &mfg_engine))
                     && SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendMfgChoice, sizeof(installed), &installed))
-                    && !native::EffectiveIndependentFgEnabled(),
+                    && native::EffectiveIndependentFgEnabled() && !native::EstimatedIndependentFgEnabled(),
                 "the real DXGI object carries a Frayxel owner that does not require estimated motion");
           const auto choice = native::InstalledMfgChoice(frontend.Get(), mfg_engine);
           Check(choice && choice->model == installed.model && choice->multiplier == installed.multiplier,
@@ -2190,6 +3439,9 @@ int main(int argc, char** argv) {
         stream.application_time_ns = native::SteadyNowNs();
         return native::SelectStandaloneNativeGuides(stream, backbuffer, renodx::utils::directx::NativeIdentity(raw_context), true);
       };
+      const auto select_dlaa = [&] {
+        return native::SelectDlaaGuides(stream, backbuffer, renodx::utils::directx::NativeIdentity(raw_context), true);
+      };
       const auto inline_source = [&](uint32_t hook) {
         native::hook_point.store(hook);
         stream.standalone_source_begin_ns = native::SteadyNowNs();
@@ -2217,7 +3469,23 @@ int main(int argc, char** argv) {
       native::enabled.store(false);
       const auto previous_engine = native::independent_dxgi_backend.exchange(native::kNvidiaVfgEngine);
       stream.temporal_fg_ui.installed_engine = fg_panel::Engine::AMD_FSR;
-      inline_source(native::kHookUpscaled);
+      native::temporal_guide_estimation_enabled.store(true);
+      auto& unified_sr = renodx::addons::dlss5::sr::enabled;
+      const auto previous_sr = unified_sr.exchange(true);
+      const auto* shared_capture = inline_source(native::kHookUpscaled);
+      Check(select_dlaa() == shared_capture
+                && native::ChoosePresentSr(stream, true, true, backbuffer, renodx::utils::directx::NativeIdentity(raw_context))
+                    == native::PresentSrChoice::GAME_SR,
+          "the installed FSR writer retains its ordered pair while the game SR blocks a second temporal edit");
+      stream.temporal_fg_owner = false;
+      Check(!select_dlaa(), "DLAA alone cannot acquire a standalone intermediate");
+      stream.temporal_fg_owner = true;
+      stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_VFG;
+      Check(!select_dlaa(), "a color-only writer gives DLAA no access to an intermediate");
+      stream.temporal_fg_ui.installed_engine = fg_panel::Engine::AMD_FSR;
+      ++stream.standalone_source.source_sequence;
+      Check(!select_dlaa(), "a different application sequence cannot lend FG's ordered pair to DLAA");
+      --stream.standalone_source.source_sequence;
       const auto captures = [&](ID3D11Resource* resource) {
         auto parameters = sr;
         parameters.Set(NVSDK_NGX_Parameter_Output, resource);
@@ -2226,8 +3494,15 @@ int main(int argc, char** argv) {
                   [] { return NVSDK_NGX_Result_Success; })), "the game SR call succeeds on the installed frontend");
         return native::present_capture_serial - before;
       };
-      Check(captures(intermediate.Get()) == 1 && !select(),
-          "two successes on one handle do not identify an intermediate scene");
+      const auto previous_serial = native::present_capture_serial;
+      Check(captures(intermediate.Get()) == 1 && select() && select()->serial == previous_serial + 1
+                && select_dlaa() == select(),
+          "two evaluations of the same intermediate keep the latest guided view");
+      stream.standalone_sr_activity.clear();
+      Check(select() && select()->serial == previous_serial + 1,
+          "a missing observation does not veto the current SDK snapshot");
+      unified_sr.store(false);
+      native::temporal_guide_estimation_enabled.store(false);
       const auto single = inline_source(native::kHookUpscaled)->serial;
       source_create_result = reinterpret_cast<NVSDK_NGX_Handle*>(uintptr_t{0xD517});
       NVSDK_NGX_Handle* second = nullptr;
@@ -2248,17 +3523,23 @@ int main(int argc, char** argv) {
       Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(sr_handle)), "retire the first SR generation");
       Check(NVSDK_NGX_SUCCEED(native::HookedCreateFeature11Slot<0>(context.Get(), native::kFeatureDlss, &sr, &sr_handle))
                 && sr_handle == source_create_result, "recreate the SR feature at the same address");
-      Check(native::ReplacesOrderedDx11Source(stream, *inline_source(native::kHookUpscaled)),
+      const auto* replacement_capture = inline_source(native::kHookUpscaled);
+      Check(native::ReplacesOrderedDx11Source(stream, *replacement_capture),
           "a new generation replaces the retired source and requests a history reset");
+      renodx::addons::dlss5::temporal_backend::FrameDx12 replacement_frame{};
+      native::ApplyOrderedDx11Reset(stream, select_dlaa(), replacement_frame);
+      Check(replacement_frame.reset && stream.standalone_dx11_early.reset_capture == replacement_capture->serial,
+          "a shared edit resets both guide history and the later NR read on an SR generation change");
+      stream.standalone_dx11_early = {};
       stream.temporal_fg_ui.installed_engine = fg_panel::Engine::NVIDIA_VFG;
       native::independent_dxgi_backend.store(static_cast<uint32_t>(fg_panel::Engine::INTEL_XEFG));
       Check(captures(intermediate.Get()) == 0 && captures(backbuffer) == 0,
           "VFG captures neither intermediate nor direct guides while an Intel switch is pending");
       native::temporal_guide_estimation_enabled.store(true);
-      native::native_dlaa_enabled.store(1);
-      Check(captures(backbuffer) == 1 && captures(intermediate.Get()) == 0,
-          "DLAA retains its direct capture on VFG and cannot borrow an intermediate SR output");
-      native::native_dlaa_enabled.store(0);
+      unified_sr.store(true);
+      Check(captures(backbuffer) == 0 && captures(intermediate.Get()) == 0,
+          "VFG does not copy guides for an already temporal application image");
+      unified_sr.store(false);
       native::temporal_guide_estimation_enabled.store(false);
       native::enabled.store(true);
       native::hook_point.store(native::kHookPresent);
@@ -2269,6 +3550,49 @@ int main(int argc, char** argv) {
       stream.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
       native::independent_fg_enabled.store(0);
       stream.temporal_fg_owner = false;
+      native::temporal_guide_estimation_enabled.store(true);
+      unified_sr.store(true);
+      const auto saved_legacy = native::present_guides.exchange(2);
+      for (const auto [nr, hook] : {std::pair{false, native::kHookPresent}, std::pair{true, native::kHookRender},
+                                    std::pair{true, native::kHookUpscaled}, std::pair{true, native::kHookPresent}}) {
+        native::enabled.store(nr);
+        native::hook_point.store(hook);
+        stream.standalone_source_begin_ns = native::SteadyNowNs();
+        const auto before = native::present_captures.load();
+        const bool present_nr = nr && hook == native::kHookPresent;
+        Check(captures(intermediate.Get()) == (present_nr ? 1u : 0u) && captures(backbuffer) == (present_nr ? 1u : 0u)
+                  && native::present_captures.load() == before + (present_nr ? 2u : 0u),
+            "only Present NR needs a copy of the intermediate or direct game SR inputs");
+        stream.application_time_ns = native::SteadyNowNs();
+        const auto* depth = select_dlaa();
+        Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::GAME_SR && !select()
+                  && (present_nr ? depth && !depth->standalone_only && depth->motion11 && depth->depth11
+                          && depth->native_depth_source == reinterpret_cast<uintptr_t>(
+                              renodx::utils::directx::NativeIdentity(present_depth.Get()))
+                                : depth == nullptr),
+            "game SR blocks Present DLAA without FG, preserving the independent NR inputs");
+      }
+      stream.standalone_source_begin_ns = stream.application_time_ns;
+      stream.dx11_sr_delivered = true;
+      Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::GAME_SR,
+          "a delivered in-engine SR image prevents another edit at Present");
+      stream.dx11_sr_delivered = false;
+      Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::DLAA,
+          "the next unclaimed application image can use the same-size edit");
+      const auto fg_activity = stream.standalone_sr_activity.size();
+      native::ObserveUpstreamDx11({.source = renodx::addons::dlss5::sr::Source::FFX,
+                                   .context = reinterpret_cast<uintptr_t>(sr_handle), .immediate = raw_context,
+                                   .output = {.resource = intermediate.Get()},
+                                   .output_width = adaptive_output_width, .output_height = adaptive_output_height});
+      stream.application_time_ns = native::SteadyNowNs();
+      Check(native::ChoosePresentSr(stream, true, true, backbuffer, renodx::utils::directx::NativeIdentity(raw_context))
+                    == native::PresentSrChoice::DLAA
+                && stream.standalone_sr_activity.size() == fg_activity && !select_dlaa(),
+          "an offscreen FSR pass alone neither suppresses this edit nor creates a guide or FG observation");
+      native::present_guides.store(saved_legacy);
+      unified_sr.store(previous_sr);
+      native::temporal_guide_estimation_enabled.store(false);
+      std::cout << "PASS DX11 Present SR veto with NR off, Before, After and Present, no FG\n";
       const auto sr_generation = native::features.at(sr_handle).source_generation;
       const auto sr_sequence = native::features.at(sr_handle).sr_sequence;
       WaitForGpu(native::bridge.fence_done12, native::bridge_submitted_value.load());
@@ -2294,6 +3618,46 @@ int main(int argc, char** argv) {
       Check(restored && restored->sr_source.generation == sr_generation && restored->sr_sequence == sr_sequence + 1
                 && restored->native_motion_source && restored->native_depth_source && native::active_features.load() == 0,
           "FG resumes on the same SR generation with current inputs while NR stays unloaded");
+      {
+        namespace planner = renodx::addons::dlss5::stage_plan;
+        resumed.temporal_fg_owner = false;
+        native::independent_fg_enabled.store(0);
+        native::enabled.store(true);
+        native::nr_resolution_scale.store(.75f);
+        native::hook_point.store(native::kHookRender);
+        native::lite_automatic_requested.store(true);
+        const auto before = native::RequestedStagePlan(false);
+        const auto fallback = native::PresentExecutionPlan();
+        const auto render_grid = native::FrozenGroupGeometry(before, before.At(planner::Stage::RENDER), 1920, 1080, 1280, 720);
+        const auto present_grid = native::FrozenGroupGeometry(fallback, fallback.At(planner::Stage::PRESENT), 3840, 2160, 1280, 720);
+        Check(native::LitePresentCandidate() && planner::UsesLitePresent(fallback)
+                  && render_grid.main_resolution.scale == .75f && present_grid.main_resolution.scale == .50f
+                  && native::nr_resolution_scale.load() == .75f && native::hook_point.load() == native::kHookRender,
+            "Lite changes only the admitted execution geometry and keeps the saved NR intent");
+        const auto lite_turn = [&](bool expected) {
+          const auto attempt = native::BeginOrdinaryPresentAttempt(&application.queue, &application);
+          Check(bool(attempt), "Lite opens a real ordinary application turn without changing the selected hook");
+          {
+            renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+            Check(native::BeginLiteTurn(resumed, &application) == expected && native::TakeLitePresent(attempt) == expected
+                      && !native::TakeLitePresent(attempt),
+                "Lite ownership is checked again and consumed at most once");
+          }
+          native::EndOrdinaryPresentAttempt(attempt);
+        };
+        lite_turn(true);
+        {
+          renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+          native::CommitLiteRender(identity);
+        }
+        lite_turn(false);
+        lite_turn(true);
+        native::lite_automatic_requested.store(false);
+        Check(!native::LitePresentCandidate() && !planner::UsesLitePresent(native::PresentExecutionPlan()),
+            "manual Before SR at the same 75 percent is not automatic");
+        native::hook_point.store(native::kHookPresent);
+        native::nr_resolution_scale.store(1.f);
+      }
       native::independent_dxgi_backend.store(previous_engine);
       native::independent_fg_enabled.store(0);
       native::enabled.store(true);
@@ -2587,6 +3951,9 @@ int main(int argc, char** argv) {
           ~RestoreCopySlot() { renodx::utils::vtable::Uninstall(slot); }
         } restore_copy_slot{.slot = &copy_slot};
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto creation_begin = native::bridge_nr_history.count;
+#endif
         uint32_t warm_copies = 0;
         uint64_t warm_waits = 0;
         uint64_t warm_wait_ns = 0;
@@ -2606,6 +3973,19 @@ int main(int argc, char** argv) {
         std::cout << "BRIDGE_ORDINARY_WATCHDOG warm_model_calls=" << model_calls << " warm_copies=" << warm_copies
                   << " completion_waits=" << warm_waits << " completion_wait_ns=" << warm_wait_ns << '\n';
         Check(model_calls == 1 && warm_copies == 1, "completed ordinary NR issues one observed game Output copy");
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto bridge_probe = native::dev_control::SceneCapture({{"id", "bridge-create"}, {"action", "read"}})
+                                      .at("scene_feed").at("nr_dx11_bridge");
+        Check(!bridge_probe.at("recent").empty(), "DEV retains a completed Bridge create observation");
+        const auto& creation = bridge_probe.at("recent").back();
+        Check(bridge_probe.at("count") > creation_begin && creation.at("sequence") == bridge_probe.at("count")
+                  && creation.at("stage") == "Upscaled" && creation.at("created") == true
+                  && creation.at("started_ns") > 0 && creation.at("duration_ns") >= 0
+                  && creation.at("source_generation") == native::features.at(handle).source_generation
+                  && creation.at("layout") != 0 && creation.at("extent").at(0) != 0 && creation.at("issued") == true
+                  && bridge_probe.at("wait_ns") == native::bridge_completion_wait_ns,
+              "DEV reports an actual Bridge model creation and existing CPU wait counters");
+#endif
         Check(std::memcmp(warm_pixels.data(), original.data(), 3 * sizeof(uint16_t)) != 0,
             "completed ordinary NR changes game Output RGB");
 
@@ -2954,6 +4334,33 @@ int main(int argc, char** argv) {
         before_sr(true, false, true);
         Check(before_sr(true, true, true).second == per_frame,
             "the next original SR recovers the same ordinary Color delivery after an SR rejection");
+        {
+          namespace rate = renodx::addons::dlss5::output_framerate;
+          const auto chain = reinterpret_cast<uintptr_t>(&parameters);
+          const auto adapter = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get()));
+          const std::array buffers{reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.Get()))};
+          rate::RegisterPresentOutput(chain, adapter, chain, buffers);
+          auto& stream = native::present_streams[&parameters];
+          stream.application_output = rate::FindPresentOwner(adapter, buffers[0]);
+          const auto saved_scale = native::nr_resolution_scale.exchange(.75f);
+          native::lite_automatic_requested.store(true);
+          const auto check_lite = [&](bool succeeds) {
+            const auto calls = model_calls;
+            const bool redirected = before_sr(false, succeeds, false).first;
+            const bool edited = redirected && model_calls == calls + 1;
+            stream.lite.Advance(stream.application_output.generation, 1, native::present_generation, false);
+            Check(stream.lite.Take(stream.application_output.generation, 1, native::present_generation) == !(edited && succeeds),
+                "DX11 Lite excludes Present only after the bridge edit reached a successful original SR");
+            return edited;
+          };
+          bool delivered = false;
+          for (uint32_t i = 0; i < native::kContractDebounceFrames + 8 && !delivered; ++i) delivered = check_lite(true);
+          Check(delivered && check_lite(false) && check_lite(true), "DX11 Lite exercises SR success, failure and recovery");
+          native::lite_automatic_requested.store(false);
+          native::nr_resolution_scale.store(saved_scale);
+          native::RetirePresentStream(&parameters);
+          rate::DestroyPresentOutput(chain);
+        }
         Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(handle)), "Before-SR source releases through its real wrapper");
 
         // Compare the same real shader and copy-back with and without the
@@ -3556,6 +4963,16 @@ int main(int argc, char** argv) {
       } else {
         Check(native::bridge_copy_context.load() == native::bridge.context_native,
             "the real immediate-context copy observer was installed");
+        namespace policy = renodx::addons::dlss5::sr;
+        namespace feed = renodx::addons::dlss5::scene_feed;
+        const bool old_sr = policy::enabled.exchange(true);
+        const bool old_feed = feed::Enabled();
+        feed::SetEnabled(true);
+        policy::scene_dx11::OnPresent(native::bridge.context_native, 1, direct_size.generation, false, true,
+                                      policy::DispatchDx11, policy::RetireDx11, direct_size, rate::NowNs());
+        const auto observed = [&] {
+          return policy::scene_dx11::TemporalActivity(native::bridge.context_native, 2, direct_size.generation, direct_size);
+        };
         const auto intermediate = [&] { return native::bridge_sets.at(handle)[0].present_source; };
         Check(intermediate().resource_generation != 0 && !rate::FindSourceOutput(intermediate()),
             "successful SR identifies its intermediate texture without inventing an output association");
@@ -3572,10 +4989,13 @@ int main(int argc, char** argv) {
             "an actual immediate copy from a different same-size surface earns no SR association");
         const D3D11_BOX clipped{.right = adaptive_output_width - 1, .bottom = adaptive_output_height, .back = 1};
         context->CopySubresourceRegion(application.buffers[0].Get(), 0, 0, 0, 0, output.Get(), 0, &clipped);
-        Check(!rate::FindSourceOutput(intermediate()), "a partial copy earns no whole-output association");
+        Check(!rate::FindSourceOutput(intermediate()) && !observed(), "a partial copy earns no whole-output association");
         context->CopyResource(application.buffers[0].Get(), output.Get());
-        Check(rate::FindSourceOutput(intermediate()) == direct_size,
+        Check(rate::FindSourceOutput(intermediate()) == direct_size && observed(),
             "the actual immediate full copy binds the intermediate SR surface to the registered ordinary output");
+        policy::scene_dx11::Reset();
+        feed::SetEnabled(old_feed);
+        policy::enabled.store(old_sr);
         mature();
         context->CopySubresourceRegion(application.buffers[0].Get(), 0, 0, 0, 0, output.Get(), 0, nullptr);
         Check(native::features.at(handle).adaptive_session->status.display_output_generation == direct_size.generation
@@ -4551,7 +5971,8 @@ int main(int argc, char** argv) {
         parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f);
         const auto* handle = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xD500} + scenario);
         const params::ParameterView create_view(&parameters, nullptr);
-        native::RegisterCreatedFeatureLocked(handle, native::kFeatureDlss, &create_view);
+        native::RegisterCreatedFeatureLocked(handle, native::kFeatureDlss, &create_view,
+            renodx::utils::directx::NativeIdentity(device.Get()));
         const auto timer_start = renodx::addons::dlss5::gpu_timers::measured_total_us;
         const auto samples_start = renodx::addons::dlss5::gpu_timers::published_segments;
         std::array<uint64_t, 2> resident{};
@@ -4661,6 +6082,7 @@ int main(int argc, char** argv) {
           if (first.reset == 0 && second.reset == 0) ++steady;
         }
         Check(steady == 2, "resolution bridge reaches two steady frames");
+        if (warp && mixed && scenario == 0) CheckInlineGuideSelection(context.Get(), handle, parameters);
         if (render_stage_resolution) {
           ++native::present_generation;
           const auto before = model_calls;
@@ -5381,6 +6803,37 @@ int main(int argc, char** argv) {
                     && model.tone == 0.25f + 0.125f * pass, "per-pass steering keeps logical pass identity");
           Check(model.reset == 0, "steady temporal history is not reset every frame");
         }
+        if (warp && count == 1 && render_count == 1) {
+          // ParameterView forwards typed D3D11 reads but rejects the temporary Color write.
+          params::ParameterView read_only(&mixed_parameters, nullptr);
+          const auto original = Read11(game_color.Get(), 8);
+          const auto submitted = native::bridge_submitted_value.load();
+          const auto before = model_calls;
+          uint32_t sr_calls = 0;
+          ++native::present_generation;
+          const auto result = native::Ngx11Evaluate(0, "rejected Before-SR Color", context.Get(), mixed_handle, &read_only, [&] {
+            ++sr_calls;
+            auto* input = params::GetD3D11Resource(&read_only, NVSDK_NGX_Parameter_Color);
+            Check(input == game_color.Get(), "failed Before-SR handoff preserves the original SR input");
+            run_sr(input);
+            return NVSDK_NGX_Result_Success;
+          });
+          Check(NVSDK_NGX_SUCCEED(result) && sr_calls == 1 && read_only.IgnoredSets() == 2
+                    && model_calls == before + 1 && model_observations[before].reset == 0
+                    && native::bridge_submitted_value.load() > submitted
+                    && native::bridge.fence_done12->GetCompletedValue() >= native::bridge_submitted_value.load()
+                    && Read11(game_color.Get(), 8) == original,
+              "a rejected redirect runs unmodified SR after a completed private NR edit");
+          const auto model = model_observations[before].id;
+          for (const int reset : {1, 0}) {
+            const auto recovered = frame();
+            Check(NVSDK_NGX_SUCCEED(recovered.result) && recovered.redirected
+                      && model_calls == recovered.calls_before + 1
+                      && model_observations.back().id == model && model_observations.back().reset == reset,
+                "Before-SR resets rejected history once and resumes temporal accumulation");
+          }
+          std::printf("PASS Before-SR rejected Color keeps SR input, recovery Reset=1 then Reset=0 NR=MOCK\n");
+        }
         mixed_parameters.Set(NVSDK_NGX_Parameter_Reset, 1);
         const auto reset_frame = frame();
         mixed_parameters.Set(NVSDK_NGX_Parameter_Reset, 0);
@@ -5478,9 +6931,20 @@ int main(int argc, char** argv) {
                   && native::bridge.fence_out12->GetCompletedValue() >= pending
                   && native::bridge.fence_done12->GetCompletedValue() < pending,
             "WARP Bridge has a recorded submission stalled after the watchdog advanced out");
-        const auto recording = submission::ObserveRecording(pending_list);
-        Check(recording != nullptr && !recording->closed.load(), "the pending Bridge recording must be observed");
+        // Execute ends replay for the private list. Only GPU completion allows
+        // the owner to reset its command allocator and start another generation.
+        auto owner = submission::RecordingOwner::kUnknown;
+        const auto recording = submission::ObserveRecording(pending_list, &owner);
         const auto recording_identity = submission::RecordingIdentity(pending_list);
+        Check(recording && owner == submission::RecordingOwner::kBridge && recording->submitted.load()
+                  && recording->closed.load() && recording->close_reason.load() == submission::CloseReason::kOwnerDiscarded
+                  && recording_identity == std::pair{recording->list, recording->generation},
+            "the stalled Bridge generation is submitted and closed against replay by its owner");
+        const auto completed = [&] {
+          renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+          native::PruneCompletedSubmissionUses();
+          return recording->completed_healthy;
+        };
 
         // The Render twins return to COMMON. Keep them alive through the handoff
         // even after this fixture retires their Bridge source set.
@@ -5494,6 +6958,8 @@ int main(int argc, char** argv) {
           service_adapter::SdkSlot saved_module = service_adapter::modules[0];
           service_adapter::ProxySlot saved_proxy = service_adapter::proxies[0];
           decltype(service_adapter::retire.load()) saved_retire = service_adapter::retire.load();
+          decltype(service_adapter::service.load()) saved_service = service_adapter::service.load();
+          decltype(service_adapter::requested.load()) saved_requested = service_adapter::requested.load();
           IDXGISwapChain3* saved_sdk_proxy = service_sdk_proxy;
           ComPtr<ReceiptSwapchain> proxy;
           void* handle = reinterpret_cast<void*>(uintptr_t{0xD11F});
@@ -5502,6 +6968,8 @@ int main(int argc, char** argv) {
             if (registered) Hooks::Destroy(handle);
             service_sdk_proxy = saved_sdk_proxy;
             service_adapter::retire.store(saved_retire);
+            service_adapter::service.store(saved_service);
+            service_adapter::requested.store(saved_requested);
             service_adapter::proxies[0] = saved_proxy;
             service_adapter::modules[0] = saved_module;
           }
@@ -5517,12 +6985,19 @@ int main(int argc, char** argv) {
         service_adapter::modules[0].real[2] = reinterpret_cast<void*>(+[](void*, REFIID iid, void** output) -> int32_t {
           return service_sdk_proxy != nullptr && SUCCEEDED(service_sdk_proxy->QueryInterface(iid, output)) ? 0 : -1;
         });
+        service_adapter::modules[0].real[3] = reinterpret_cast<void*>(&FakeResource);
+        service_adapter::modules[0].real[4] = reinterpret_cast<void*>(&FakeConstants);
+        service_adapter::modules[0].real[5] = reinterpret_cast<void*>(&FakeId);
         service_adapter::modules[0].real[6] = reinterpret_cast<void*>(+[](void*, uint32_t) -> int32_t { return 0; });
         service_adapter::modules[0].real[8] = reinterpret_cast<void*>(+[](void*) -> int32_t { return 0; });
         service_adapter::proxies[0].installed = service_adapter::proxies[0].complete = true;
         service_adapter::proxies[0].records[0].target = static_cast<uint8_t*>(
             (*reinterpret_cast<void***>(sdk_owner.proxy.Get()))[8]);
+        service_adapter::proxies[0].real[4] = reinterpret_cast<void*>(
+            +[](IDXGISwapChain3*, DXGI_COLOR_SPACE_TYPE) -> HRESULT { return S_OK; });
         service_adapter::retire.store(&native::fg_service::Retire);
+        service_adapter::service.store(&native::fg_service::Service);
+        service_adapter::requested.store(&native::fg_service::Requested);
         const xefg::abi::Init sdk_init{.application_swapchain = sdk_owner.proxy.Get()};
         Check(Hooks::Init(sdk_owner.handle, native::bridge.queue, &sdk_init) == 0, "Bridge Service SDK owner Init");
         sdk_owner.registered = true;
@@ -5530,52 +7005,75 @@ int main(int argc, char** argv) {
         Check(Hooks::GetSwapchain(sdk_owner.handle, IID_PPV_ARGS(&observed_proxy)) == 0
                   && observed_proxy.Get() == sdk_owner.proxy.Get() && Hooks::Enable(sdk_owner.handle, 1) == 0,
             "Bridge Service SDK owner GetSwapchain and Enable");
-        fg::FrameInput input{.queue = native::bridge.queue, .backbuffer = color12.Get(),
-            .depth = depth12.Get(), .motion = motion12.Get(),
-            .color_width = width, .color_height = height, .guide_width = width, .guide_height = height,
-            .context = 0xD11F, .epoch = 1, .application_frame = 1,
-            .color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, .fg_enabled = true};
-        input.epoch = service_adapter::state.contexts.at(sdk_owner.handle)->epoch;
-        Check(xefg::ServiceContextCurrent(input.context, input.epoch), "Bridge handoff starts with a live SDK owner epoch");
+        Check(SUCCEEDED(service_adapter::ProxyHooks<0>::Color(sdk_owner.proxy.Get(), DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)),
+            "Bridge Service SDK owner declares the scRGB source");
+        const auto sdk_context = reinterpret_cast<uintptr_t>(sdk_owner.handle);
+        const auto sdk_epoch = service_adapter::state.contexts.at(sdk_owner.handle)->epoch;
+        Check(xefg::ServiceContextCurrent(sdk_context, sdk_epoch), "Bridge handoff starts with a live SDK owner epoch");
         Check(!native::direct_api.private_instance && native::direct_device == bridge_device,
             "Bridge handoff reuses the ready original model on the WARP device");
         const auto saved_hooks = native::hooks_enabled.exchange(true);
         const auto saved_hook_point = native::hook_point.exchange(native::kHookPresent);
         Check(native::fg_service::Requested(), "XeFG Service is selected for the Bridge handoff");
         const auto calls_before_service = model_calls;
-        Check(native::fg_service::Service(input) == fg::Result::NOT_SERVED && model_calls == calls_before_service
-                  && !recording->closed.load() && pending_slot.value == pending && pending_slot.list == pending_list
+        // Preparation and color submission both need a live SDK Present with
+        // this frame's resources. The mock SDK only supplies tags and returns.
+        uint32_t present_id = 0;
+        uint64_t service_submitted = 0;
+        const auto service = [&] {
+          ++present_id;
+          const auto tag = [&](int32_t type, ID3D12Resource* resource) {
+            const xefg::abi::Resource data{.type = type, .validity = UNTIL_NEXT_PRESENT,
+                .size = {width, height}, .resource = resource, .state = D3D12_RESOURCE_STATE_COMMON};
+            Check(Hooks::Resource(sdk_owner.handle, nullptr, present_id, &data) == 0, "Bridge Service SDK resource tag");
+          };
+          tag(BACKBUFFER, color12.Get());
+          tag(DEPTH, depth12.Get());
+          tag(MOTION, motion12.Get());
+          const xefg::abi::Constants constants{.motion_scale_x = 1.f, .motion_scale_y = 1.f};
+          Check(Hooks::Constants(sdk_owner.handle, present_id, &constants) == 0
+                    && Hooks::PresentId(sdk_owner.handle, present_id) == 0, "Bridge Service SDK constants and application ID");
+          auto present = service_adapter::BeginPresent(sdk_owner.proxy.Get(), 0);
+          const auto result = present.service_result;
+          const bool submitted = result == fg::Result::SUBMITTED;
+          if (const auto stream = native::fg_service::streams.find({false, sdk_context}); stream != native::fg_service::streams.end()) {
+            service_submitted = stream->second.submitted;
+            if (service_submitted != 0) WaitForGpu(stream->second.fence, service_submitted);
+          }
+          const bool awaiting = submitted && native::fg_service::streams.at({false, sdk_context}).awaiting_xefg_delivery;
+          service_adapter::EndPresent(&present, FakePresent(sdk_owner.proxy.Get(), 0, 0));
+          Check(present.service_eligible && present.completed && present.input.epoch == sdk_epoch
+                    && present.input.backbuffer == color12.Get() && present.input.motion == motion12.Get()
+                    && present.input.depth == depth12.Get(), "Bridge Service uses this SDK frame and its real shared textures");
+          if (submitted) {
+            Check(awaiting && !native::fg_service::streams.at({false, sdk_context}).awaiting_xefg_delivery,
+                "the SDK Present return settles the submitted Service frame");
+          }
+          return result;
+        };
+        Check(service() == fg::Result::NOT_SERVED && model_calls == calls_before_service
+                  && native::bridge.fence_done12->GetCompletedValue() < pending
+                  && pending_slot.value == pending && pending_slot.list == pending_list && pending_slot.allocator == pending_allocator
+                  && !completed() && submission::ObserveRecording(pending_list) == recording
                   && submission::RecordingIdentity(pending_list) == recording_identity,
             "Service refuses before GPU-only done and preserves the same Bridge slot and recording");
 
         finish_stall();
-        Check(!recording->closed.load() && pending_slot.value == pending,
-            "GPU-only done leaves the old Bridge recording replayable until Reset");
+        Check(completed() && pending_slot.value == pending && submission::RecordingIdentity(pending_list) == recording_identity,
+            "GPU-only done retires the submission without resetting the slot or advancing the generation");
         auto result = fg::Result::NOT_SERVED;
-        uint64_t service_submitted = 0;
         for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8 && result != fg::Result::SUBMITTED; ++attempt) {
-          ++input.application_frame;
-          result = native::fg_service::Service(input);
-          Check(recording->closed.load() && pending_slot.value == 0 && pending_slot.list == pending_list
+          result = service();
+          const auto current = submission::RecordingIdentity(pending_list);
+          Check(current.first == recording_identity.first && current.second == recording_identity.second + 1
+                    && pending_slot.value == 0 && pending_slot.list == pending_list
                     && pending_slot.allocator == pending_allocator && native::bridge.device12 == bridge_device,
               "Service resets the completed recording and keeps the Bridge allocator, list and device");
           Check(result != fg::Result::FAILED, "Service can record after Bridge retirement");
-          const auto& stream = native::fg_service::streams.at({false, input.context});
-          service_submitted = stream.submitted;
-          if (service_submitted != 0) {
-            WaitForGpu(stream.fence, service_submitted);
-          }
         }
         Check(result == fg::Result::SUBMITTED && service_submitted != 0 && model_calls > calls_before_service,
             "Service submits real WARP work using the model substitute after Bridge retirement");
-        Check(native::fg_service::streams.at({false, input.context}).awaiting_xefg_delivery,
-            "completed Service work still awaits its separate SDK consumer receipt");
-        // This direct-Service test explicitly models SDK consumption only after
-        // the real private fence above completes; it never advances that fence.
-        native::fg_service::OnXeFGPresentDelivery(input, true);
-        Check(!native::fg_service::streams.at({false, input.context}).awaiting_xefg_delivery,
-            "the explicit mock consumer receipt settles the submitted Service frame");
-        Check(Hooks::Destroy(sdk_owner.handle) == 0 && !xefg::ServiceContextCurrent(input.context, input.epoch),
+        Check(Hooks::Destroy(sdk_owner.handle) == 0 && !xefg::ServiceContextCurrent(sdk_context, sdk_epoch),
             "public SDK Destroy ends the Bridge Service owner before retirement");
         sdk_owner.registered = false;
         native::fg_service::Retire();

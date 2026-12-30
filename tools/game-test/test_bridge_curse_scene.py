@@ -216,6 +216,35 @@ class BridgeCurseSceneTests(unittest.TestCase):
         with Image.open(out / result["image"]) as frame:
             self.assertEqual(frame.size, (1920, 1080))
 
+    def test_1080p_fsr_route_normalizes_each_menu_and_scales_all_pointer_input(self):
+        frames = self.frames | {
+            "settings-menu": self.frames["content-screen"].convert("RGB"),
+            "graphics-menu": self.menu_frame(on=False),
+            "fsr-off": self.menu_frame(on=False, focused=True),
+            "fsr-on": self.menu_frame(on=True, focused=True),
+            "resume-menu": self.frames["main-menu"],
+        }
+        frames["settings-menu"].paste("red", (340, 220, 440, 305))
+        references = {stage: scene._features(scene._thumbnail(frames[stage]), region)
+                      for stage, (region, _) in scene.FSR_REFERENCES.items()}
+        small = {key: img.resize((1920, 1080), Image.Resampling.BOX) for key, img in frames.items()}
+        steps = ["settings-menu", "graphics-menu", "fsr-off", "fsr-on", "resume-menu"]
+        captures = ([("content-screen", True)] * 2 + [("main-menu", True)] * 12
+                    + [(step, True) for step in steps for _ in range(2)]
+                    + [("main-menu", True)] * 14 + [("checkpoint", True)] * 2)
+        with patch.dict(self.frames, small), patch.dict(self.references, references):
+            out, result, _, desktop, owner = self.run_route(captures, fsr2=True, seconds=22)
+        self.assertEqual(desktop.click.call_args_list, [
+            call(owner, 135, 753, activate=False), call(owner, 735, 139, activate=False),
+            call(owner, 350, 705, activate=False), call(owner, 110, 510, activate=False)])
+        self.assertEqual([c.kwargs["client_point"] for c in desktop.park_cursor.call_args_list],
+                         [(110, 510), (350, 705), (110, 510), (110, 510)])
+        self.assertEqual([c.args[1] for c in desktop.key.call_args_list], ["ENTER", "D", "ESC"])
+        self.assertTrue(result["fsr2"]["changed_by_key"])
+        for image in (result["image"], result["fsr2"]["image"]):
+            with Image.open(out / image) as frame:
+                self.assertEqual(frame.size, (1920, 1080))
+
     def test_unresponsive_click_confirms_only_the_selected_continue_once(self):
         menu = self.frames["main-menu"].convert("RGB")
         menu.paste("red", (565, 1000, 655, 1036))
@@ -267,12 +296,14 @@ class BridgeCurseSceneTests(unittest.TestCase):
         desktop.u.SendMessageTimeoutW.side_effect = read
         with self.assertRaisesRegex(RuntimeError, "does not match"):
             scene._require_save_warning(warning, desktop)
+        caption = ""
+        self.assertFalse(scene._require_save_warning(warning, desktop, allow_pending=True))
         caption = "储存设定档时发生异常"
-        scene._require_save_warning(warning, desktop)
+        self.assertTrue(scene._require_save_warning(warning, desktop))
         desktop.u.GetWindowThreadProcessId.side_effect = lambda _, pid: setattr(pid._obj, "value", 41)
         with self.assertRaisesRegex(RuntimeError, "does not match"):
             scene._require_save_warning(warning, desktop)
-        self.assertEqual(desktop.u.SendMessageTimeoutW.call_count, 2)
+        self.assertEqual(desktop.u.SendMessageTimeoutW.call_count, 3)
         desktop.u.GetWindowThreadProcessId.side_effect = lambda _, pid: setattr(pid._obj, "value", warning["pid"])
         desktop.u.SendMessageTimeoutW.side_effect = lambda *_: 0
         with self.assertRaisesRegex(RuntimeError, "does not match"):

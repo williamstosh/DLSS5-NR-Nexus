@@ -54,15 +54,21 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 
 `-NativeFfxSrRuntimePath` 和 `-NativeXessSrRuntimePath` 可单独使用或省略。仅传入项目内已核准、带对应厂商有效签名的 `amd_fidelityfx_dx12.dll` 和 `libxess.dll`。测试按绝对路径直接读取，记录 `sr-provider-inputs.json` 中的路径与 SHA-256。FFX 还需要 `-FidelityFxIncludeDirectory` 指向 FidelityFX 1.1.4 的 `ffx-api/include`，默认使用项目已准备的依赖。
 
+使用 `-NativeReShadeHostPath` 指向项目已准备的 ReShade Add-on DLL，可同时验证两种设备初始化顺序。核对四条 `SR Present DLAA` 记录。运动分别模拟游戏输入与光流，深度分别使用非均匀的归一化纹理和固定平面。每种设备顺序的两次测试使用相同的起始颜色，分别核对传入的纹理、真实 NGX 提交与 GPU 写回。此项不运行游戏发现或真实光流。
+
 在 `fg-native/sr-runtime-dx12.stdout.log` 核对 `PASS case=sr-runtime-dx12 evidence=NATIVE_NGX+NATIVE_GPU`。每个指定的库还须有一条 `SR provider=FFX OFF_ON_OFF=passed` 或 `SR provider=XeSS OFF_ON_OFF=passed`，覆盖原算法、DLSS 接管、切回、失败后恢复及下游读取。游戏后处理和最终送显另行验证。
+
+同一用例的 `SR embedded private_output=NATIVE_NGX+NATIVE_GPU` 检查内嵌接管的私有输出。成功时由下游 GPU 读取结果，故障臂在实际 NGX 录制后模拟失败（`post_evaluate_failure=MOCK`），检查原目标未写入（`sentinel=unchanged`）及恢复使用新一代历史（`reset=1,0,1`）。`typeless_to_snorm=RG16,RGBA16` 表示已在真实 NGX 调用中核对两种有符号运动纹理的类型，并由 GPU 回读确认有效区域的字节与源纹理一致。
 
 传入 FFX 库时，`SR FFX Performance=480x270 returned=640x360 ratio=2->1.5` 表示只给性能档设置 66.67% 后，倍率和分辨率查询一致，平衡档维持原值。夹具在固定大小的输入纹理中依次提交 480×270、640×360、480×270 有效区域，输出固定 960×540。三次 `SR FFX readback` 在输出中线 x=560 的红减绿应依次为正、负、正，用于核对应用实际读到的图像区域。原生 `SR NGX query` 分别记录 Performance 的原推荐、原动态范围、返回值和未修改的 Quality。
 
 `SR borrowed_shutdown=passed source=FFX recovered=XeSS owned=1` 检查调用方关闭借用的 NGX Core 后，旧会话仍有持有者时暂停接管，释放后在同一设备上新建自有会话并恢复执行。
 
+`-Suite fg-native -NativeCase present-original-handoff` 还需指定 `-NativeReShadeHostPath $hostDll`（或 `NR_NEXUS_TEST_RESHADES_DLL`）。各路径在独立目录通过只读链接加载同一完整 Add-on 宿主，`handoff-host-input.json` 记录路径和 SHA-256。宿主配置、日志和只读链接按测试生命周期收尾。
+
 可追加 `-NativeReShadeHostPath $hostDll`，指定项目内的完整 ReShade Add-on 宿主。测试在隔离目录内用只读硬链接加载宿主，记录 `sr-host-input.json`，结束后移除链接。省略此参数时沿用原生设备测试。宿主模式另核对两类回执。
 
-- `SR proxy native_first=passed proxy_first=passed guides=MOCK` 覆盖同一设备上光流估算用的 DLAA 和译入的 DLSS SR 分别先启动。二者共用一个运行时，使用不同的 Feature 句柄。引导输入使用替身。
+- `SR proxy native_first=passed proxy_first=passed guides=MOCK` 检查同一设备上 Present DLAA 和转译的 DLSS SR 两种启动顺序。两者共用运行时，分别使用独立的 Feature 句柄。`SR Present DLAA` 的 `motion=flow|supplied` 和 `depth=plane|supplied` 记录四种模拟输入组合。NGX 执行和 GPU 读回使用真实设备。
 - `SR proxy_image` 的 `session=owned|borrowed` 表示会话由谁初始化。`source=private|game|driver|unknown` 按公开回调所在模块区分插件目录、调用方目录、驱动模型缓存或未知来源。`version` 汇总可用的运行时版本证据。分别查看 `sr_callback`、`dlaa_callback` 和 `capability_callback`，只有会话能力回调时，无法逐个确认两个 Feature 的版本。证据冲突时 `conflict=1`，来源与版本均为 `unknown`。
 
 ### Present NR 与 ReShade 特效顺序
@@ -74,6 +80,8 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 - `./tools/run-tests.ps1 -Suite vulkan-control-mask -VulkanCase present-fx` 需要原生 Vulkan GPU，使用模拟宿主回调和模型，核对图像布局、排序、重载、过期帧及重复回调。
 
 ### DX11 FSR 3 尺寸查询和接管
+
+`sr-runtime-dx11-single` 使用同一真实 NGX 夹具，创建 `D3D11_CREATE_DEVICE_SINGLETHREADED` 应用设备，核对冷启、实际输出、预设切换及原应用线程退役；参数沿用 `sr-runtime-dx11`（无需另装 FSR SDK）。不声称覆盖整个游戏。
 
 `sr-runtime-dx11` 在支持 DLSS 的设备上检查 DX11 超分与 NR 桥接。可加 `-NativeFsr3Dx11SdkDirectory` 运行真实的 `ffxFsr3ContextDispatchUpscale` 导出。此模式使用 FSR 3.1.2 搭配 SDK 1.0.1 短接口的 DX11 移植版，要求 D3D 功能级别 11.1。以下命令使用已有的 DEV 构建输入，便于核对每次调用的转发计数。
 
@@ -121,6 +129,22 @@ AMD 和 Intel 用例可分别运行。`sr-provider-vk` 的 `$ffxVkDir` 需包含
 - `sr-xess-provider-vk.stdout.log` 中的 `VK_XESS PASS` 覆盖 Intel SDK 的 Vulkan 设备要求、上下文、尺寸查询、执行和销毁。先用原生 104 档提交 640×360 并读回，再单独调整 102 档至 66.67%，其建议尺寸从 480×270 变为 640×360，按返回值提交同组图像。核对该档原始动态范围、`application_render` 和 960×540 输出。检查 `outside_SR_compute_invocations` 时，对照帧应有计算着色器调用，接管帧在 DLSS 与 NR 录制前后都应为零。接管帧还须有 `sr_calls=1`，首帧核对 `XeSS_vs_DLSS_changed_rgb_pixels`。
 
 三项均通过公开 SDK 初始化设备并借用该会话，使用合成输入和真实 GPU。`VK_SR SDK capability SR` 和 `evidence` 记录会话提供的 SR 版本证据，`NR metadata` 单列 NR 文件版本。提交并等待 Fence 后比较 SR 与下游读回的 RGB。两项厂商用例和 `sr-runtime-vk` 中的 FFX 路径还检查 NR 接收原始运动与深度图像、成功执行并写回同一输出。单独的 `PASS MOCK` 验证会话交接与清理。游戏的 Vulkan 设备发现、后处理和送显需另行验证。
+
+### 普通 DX12 输出的场景深度
+
+以下用例不需要游戏。普通构建采用本次构建的 `Release/NR-Nexus/nexus-temporal.dll` 与同一树的着色器，DEV 改用 `build/dev-control` 下的对应文件和 `-DevControlMode On`。
+
+```powershell
+./tools/run-tests.ps1 -Suite fg-native -NativeCase ordinary-scene-depth,present-guide-models,ordinary-sr-guides -SoftwareOnly -DevControlMode Off
+./tools/run-tests.ps1 -Suite temporal-submission -DevControlMode Off -TemporalCompanionPath build/Release/NR-Nexus/nexus-temporal.dll -ShaderIncludeDirectory build/dlss5.include
+./tools/run-tests.ps1 -Suite temporal-submission -DevControlMode On -NvofSupplement -TemporalCompanionPath build/dev-control/Release/NR-Nexus/nexus-temporal.dll -ShaderIncludeDirectory build/dev-control/dlss5.include
+```
+
+- `ordinary-scene-depth` 使用 WARP、双缓冲 DXGI 和生产 Present 回调，模拟 ReShade 元数据、伴随模块与 NR。核对交替深度、预热、NR 绑定与写回、透明度、未知游戏提交、恒定深度、关闭、退避及恢复。重启观察时从 D32 切换到 D32S8，比较游戏深度与当帧快照的每个像素，确认分开转换状态的模板面仍保留两区原值。检查连续帧只有 Streamline 运动时，NR 直接使用相同纹理，生成深度引导不再发起光流；游戏深度恢复后，两个输入均来自游戏。SR 只核对输入交付。
+- `present-guide-models` 在同一 Direct 队列上注册两个独立输出。预读或提交失败不占用标签；提交成功后，只有同一输出可以继续读取，旧式标签重新提交时重新确定归属。
+- `ordinary-sr-guides` 检查已提交的 NGX 私有输入和 Streamline 标签如何按项补全。以送入 NR 的纹理、独立 FG 的输入身份和读取围栏核对两种互补方向；与 `present-guide-models` 一起检查明确冲突的标签不参与补全。
+- 指定 `-TemporalCompanionPath` 时先跑普通 `temporal-submission`，再以实装格式读取对应着色器，在 WARP 上执行 `resolved-depth`。单独验证伴随模块输出、原生 M 和 D 的独立转换、可选平面与估算运动混合，包含 D32S8 快照经深度视图归一化到 R16 的正反向读回，不执行 NGX。两个用例均沿用测试目录的依赖哈希与自动收尾。
+- 加 `-NvofSupplement` 后追加 `nvof-supplement`，需要支持 NVOF 的 NVIDIA GPU，不可与 `-SoftwareOnly` 同用。该用例在深度先到时启动真实 NVOF，再补交同帧游戏运动，检查 GPU 读回、深度复用和队列围栏。下一帧恢复完整游戏输入，随后验证游戏重置仍会使运动失效。`nvof-supplement.stdout.log` 中应恰有一条 `PASS NATIVE_GPU NVOF startup` 开头的回执。
 
 ## NVIDIA VSR（D3D12）
 
@@ -315,6 +339,7 @@ DLL 生命周期为 MOCK。NVIDIA GPU 资源通过不表示 NVIDIA NGX／XeFG SD
 ./tools/test-xefg-tensor.ps1 -Streamline -Foreground -Multiplier 3 -SourceFps 35 -Warmup 8 -Samples 32
 ./tests/xefg_streamline_host.ps1 -Foreground -DebugLayer
 ./tests/xefg_streamline_host.ps1 -Foreground -DebugLayer -ColorOnly
+./tests/xefg_streamline_host.ps1 -Foreground -DebugLayer -NgxFirst
 ```
 
 - 第一条在 NVIDIA GPU 上比较原始与加速的真实 Intel 推理。每个倍率的 `*-comparison.json` 记录逐像素差异、内核调用与源帧吞吐，两份运行记录包含 GPU、驱动和同一队列的 P50／P95。该耗时覆盖队列工作和调度。必须逐图相同、所有匹配层均实际执行且零回退。用 `-DevControl` 检查同一生产路径的诊断构建。
@@ -322,6 +347,7 @@ DLL 生命周期为 MOCK。NVIDIA GPU 资源通过不表示 NVIDIA NGX／XeFG SD
   加上 `-Dx11Bridge` 可用同一显卡的 D3D11 共享纹理测试。两份运行记录应为 `input_api=D3D11_SHARED`。对照 `dx11_bridge` 下的设备 LUID、格式和 `ready_completed / first_read_completed / returned_completed`，逐源查看 `groups[].dx11_bridge` 的共享槽复用与归还。该夹具覆盖深度和运动捕获、D3D12 接收及显示链路。游戏 Hook、输入来源选择和真实窗口重建由实机验证。
 - 前两条的 `base_comparison` 将实际基础帧与同源输入逐像素比较。离屏读取 Intel 回调，Streamline 读取交给 Host 的实际颜色，按 `output` 区分。2× 在计时结束后另测画面跳变、历史重置和暂停补帧，跳变样本核对 HDR10 的四档 alpha。查看逐项 `different_pixels`、`alpha_differences` 与输入输出直方图，和两种推理之间的图像对照分开判断。
 - 第三条单独验证 Streamline 设备、令牌、提交和 NGX 回调，用合成帧代替 XeFG。第 73–88 帧重复四次短暂停用和恢复，检查 `enabled / reset / presented` 和 Host 调用耗时 `present_us`。调试层需本机已有对应支持。真实推理、代理报告和屏幕显示分别验收，前台夹具不测输入到屏幕发光的延迟。
+- 最后一条用普通构建随包目录先启动 DX12 NGX，再由同设备的 Streamline 接管送显。加 `-DevControl` 可换用 DEV 目录。两次进程分别先释放超分与先退出送显，按 `ngx_first` 的 `after_ngx_retired`、`after_output_retired` 和 `after_reopen` 核查仍在使用的会话、输出重开、SR / FG / VSR / TrueHDR 能力。核对实际完整 2× 组 `complete_2x`、SDK 和调试层错误。能力查询与模型执行分开记录，`dlssg_mapped` 只记录同名模块能否查到，不能据此判断驱动更新后的有效模型。
 - 在第三或第四条前台命令上加 `-RateSweep`，依次运行 2×、4×、动态目标 240、90、自动以及恢复固定 3×，同步调整原生 Reflex 限帧和模拟负载。每一段 100 个基础帧，需运行时支持 Dynamic MFG。按 `sweep` 行的 `stage` 和 `frame` 比较模拟开始和呈现后的驱动倍率（`start`、`end`），用 `count`、`mask`、`disabled` 和 `reported` 区分当前请求、录制、停插和 SDK 呈现。前后两次驱动查询均不能代替本组请求或实际送显。`-NativeBaseline` 不加载 Provider，不能执行此扫描。
 - 第四条验证 VFG 使用的纯颜色排帧接口。夹具只提供基础颜色与合成插帧，`caller_camera / caller_motion / caller_depth` 均为 0。Host 为 Streamline 准备固定相机和两张 1×1 占位纹理，不运行运动或深度估算。此项不运行 VFG 模型，不可与 `-NativeBaseline` 或 `-NativeInference` 合用。
   前台依次验证 2×、3×、4× 和恢复后的 2×，要求每段至少有一组 `complete=1`，即排除重置和禁插后，SDK 回报的帧数、外部回调次数、插帧掩码与请求一致，且输入 Fence 已完成。查看 `verified_phases=15` 和 `complete_2x / complete_3x / complete_4x`。单看 `reported_extra` 会计入重复基础帧。去掉 `-Foreground` 仅检查后台不增加送显。

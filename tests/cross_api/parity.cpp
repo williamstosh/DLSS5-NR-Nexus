@@ -33,6 +33,7 @@ DWORD FixtureWindowThread(HWND window, DWORD* pid) {
 #define GetWindowThreadProcessId FixtureWindowThread
 #include "../../bridge/identity.hpp"
 #undef GetWindowThreadProcessId
+#include "../../bridge/depth_delivery.hpp"
 
 namespace {
 namespace bridge = renodx::addons::dlss5::bridge;
@@ -350,6 +351,9 @@ void CheckRoute() {
     Check(!bridge::ValidRoute(invalid), reason);
   };
   refuse([](auto& r) { ++r.version; }, "wire version");
+  refuse([](auto& r) { r.version = 10; }, "previous wire lacks raw candidate");
+  refuse([](auto& r) { r.version = 9; }, "previous wire has no decoded motion or active scene extent");
+  refuse([](auto& r) { r.version = 8; }, "previous wire has no camera payload");
   refuse([](auto& r) { r.version = 7; }, "previous wire lacks source preferences and additional depth routes");
   refuse([](auto& r) { r.version = 6; }, "previous wire lacks DX10 depth negotiation");
   refuse([](auto& r) { r.version = 5; }, "previous wire lacks pre-clear and format renegotiation");
@@ -366,22 +370,55 @@ void CheckRoute() {
   refuse([](auto& r) { r.textures.front() = 0; }, "texture");
   refuse([](auto& r) { r.output_width = 0; }, "output extent");
   refuse([](auto& r) { r.format = DXGI_FORMAT_R16G16B16A16_FLOAT; }, "incompatible SDR format");
-  refuse([](auto& r) { r.depth_enabled = 1; }, "wrong depth API");
   route.api = bridge::Api::D3D11;
   refuse([](auto& r) { r.depth_enabled = 2; }, "unknown depth capability");
   bridge::DepthFrame depth{.texture = 100, .resource_generation = 0x200000001, .format = DXGI_FORMAT_R16_FLOAT};
-  Check(!bridge::ValidDepth(route, depth), "no depth opt-in");
+  Check(bridge::SceneChannel(route) && !bridge::ValidDepth(route, depth),
+        "DX11 temporal fields reserve handles without independent depth opt-in");
+  Check(bridge::ValidDepth(route, depth, true), "decoded DX11 depth without a second DSV observer");
+  bridge::SceneFrame scene{.motion = 101, .width = route.width / 2, .height = route.height / 2,
+                           .kind = bridge::MotionKind::RECONSTRUCTED};
+  Check(bridge::ValidMotion(route, scene), "active motion subregion without depth");
+  scene.motion = route.textures[0];
+  Check(!bridge::ValidMotion(route, scene) && bridge::ValidDepth(route, depth, true), "aliased motion retains depth");
+  const bridge::MotionCandidate candidate{.texture = 102, .key = 1, .reference = 3, .width = route.width,
+                                               .height = route.height, .format = DXGI_FORMAT_R32G32_FLOAT};
+  for (const auto api : {bridge::Api::D3D12, bridge::Api::VULKAN}) {
+    route.api = api;
+    Check(bridge::ValidCandidate(route, candidate) && !bridge::ValidMotion(route, {}), "raw is not decoded motion");
+  }
+  route.api = bridge::Api::D3D11;
   route.depth_enabled = 1;
   Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "FP16 depth");
-  for (const auto api : {bridge::Api::D3D9, bridge::Api::OPENGL}) {
+  for (const auto api : {bridge::Api::D3D9, bridge::Api::OPENGL, bridge::Api::D3D12, bridge::Api::VULKAN}) {
     route.api = api;
     Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "normalized source-native depth");
+    Check(bridge::SceneCandidates(route) == (api == bridge::Api::D3D12 || api == bridge::Api::VULKAN),
+          "older depth-only producers keep their original capabilities");
     depth.before_clear = 1;
-    Check(!bridge::ValidDepth(route, depth) && bridge::ValidRoute(route), "unsupported pre-clear retains color");
+    Check(bridge::ValidDepth(route, depth) == (api == bridge::Api::D3D9) && bridge::ValidRoute(route),
+          "DX9 pre-clear and unsupported points retain color");
     depth.before_clear = 0;
   }
   route.api = bridge::Api::D3D10;
   Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "DX10 context depth");
+  route.depth_enabled = 0;
+  Check(!bridge::SceneChannel(route), "color-only DX10 does not need late handle imports");
+  for (const auto api : {bridge::Api::D3D9, bridge::Api::D3D10, bridge::Api::OPENGL}) {
+    auto relay = route;
+    relay.api = api;
+    relay.scene_channel = bridge::Route::SCENE;
+    Check(bridge::ValidRoute(relay) && bridge::SceneChannel(relay) && bridge::SceneCandidates(relay)
+              && bridge::SceneLayers(relay) && bridge::ValidCandidate(relay, candidate)
+              && !bridge::ValidDepth(relay, depth),
+          "a relay may export raw M and before-UI color without a depth writer");
+    relay.depth_enabled = 1;
+    auto invalid = candidate;
+    invalid.width = route.width + 1;
+    Check(!bridge::ValidCandidate(relay, invalid) && bridge::ValidDepth(relay, depth)
+              && bridge::ValidRoute(relay), "an invalid M rectangle preserves legacy D and color");
+  }
+  route.depth_enabled = 1;
   depth.before_clear = 1;
   Check(!bridge::ValidDepth(route, depth) && bridge::ValidRoute(route), "reject unsupported DX10 capture point without dropping color");
   depth.before_clear = 0;
@@ -411,8 +448,142 @@ void CheckRoute() {
   std::printf("NR_RELEASE_PARITY cross-api-bridge route admitted=%u bits=32,64 version=matched malformed=refused\n", admitted);
 }
 
+void CheckSceneRestart() {
+  bridge::Session session;
+  bridge::SceneRequestWindow requests;
+  bridge::LayoutSession tagged;
+  auto& expanded = tagged.shared;
+  auto& proof = expanded.base.slots[0];
+  auto& extra = expanded.extra[0];
+  Check(expanded.Extended() && proof.Claim(Owner::FREE, Owner::SOURCE), "one slot for both scene inputs");
+  proof.frame.sequence = 0x100000052;
+  proof.layer = bridge::Mailbox::HUDLESS;
+  tagged.layouts[0] = {.motion_layout = 51, .other_motion_layout = 62, .layer = {.layout = 73}};
+  extra.other.motion = {.texture = 8, .key = 0x10000002a};
+  proof.Publish(Owner::POSTED);
+  Check(proof.Claim(Owner::POSTED, Owner::RECEIVER) && extra.other.motion.key == 0x10000002a
+            && !extra.feedback.key && proof.layer == bridge::Mailbox::HUDLESS, "primary and alternate share the claim");
+  Check(tagged.Extended() && tagged.layouts[0].layer.layout == 73 && tagged.layouts[0].other_motion_layout == 62,
+        "source bindings share the retired slot");
+  tagged.stride = 0;
+  Check(!tagged.Extended() && expanded.Extended() && proof.frame.sequence == 0x100000052,
+        "a different layout stride leaves both old prefixes available");
+  const bridge::DepthKey key{1, proof.frame.sequence, 3};
+  bridge::SceneLayerDelivery packet;
+  packet.sample.delivery.scene.depth.key = key;
+  packet.layer = tagged.layouts[0].layer;
+  {
+    bridge::DepthScope current(packet);
+    Check(bridge::DepthScope::Find(key, sizeof(bridge::SceneDeliverySample)) == &packet.sample.delivery.scene.depth
+        && !bridge::DepthScope::Find({1, key.sequence - 1, 3}, sizeof(packet)), "old receiver and stale frame");
+    {
+      bridge::DepthScope previous(packet.sample);
+      Check(!bridge::DepthScope::Find(key, sizeof(packet)) && bridge::DepthScope::Find(key, sizeof(bridge::SceneDeliveryEx)),
+            "old carrier provides only the old layer view");
+    }
+    Check(bridge::DepthScope::Find(key, sizeof(packet)) == &packet.sample.delivery.scene.depth, "restore same-frame scope");
+  }
+  Check(!bridge::DepthScope::Find(key, sizeof(packet)), "layer view expired");
+  extra.feedback = {.key = extra.other.motion.key, .sequence = 0x100000047};
+  proof.Publish(Owner::FREE);
+  Check(proof.Claim(Owner::FREE, Owner::SOURCE), "reclaim a retired motion slot");
+  const auto rejected = std::exchange(extra.feedback, bridge::MotionFeedback{});
+  Check(rejected.key == 0x10000002a && rejected.sequence == 0x100000047 && !extra.feedback.key,
+        "return only the original audited key and base sequence once");
+  expanded.magic = 0;
+  Check(!expanded.Extended() && proof.frame.sequence == 0x100000052, "ordinary v11 slot remains readable");
+  session.discover_requested = 1;
+  const uint64_t turn = 0x100000001;
+  auto& box = session.slots.front();
+  Check(box.Claim(Owner::FREE, Owner::SOURCE), "reserve scene slot");
+  box.frame = {.sequence = turn - 1, .ready_value = 7, .source_qpc = 100, .input_qpc = 99, .submitted_qpc = 101,
+               .input_ping = 42, .motion_family = 1, .hdr = {.kind = bridge::HdrMetadataKind::CLEAR},
+               .depth = {.texture = 10}, .scene = {.motion = 11, .jitter_known = 1, .camera_known = 1},
+               .candidate = {.texture = 12}};
+  box.frame.depth.camera.world_to_clip[15] = 1;
+  session.discover_requested = TRUE | bridge::Session::HUDLESS;
+  session.hudless[0] = 0x1234;
+  Check(!requests.Hudless(session, 0), "legacy zero marker leaves the optional session bytes unread");
+  Check(requests.Lens(session, 0).kind == bridge::SceneLens::Kind::UNKNOWN, "old wire has no lens");
+  session.lenses[0] = bridge::SceneLens::From(1.25f, false);
+  session.lenses[1] = bridge::SceneLens::From(0.f, true);
+  Check(requests.Lens(session, 0).vertical_focal == 1.25f
+            && session.lenses[1].kind == bridge::SceneLens::Kind::ORTHOGRAPHIC,
+        "the projection belongs to the selected color slot");
+  session.PublishHudless(0, 27);
+  Check(!session.RequestedHudlessRedraw(), "an ordinary clean picture requires no source replay");
+  InterlockedOr(&session.discover_requested, bridge::Session::HUDLESS_REDRAW);
+  Check(session.RequestedHudlessRedraw(), "return display-curve feedback without replacing the layer");
+  Check(requests.Hudless(session, 0) == 27 && !requests.Hudless(session, 1)
+            && !session.RequestedMotion() && session.RequestedDepth() == bridge::DepthDemand::NONE,
+        "an independent H request uses only the selected color slot");
+  session.PublishHudless(0, 0);
+  Check(!requests.Hudless(session, 0) && !requests.NothingOver(session, 0),
+        "a missing layer does not repeat the previous surface or prove a clean picture");
+  session.PublishHudless(0, 0, true);
+  Check(requests.NothingOver(session, 0) && !requests.NothingOver(session, 1) && !requests.Hudless(session, 0),
+        "an observed clean frame reuses only the selected colour without opening a stale layer");
+  session.PublishHudless(0, 27);
+  auto pending = box.frame;
+  pending.sequence = turn;
+  box.Publish(Owner::POSTED);
+  InterlockedExchange64(&session.source_sequence, static_cast<LONG64>(turn));
+  Check(requests.Withdraw(session) && !session.RequestedScene() && !session.RequestedHudlessRedraw(),
+        "withdraw the layer and its display-curve feedback together");
+  InterlockedExchange64(&session.source_sequence, static_cast<LONG64>(turn + 1));
+  Check(!requests.Withdraw(session), "an idle poll cannot retire another frame");
+  session.discover_requested = TRUE | bridge::Session::HUDLESS;
+  Check(box.Claim(Owner::POSTED, Owner::RECEIVER), "late fence still supplies its color");
+  Check(!requests.Hudless(session, 0), "a layer queued before OFF cannot enter a restarted request");
+  session.PublishHudless(0, 0, true);
+  Check(!requests.NothingOver(session, 0), "a quiet frame queued before OFF cannot enter a restarted request");
+  auto selected = box.frame;
+  requests.Filter(selected);
+  requests.Filter(pending);
+  Check(!selected.depth.texture && !selected.depth.camera && !selected.scene.motion && !selected.scene.jitter_known
+            && !selected.scene.camera_known && !selected.candidate.texture && !selected.motion_family
+            && !pending.depth.texture && !pending.scene.motion && !pending.candidate.texture,
+        "posted and in-flight guides cannot enter a new request");
+  Check(selected.sequence == turn - 1 && selected.ready_value == 7 && selected.source_qpc == 100
+            && selected.input_qpc == 99 && selected.input_ping == 42 && selected.submitted_qpc == 101
+            && selected.hdr.kind == bridge::HdrMetadataKind::CLEAR && box.frame.depth.texture == 10,
+        "filter preserves the color envelope and original mailbox");
+  auto fresh = box.frame;
+  fresh.sequence = turn + 1;
+  requests.Filter(fresh);
+  Check(fresh.depth.texture && fresh.scene.motion && fresh.candidate.texture, "accept the first fresh source sequence");
+  fresh.sequence = 1;
+  bridge::SceneRequestWindow{}.Filter(fresh);
+  Check(fresh.depth.texture && fresh.depth.camera, "a new session can restart at the first sequence");
+  box.Publish(Owner::FREE);
+}
+
 void CheckMailbox() {
   bridge::Session session;
+  session.route.depth_enabled = 1;
+  session.depth_requested = static_cast<LONG>(bridge::DepthDemand::FLOAT32);
+  session.motion_requested = 1;
+  session.camera_requested = 1;
+  auto screen = bridge::ScreenRequest::For(3840, 2160, 6667, true);
+  session.screen_request = screen.Pack();
+  session.discover_requested = TRUE | bridge::Session::SCREEN | bridge::Session::MOVE_VIEWPORT;
+  const auto request = session.RequestedScreen();
+  Check(request.width == 3840 && request.height == 2160 && request.Ratio() == 6667
+            && request.Automatic() && !request.Delivered() && session.RequestedRaster(), "independent SR request");
+  screen.selection |= bridge::ScreenRequest::DELIVERED;
+  session.screen_request = screen.Pack();
+  Check(session.RequestedScreen().Delivered(), "Carrier SR accepted");
+  for (const LONG discover : {0L, 1L, 0L, 1L}) {
+    session.discover_requested = discover;
+    Check(!session.RequestedScreen().Ratio(), "withdrawn and earlier peers ignore stale size");
+    Check(session.RequestedDepth() == (discover ? bridge::DepthDemand::FLOAT32 : bridge::DepthDemand::NONE)
+              && session.RequestedMotion() == (discover != 0) && session.RequestedCamera() == (discover != 0),
+          "discovery controls every request even with legacy depth capability and pending field bits");
+  }
+  session.depth_requested = 0;
+  session.camera_requested = 0;
+  Check(session.RequestedMotion() && !session.RequestedCamera() && session.RequestedDepth() == bridge::DepthDemand::NONE,
+        "motion can be requested independently");
   auto& box = session.slots.back();
   Check(box.Claim(Owner::FREE, Owner::SOURCE), "first lease");
   box.frame = {.sequence = 0x100000000, .ready_value = 0x200000000};
@@ -518,6 +689,7 @@ int main() {
   CheckCarrierEnvironment();
   CheckRoute();
   CheckMailbox();
+  CheckSceneRestart();
   CheckDisconnected();
   CheckIdentity();
   nr::test::cross_api::Receipt("cross-api-bridge");

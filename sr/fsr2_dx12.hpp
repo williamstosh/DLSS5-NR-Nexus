@@ -17,6 +17,7 @@
 #include "frame_dx12.hpp"
 #include "fsr2_abi.hpp"
 #include "module_hooks.hpp"
+#include "original_dx12.hpp"
 
 namespace renodx::addons::dlss5::sr::fsr2::dx12 {
 
@@ -58,8 +59,34 @@ inline uintptr_t Lookup(const abi::Creation& request, uint64_t* generation = nul
   return device == nullptr ? 0 : reinterpret_cast<uintptr_t>(utils::directx::NativeIdentity(device));
 }
 
+inline bool MapOriginalFrame(const abi::Request& request, abi::Extent render,
+                             uintptr_t identity, FrameDx12* frame) noexcept {
+  std::memcpy(&frame->command_list, request.bytes, sizeof(void*));
+  Microsoft::WRL::ComPtr<IUnknown> device;
+  if (!frame->command_list || FAILED(frame->command_list->GetDevice(IID_PPV_ARGS(&device)))
+      || reinterpret_cast<uintptr_t>(utils::directx::NativeIdentity(device.Get())) != identity) return false;
+
+  const auto bind = [&](size_t index, abi::Extent size, bool guide) -> ResourceDx12 {
+    const auto image = request.Read(index);
+    uint32_t state = 0;
+    if (!image.resource || image.type != 2 || image.width < size.width || image.height < size.height
+        || image.depth != 1 || !image.mips || !game_inputs::Fsr2State(image.state, state)
+        || (guide && (!provider_activity::OriginalGuideCopyState12(static_cast<D3D12_RESOURCE_STATES>(state))
+                      || (image.mapping != 0 && image.mapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)))) return {};
+    return {static_cast<ID3D12Resource*>(image.resource), static_cast<D3D12_RESOURCE_STATES>(state)};
+  };
+  const abi::Extent display{frame->output_width, frame->output_height};
+  frame->output = bind(6, display, false);
+  if (!frame->output.resource) return false;
+  frame->color.resource = static_cast<ID3D12Resource*>(request.Read(0).resource);
+  frame->motion = bind(2, frame->motion_low_res ? render : display, true);
+  frame->depth = bind(1, render, true);
+  provider_activity::FilterOriginalMotion12(*frame);
+  return true;
+}
+
 inline bool MapFrame(const abi::Request& request, const abi::Parameters& values,
-                     uintptr_t identity, FrameDx12* frame) noexcept {
+                     uintptr_t identity, FrameDx12* frame, bool output_only = false) noexcept {
   // Standalone FSR2 leaves its inputs in compute-read and its output in
   // UAV. Accept the matching DX12 contract so restoring the caller's
   // states in the common SR runtime also gives the expected final states.
@@ -77,16 +104,16 @@ inline bool MapFrame(const abi::Request& request, const abi::Parameters& values,
   };
   const abi::Extent display{frame->output_width, frame->output_height};
   std::memcpy(&frame->command_list, request.bytes, sizeof(void*));
-  if (frame->command_list == nullptr || !bind(0, values.render, &frame->color)
-      || !bind(1, values.render, &frame->depth) || !bind(2, frame->motion_low_res ? values.render : display, &frame->motion)
-      || !bind(6, display, &frame->output)
-      || (!frame->auto_exposure && request.Read(3).resource != nullptr && !bind(3, {1, 1}, &frame->exposure))) {
-    return false;
+  if (!frame->command_list || !bind(6, display, &frame->output)) return false;
+  if (!output_only) {
+    if (!bind(0, values.render, &frame->color) || !bind(1, values.render, &frame->depth)
+        || !bind(2, frame->motion_low_res ? values.render : display, &frame->motion)
+        || (!frame->auto_exposure && request.Read(3).resource && !bind(3, {1, 1}, &frame->exposure))) return false;
+    bind(4, values.render, &frame->bias);
   }
   Microsoft::WRL::ComPtr<IUnknown> device;
   if (FAILED(frame->command_list->GetDevice(IID_PPV_ARGS(&device)))
       || reinterpret_cast<uintptr_t>(utils::directx::NativeIdentity(device.Get())) != identity) return false;
-  bind(4, values.render, &frame->bias);
   return true;
 }
 

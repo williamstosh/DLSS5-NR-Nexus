@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "sr/provider_resolution.hpp"
 #include "sr/xess_dx12.hpp"
 #include "sr/xess_vk.hpp"
 
@@ -107,8 +108,14 @@ __declspec(dllexport) int32_t xessGetExposureMultiplier(Handle*, float* scale) {
   *scale = 0.25f;
   return 0;
 }
-__declspec(dllexport) int32_t xessGetOptimalInputResolution(Handle*, const VkExtent2D*, uint32_t,
-                                                          VkExtent2D* nominal, VkExtent2D* minimum, VkExtent2D* maximum) {
+__declspec(dllexport) __declspec(noinline) int32_t xessGetInputResolution(
+    Handle* handle, const VkExtent2D* output, uint32_t mode, VkExtent2D* input) {
+  if (!handle || !output || mode != 103 || !input) return -1;
+  *input = {1129, 635};
+  return 0;
+}
+__declspec(dllexport) __declspec(noinline) int32_t xessGetOptimalInputResolution(
+    Handle*, const VkExtent2D*, uint32_t, VkExtent2D* nominal, VkExtent2D* minimum, VkExtent2D* maximum) {
   *nominal = {1129, 635};
   *minimum = {960, 540};
   *maximum = {1280, 720};
@@ -131,6 +138,12 @@ __declspec(dllexport) __declspec(noinline) int32_t xessD3D12Execute(Handle* hand
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "XeSS Vulkan failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
 
 int main() {
+  static sr::FrameVk upstream;
+  static int observations = 0;
+  sr::provider_activity::fallback<sr::FrameVk> = [](const sr::FrameVk& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   const auto module = GetModuleHandleW(nullptr);
   const auto create = reinterpret_cast<decltype(&xessVKCreateContext)>(GetProcAddress(module, "xessVKCreateContext"));
   const auto init = reinterpret_cast<decltype(&xessVKInit)>(GetProcAddress(module, "xessVKInit"));
@@ -167,12 +180,64 @@ int main() {
   enabled = true;
   CHECK(execute(&game, commands, &input) == 2 && untouched && native == 1);
   next = &game;
+  const auto get_input = reinterpret_cast<decltype(&xessGetInputResolution)>(
+      GetProcAddress(module, "xessGetInputResolution"));
+  CHECK(get_input && sr::provider_resolution::Install(module, sr::provider_resolution::Kind::XESS, Enabled));
   CHECK(create(instance, physical, device, &handle) == 0 && handle == &game);
+  const auto owner = [&] { return sr::sizing::Begin(sr::Source::XESS, handle, module); };
+  const auto ticket = owner();
+  CHECK(ticket);
+  sr::enabled = true;
+  sr::unified_ratio = true;
+  sr::global_ratio = 5000;
+  VkExtent2D size{};
+  CHECK(get_input(handle, &config.output, config.quality, &size) == 0);
+  CHECK(size.width == input.render.width && size.height == input.render.height);
   CHECK(execute(handle, commands, &input) == 2 && native == 2);
+  CHECK(observations == 0);
   enabled = false;
+  static game_inputs::CallVk original{};
+  static sr::FrameVk fields;
+  static int before_native = 0;
+  const sr::provider_activity::OriginalVk reader{
+      []() noexcept { return true; },
+      [](const sr::FrameVk& frame, const game_inputs::CallVk& call) noexcept {
+        fields = frame;
+        before_native = native;
+        original = call;
+        return sr::provider_activity::FinishVk{};  // no acquired slot, keep the output-only observer
+      }};
+  sr::provider_activity::original_vk = &reader;
+  const auto saved = input;
+  input.velocity_base = input.depth_base = {};
   CHECK(init(handle, &config) == 0 && execute(handle, commands, &input) == 2 && native == 3);
+  CHECK(before_native == 2 && original.command == commands && original.jitteredMotion && original.inverted
+        && original.motionScaleX == 600.f && original.motionScaleY == 540.f
+        && original.jitterX == .125f && original.jitterY == .25f);
+  game_inputs::abi::xess::VkExecuteParams external_descriptors{};
+  static_assert(sizeof(external_descriptors) == sizeof(input));
+  std::memcpy(&external_descriptors, &input, sizeof(input));
+  game_inputs::CallVk unjittered;
+  CHECK(!game_inputs::ReadXessVk(external_descriptors, {true, 1u << 5, 1920, 1080}, unjittered)
+        && !unjittered.jitteredMotion);
+  input = saved;
   enabled = true;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 1 && native == 3 && received.reset);
+  CHECK(before_native == 2);
+  const auto queried = [&](sr::GameMode mode, bool applied) {
+    if (mode >= sr::GameMode::COUNT) return false;
+    std::lock_guard lock(sr::sizing::state.mutex);
+    for (const auto& entry : sr::sizing::state.entries) {
+      if (entry.id != ticket || !entry.Live() || entry.api != sr::Api::VULKAN) continue;
+      const auto index = static_cast<size_t>(mode);
+      const auto& query = entry.modes[index];
+      return ((entry.application_queries & (1u << index)) != 0) == applied
+          && query.original == sr::RenderExtent{1129, 635}
+          && query.returned == (applied ? sr::RenderExtent{960, 540} : query.original);
+    }
+    return false;
+  };
+  CHECK(received.size_owner == ticket && queried(received.game_mode, true));
   CHECK(received.source == sr::Source::XESS && received.context == reinterpret_cast<uintptr_t>(&game)
         && received.command_buffer == commands && received.instance == instance && received.physical_device == physical
         && received.device == device && received.render_width == 960 && received.render_height == 540
@@ -197,15 +262,29 @@ int main() {
   CHECK(execute(handle, commands, &input) == 0 && replaced == 2 && !received.reset);
   input.output_base.x = -1;
   CHECK(execute(handle, commands, &input) == 2 && native == 4 && last_reset && !input.reset && !untouched && retired_count == 1);
+  CHECK(observations == 1 && upstream.source == sr::Source::XESS && upstream.command_buffer == commands
+        && upstream.jitter_declared && upstream.jitter_x == .125f && upstream.jitter_y == .25f
+        && upstream.device == device && upstream.context == reinterpret_cast<uintptr_t>(&game)
+        && upstream.output_width == 1920 && upstream.output_height == 1080
+        && matches(upstream.output, input.output, {9, 10}, VK_IMAGE_LAYOUT_GENERAL));
   input.output_base.x = 9;
   input.depth.range.layerCount = 0;
   CHECK(execute(handle, commands, &input) == 2 && native == 5 && untouched && !last_reset);
+  CHECK(!upstream.reset && upstream.jitter_declared);
+  CHECK(before_native == 4 && !fields.depth.image && fields.motion.image == input.velocity.image
+        && fields.motion.x == 3 && fields.motion.y == 4 && fields.output.x == 9 && fields.output.y == 10);
   input.depth.range.layerCount = 1;
   input.mask_base.y = 37;
-  CHECK(execute(handle, commands, &input) == 2 && native == 6);
-  input.mask_base.y = 8;
   game.scale_result = -1;
+  CHECK(execute(handle, commands, &input) == 2 && native == 6);
+  CHECK(before_native == 5 && fields.depth.image == input.depth.image && fields.depth.x == 5 && fields.depth.y == 6
+        && !std::isfinite(original.jitterX) && original.motionScaleX == 600.f && original.motionScaleY == 540.f);
+  input.mask_base.y = 8;
+  input.render = {1921, 540};
   CHECK(execute(handle, commands, &input) == 2 && native == 7);
+  CHECK(observations == 4 && !upstream.render_width && !upstream.render_height
+        && upstream.jitter_declared && !std::isfinite(upstream.jitter_x));
+  input.render = {960, 540};
   game.scale_result = 0;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 3 && received.reset);
   config.quality = 105;
@@ -213,31 +292,42 @@ int main() {
   game.init_result = -5;
   CHECK(init(handle, &config) == -5 && execute(handle, commands, &input) == 0 && replaced == 4 && !received.reset);
   CHECK(received.game_mode == sr::GameMode::QUALITY);
+  CHECK(owner() == ticket && queried(received.game_mode, true));
   game.init_result = 0;
   CHECK(init(handle, &config) == 0 && retired_count == 2);
   const auto depth = input.depth;
   input.depth = {};
   CHECK(execute(handle, commands, &input) == 2 && native == 8);
+  CHECK(before_native == 7 && !original.depth.image && original.motion.image && original.displayMotion
+        && original.motionScaleX == 1200.f && original.motionScaleY == 1080.f);
+  sr::provider_activity::original_vk = nullptr;
+  CHECK(observations == 5 && matches(upstream.output, input.output, input.output_base, VK_IMAGE_LAYOUT_GENERAL)
+        && upstream.render_width == 960 && upstream.render_height == 540);
   input.depth = depth;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 5 && received.reset);
   CHECK(received.game_mode == sr::GameMode::ULTRA_QUALITY_PLUS && received.render_width == 960);
+  CHECK(received.size_owner == ticket && queried(received.game_mode, false));
   CHECK(!received.motion_low_res && !received.hdr && !received.bias.image && received.mv_scale_x == 1200.f
         && received.mv_scale_y == 1080.f && matches(received.exposure, input.exposure, {}, READ)
         && received.exposure_scale == 0.25f);
   outcome = sr::DispatchResult::FAILED;
   CHECK(execute(handle, commands, &input) == -1000 && failed_count == 1 && native == 8);
+  CHECK(observations == 5);
   outcome = sr::DispatchResult::BYPASS;
   CHECK(execute(handle, commands, &input) == 2 && native == 9 && last_reset && !untouched);
   CHECK(execute(handle, commands, &input) == 2 && native == 10 && !last_reset && untouched && retired_count == 2);
+  CHECK(observations == 7);
+  sr::provider_activity::fallback<sr::FrameVk> = nullptr;
   game.destroy_result = -2;
-  CHECK(destroy(handle) == -2 && retired_count == 2);
+  CHECK(destroy(handle) == -2 && retired_count == 2 && owner() == ticket);
   game.destroy_result = 0;
-  CHECK(destroy(handle) == 0 && retired_count == 3 && destroyed == 2);
+  CHECK(destroy(handle) == 0 && retired_count == 3 && destroyed == 2 && !owner());
 
   // Attach the DX12 adapter to the same DLL, reuse a Vulkan address, then
   // detach DX12. Each Destroy must reach the SDK once and only its owner.
   CHECK(sr::xess::Install(module, EvaluateDx12, RetireDx12, Enabled));
   CHECK(create(instance, physical, device, &handle) == 0);
+  CHECK(owner() && owner() != ticket);
   config.quality = UINT32_MAX;
   config.flags = 256 | 4;
   outcome = sr::DispatchResult::SUCCESS;
@@ -253,6 +343,7 @@ int main() {
   sr::xess::Uninstall();
   adapter::Sweep();
   CHECK(destroy(handle) == 0 && destroyed == 4 && retired_count == 4 && dx12_retired == 1);
+  sr::provider_resolution::Uninstall();
   adapter::Uninstall();
   std::printf("SR XeSS Vulkan PASS replaced=%d fallback=%d failed=%d retired=%d dx12=%d\n",
               replaced, native, failed_count, retired_count, dx12_retired);

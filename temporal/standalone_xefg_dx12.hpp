@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "../hdr/pass.hpp"
 #include "../temporal_depth_policy.hpp"
 #include "../temporal_fg_api.hpp"
 #include "../temporal_xefg_pacing_api.hpp"
@@ -39,8 +40,10 @@
 #include "standalone_xefg_compatibility.hpp"
 #include "standalone_xefg_direct.hpp"
 #include "standalone_xefg_guides.hpp"
+#include "../ui/layer_view_capture_dx.hpp"
 #include "standalone_xefg_dynamic.hpp"
 #include "standalone_xefg_output.hpp"
+#include "../ui/layer_view_final_dx12.hpp"
 #include "xefg_streamline_output.hpp"
 #include "standalone_xefg_output_factory.hpp"
 #include "xefg_tensor_adapter.hpp"
@@ -400,6 +403,8 @@ struct Resource {
   xefg_swapchain_2d_t extent{};
   ID3D12Fence* producer_fence = nullptr;
   uint64_t producer_value = 0;
+  // The completed B pass supplies its exact transform for the matching clean image.
+  std::optional<hdr::PassSettings> color_transform;
 };
 
 inline xefg_swapchain_2d_t Extent(const Resource& resource) {
@@ -751,6 +756,7 @@ struct GuideSlot {
   ComPtr<ID3D12GraphicsCommandList> commands;
   std::vector<ComPtr<ID3D12Resource>> inputs;
   ComPtr<ID3D12Resource> calibrated_depth;
+  ComPtr<ID3D12Resource> converted_hudless;
   camera::D3D12DeviceDepth::Slot depth_descriptors;
   camera::D3D12DeviceDepth::Slot motion_descriptors;
   GuideInputMotion input_motion;
@@ -766,6 +772,7 @@ struct Slot : GuideSlot {
   uint64_t ingress_value = 0;
   std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> producer_fences;
   std::shared_ptr<const EarlyGuides> early_guides;
+  std::shared_ptr<std::atomic_uint64_t> layer_view_signal;
 #if defined(NR_NEXUS_DEV_CONTROL)
   xefg_stage_timing::Sample timing;
   xefg_stage_timing::GuideSample guide_sample;
@@ -798,6 +805,39 @@ inline void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* reso
   barrier.Transition = {.pResource = resource, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         .StateBefore = before, .StateAfter = after};
   commands->ResourceBarrier(1, &barrier);
+}
+
+// The input owner and the GUI still use the original color domain. Re-encode
+// only H, then let the provider recover the overlay from complete B and H.
+// Applying a nonlinear transfer directly to premultiplied UI would also
+// transform its coverage. Both presenters retire this slot before reuse.
+inline bool RecordHudlessColor(ID3D12Device* device, ID3D12CommandQueue* queue,
+                               hdr::PassDx12* pass, GuideSlot* slot, UINT index, Frame* frame,
+                               ID3D12GraphicsCommandList* commands = nullptr) noexcept {
+  auto& image = frame->hudless;
+  if (!image.texture || !image.color_transform) return true;
+  const auto& settings = *image.color_transform;
+  const auto source = image.texture->GetDesc();
+  const auto base = frame->base.texture->GetDesc();
+  if (frame->ui.texture || source.Width != base.Width || source.Height != base.Height || source.Width > UINT32_MAX
+      || settings.mode == 3 || settings.mode == 4 || settings.mode > 7) return false;
+  auto& converted = slot->converted_hudless;
+  const auto existing = (converted ? converted->GetDesc() : D3D12_RESOURCE_DESC{});
+  if (existing.Width != base.Width || existing.Height != base.Height || existing.Format != base.Format) {
+    converted.Reset();
+    if (FAILED(AllocateVideoColor(device, {static_cast<UINT>(base.Width), base.Height}, base.Format,
+                                  &converted, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))) return false;
+  }
+  if (!commands) commands = slot->commands.Get();
+  Transition(commands, image.texture, image.state, D3D12_RESOURCE_STATE_COMMON);
+  const auto result = pass->Record({.queue = queue, .commands = commands, .input = image.texture,
+                                    .output = converted.Get(), .slot = index}, settings);
+  Transition(commands, image.texture, D3D12_RESOURCE_STATE_COMMON, image.state);
+  if (FAILED(result)) return false;
+  image.texture = converted.Get();
+  image.state = D3D12_RESOURCE_STATE_COMMON;
+  image.color_transform.reset();
+  return true;
 }
 
 // Both Intel and DLSS-G consume device-space depth paired with the same
@@ -1071,6 +1111,7 @@ class Window {
               queue_.Get(), physical_output_, false, 1, nullptr, false, this);
         }
       }
+      if (relay_timing_) relay_timing_->diagnostic_factory = &ui::layer_view::FinalOutputDx12::Create;
       output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
           info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
           (relay_timing_ != nullptr ? &standalone_xefg_output::SwapChain::Wrap : nullptr),
@@ -1097,6 +1138,7 @@ class Window {
             (software_receiver ? application : queue_.Get()), physical_output_,
             true, max_paced_interpolations_, info.bridge_copy_order,
             info.pace_output || software_receiver, nullptr, software_receiver, false, info.device_identity);
+        output_timing_->diagnostic_factory = &ui::layer_view::FinalOutputDx12::Create;
         if (output_timing_->Available()) {
           auto wrap = &standalone_xefg_output::SwapChain::Wrap;
           if (info.managed_dx11_bridge && software_receiver) {
@@ -1195,12 +1237,12 @@ class Window {
       if (FAILED(physical_output_->Chain()->SetColorSpace1(info.color_space))) {
         return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
       }
-      physical_output_->color_space.store(info.color_space, std::memory_order_release);
+      physical_output_->PublishColorSpace(info.color_space);
     }
     if (FAILED(swapchain_->CheckColorSpaceSupport(info.color_space, &color_support))
         || (color_support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0
         || FAILED(swapchain_->SetColorSpace1(info.color_space))) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
-    if (info.sdk_native) physical_output_->color_space.store(info.color_space, std::memory_order_release);
+    if (info.sdk_native) physical_output_->PublishColorSpace(info.color_space);
     if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     }
@@ -1604,7 +1646,7 @@ class Window {
     slot.early_guides = frame.early_guides;
     if (ingress_queue_ != nullptr) {
 #if defined(NR_NEXUS_DEV_CONTROL)
-      const auto result = SnapshotInputs(slot, &frame, interpolation_eligible, trace_ingress ? &ingress_snapshot : nullptr);
+      const auto result = SnapshotInputs(index, &frame, interpolation_eligible, trace_ingress ? &ingress_snapshot : nullptr);
       if (trace_ingress) {
         TraceLoggingWrite(
             xefg_stage_timing::Provider(), "StandaloneXeFGIngressPrepare", TraceLoggingLevel(5),
@@ -1629,11 +1671,14 @@ class Window {
             TraceLoggingUInt32(source_frame.hudless.texture ? source_frame.hudless.texture->GetDesc().Format : 0, "HudlessFormat"),
             TraceLoggingUInt32(source_frame.ui.texture ? source_frame.ui.texture->GetDesc().Format : 0, "UiFormat"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.hudless.texture), "HudlessSource"),
+            TraceLoggingUInt64(SUCCEEDED(result) ? reinterpret_cast<uintptr_t>(frame.hudless.texture) : 0, "HudlessSnapshot"),
+            TraceLoggingBool(SUCCEEDED(result) && frame.hudless.texture
+                && frame.hudless.texture == slot.converted_hudless.Get(), "HudlessConverted"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.ui.texture), "UiSource"),
             TraceLoggingInt32(result, "Result"));
       }
 #else
-      const auto result = SnapshotInputs(slot, &frame, interpolation_eligible);
+      const auto result = SnapshotInputs(index, &frame, interpolation_eligible);
 #endif
       if (FAILED(result)) {
         return finish(result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
@@ -1722,7 +1767,8 @@ class Window {
       if (resource.texture == nullptr) return true;
       const auto extent = Extent(resource);
       return SameDevice(resource.texture) && extent.x == base_extent.x && extent.y == base_extent.y
-          && resource.texture->GetDesc().Format == source_desc.Format;
+          && ((&resource == &frame.hudless && resource.color_transform)
+              || resource.texture->GetDesc().Format == source_desc.Format);
     };
     FrameHistory history{.epoch = frame.source_epoch, .sequence = frame.source_sequence, .nr_edited = frame.nr_edited,
                          .camera_domain = frame.camera_domain, .shared_depth_policy = frame.shared_depth_policy};
@@ -1750,6 +1796,10 @@ class Window {
         prepared.Record(XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
         interpolate = false;
       }
+    }
+    if (interpolate && frame.hudless.texture && frame.hudless.color_transform) {
+      slot.inputs.emplace_back(frame.hudless.texture);
+      interpolate = RecordHudlessColor(device_.Get(), queue_.Get(), &hudless_pass_, &slot, index, &frame);
     }
     Resource sdk_depth = frame.depth;
     Resource sdk_motion = frame.motion;
@@ -1799,11 +1849,13 @@ class Window {
 #if defined(NR_NEXUS_DEV_CONTROL)
       // Ingress may replace the motion and depth textures and consume their
       // waits. Preserve the source identities for joining GuideAccepted.
-      const bool fixed_view = frame.estimate_reference_sequence == 0 && !frame.shared_depth_policy
-          && frame.camera_domain != CameraDomain::ESTIMATED_GUIDES
-          && !frame.base.offset.x && !frame.base.offset.y && base_extent.x == 3840 && base_extent.y == 2160
+      const bool sparse_view = xefg_stage_timing::SparseGuideSamplesEnabled();
+      const bool fixed_view = (sparse_view || (base_extent.x == 3840 && base_extent.y == 2160
+          && frame.estimate_reference_sequence == 0 && !frame.shared_depth_policy
+          && frame.camera_domain != CameraDomain::ESTIMATED_GUIDES && xefg_stage_timing::FixedGuideSamplesEnabled()))
+          && !frame.base.offset.x && !frame.base.offset.y
           && motion_extent.x == base_extent.x && motion_extent.y == base_extent.y
-          && !frame.motion.offset.x && !frame.motion.offset.y && xefg_stage_timing::FixedGuideSamplesEnabled();
+          && !frame.motion.offset.x && !frame.motion.offset.y;
       if ((frame.estimate_reference_sequence != 0 || fixed_view)
           && sdk_motion.offset.x == sdk_depth.offset.x && sdk_motion.offset.y == sdk_depth.offset.y) {
         const auto& producer = fixed_view ? source_frame : frame;
@@ -1814,10 +1866,20 @@ class Window {
              .present_id = frame.present_id,
              .depth_policy = (frame.shared_depth_policy ? static_cast<uint32_t>(*frame.shared_depth_policy) : UINT32_MAX),
              .fixed_view = fixed_view, .input_motion = reinterpret_cast<uintptr_t>(source_frame.motion.texture),
-             .input_depth = reinterpret_cast<uintptr_t>(source_frame.depth.texture)},
+             .input_depth = reinterpret_cast<uintptr_t>(source_frame.depth.texture), .sparse_view = sparse_view && fixed_view},
             sdk_motion.offset.x, sdk_motion.offset.y, motion_extent.x, motion_extent.y,
             {{{frame.motion.texture, frame.motion.state}, {sdk_motion.texture, sdk_motion.state},
               {sdk_depth.texture, sdk_depth.state}}});
+      }
+      // The SDK reads the proxy buffer, not the ingress base. A HUD-less
+      // tag rules out split_guides, so record_base has already run here.
+      if (!sample_this_list && frame.hudless.texture && frame.hudless.offset.x == frame.base.offset.x
+          && frame.hudless.offset.y == frame.base.offset.y) {
+        sample_this_list = slot.guide_sample.RecordLayers(device_.Get(), slot.commands.Get(),
+            {.context = reinterpret_cast<uintptr_t>(context_), .epoch = frame.source_epoch,
+             .sequence = frame.source_sequence, .color_version = frame.color_version, .present_id = frame.present_id},
+            frame.base.offset.x, frame.base.offset.y, base_extent.x, base_extent.y,
+            {{{target.Get(), D3D12_RESOURCE_STATE_PRESENT}, {frame.hudless.texture, frame.hudless.state}}});
       }
       if (timing_this_list) slot.timing.Mark(slot.commands.Get(), 2);
 #endif
@@ -1874,6 +1936,71 @@ class Window {
         }
       }
       prepared.resources_tagged = result >= 0;
+      namespace lv = renodx::addons::dlss5::ui::layer_view;
+      if (prepared.resources_tagged && lv::ObserveWanted(lv::Reader::FG)) {
+        try {
+          // sdk_motion/sdk_depth are the exact final tags, possibly
+          // rebased/dilated after the shared delivery. Do not substitute
+          // the upstream original textures for this consumer's read.
+          const auto plane = [](const Resource& resource) {
+            const auto size = Extent(resource);
+            return lv::PlaneDetails{reinterpret_cast<uintptr_t>(resource.texture),
+                resource.texture ? static_cast<uint32_t>(resource.texture->GetDesc().Format) : 0u,
+                {.x = resource.offset.x, .y = resource.offset.y, .width = size.x, .height = size.y}};
+          };
+          const auto md = plane(sdk_motion);
+          auto dd = plane(sdk_depth);
+          if (frame.shared_depth_policy == DepthPolicy::FIXED_PLANE) dd.origin = lv::Origin::PLANE;
+          const auto& color = frame.hudless.texture ? frame.hudless : frame.base;
+          const auto cv = plane(color);
+          lv::Details details{.api = lv::Api::DX12, .consumer = lv::Reader::FG,
+              .device = reinterpret_cast<uintptr_t>(device_.Get()), .context = reinterpret_cast<uintptr_t>(context_),
+              .color = reinterpret_cast<uintptr_t>(color.texture), .epoch = frame.source_epoch,
+              .sequence = frame.source_sequence, .motion = md, .depth = dd,
+              .motion_scale_x = constants.motionVectorScaleX, .motion_scale_y = constants.motionVectorScaleY,
+              .jitter_x = constants.jitterOffsetX, .jitter_y = constants.jitterOffsetY, .jitter_known = true,
+              .reset = prepared.reset_history, .depth_direction_known = true, .depth_near_one = inverted_depth_,
+              .camera_known = frame.camera_valid,
+              .render_width = motion_extent.x, .render_height = motion_extent.y,
+              .output_width = base_extent.x, .output_height = base_extent.y};
+          if (frame.camera_valid) std::copy(std::begin(constants.projectionMatrix), std::end(constants.projectionMatrix), details.camera.begin());
+          lv::StampDetails(details);
+          lv::PublishDetails(details);
+          if (lv::Wanted(lv::Reader::FG)) {
+            lv::Inputs view{.depth = dd.region, .motion = md.region, .current = cv.region,
+                .motion_to_uv_x = constants.motionVectorScaleX / motion_extent.x,
+                .motion_to_uv_y = constants.motionVectorScaleY / motion_extent.y,
+                .depth_direction_known = true, .depth_near_one = inverted_depth_};
+            if (physical_output_) {
+              const auto color_space = physical_output_->color_space.load(std::memory_order_acquire);
+              if (color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) view.picture_encoding = lv::Encoding::HDR10;
+              else if (color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) view.picture_encoding = lv::Encoding::SCRGB;
+            }
+            lv::NativeBindingsDx12 actual{
+                .depth = {sdk_depth.texture, lv::FloatView(sdk_depth.texture->GetDesc().Format, true)},
+                .motion = {sdk_motion.texture, lv::FloatView(sdk_motion.texture->GetDesc().Format)},
+                .current = {color.texture, color.texture ? lv::FloatView(color.texture->GetDesc().Format) : DXGI_FORMAT_UNKNOWN}};
+            // Reuse this slot's existing submitted fence value. A failed
+            // Signal cannot publish a ready preview or change interpolation.
+            const auto token = std::make_shared<std::atomic_uint64_t>(0);
+            slot.layer_view_signal = token;
+            const auto fence = fence_;
+            lv::Ready ready = [token, fence](uintptr_t) {
+              const auto value = token->load(std::memory_order_acquire);
+              const auto done = fence->GetCompletedValue();
+              return value && done != UINT64_MAX && done >= value;
+            };
+            lv::Retired retired = [token, fence] {
+              const auto value = token->load(std::memory_order_acquire);
+              return value && fence->GetCompletedValue() >= value;
+            };
+            layer_view_.Record(slot.commands.Get(), details, view, actual,
+                {sdk_depth.state, sdk_motion.state, color.state}, std::move(ready), std::move(retired), true);
+          }
+        } catch (...) {
+          // Keep original tagging, enablement and delivery unchanged.
+        }
+      }
     }
     prepared.interpolation_enabled = interpolate && result >= 0;
     const auto observe = [&](ID3D12GraphicsCommandList* commands) {
@@ -1981,6 +2108,15 @@ class Window {
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.depth.texture), "InputDepth"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_motion.texture), "TaggedMotion"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_depth.texture), "TaggedDepth"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.hudless.texture), "InputHudless"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.hudless.texture), "TaggedHudless"),
+          TraceLoggingUInt32(target_desc.Format, "BaseFormat"),
+          TraceLoggingUInt32(frame.hudless.texture ? frame.hudless.texture->GetDesc().Format : DXGI_FORMAT_UNKNOWN, "HudlessFormat"),
+          TraceLoggingUInt32(frame.ui.texture ? frame.ui.texture->GetDesc().Format : DXGI_FORMAT_UNKNOWN, "UiFormat"),
+          TraceLoggingUInt32(physical_output_ ? static_cast<uint32_t>(physical_output_->color_space.load(std::memory_order_acquire))
+                                             : UINT32_MAX, "OutputColorSpace"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.ui.texture), "InputUi"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.ui.texture), "TaggedUi"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.guides_fence), "GuideFence"),
           TraceLoggingUInt64(source_frame.guides_value, "GuideFenceValue"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence_.Get()), "Fence"),
@@ -2402,6 +2538,8 @@ class Window {
       return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     }
     slots_.clear();
+    hudless_pass_.RetireBuffers();
+    ingress_hudless_pass_.RetireBuffers();
     resizing_ = true;
     resize_color_requested_ = false;
     if (failure != nullptr) *failure = S_OK;
@@ -2454,7 +2592,7 @@ class Window {
     if (!base_ready) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     generation_available_ = result >= 0;
     if (resizing_ && UsesNativeOutput()) {
-      physical_output_->color_space.store(color_space, std::memory_order_release);
+      physical_output_->PublishColorSpace(color_space);
       output_retiring_ = !generation_available_ || !BindNativeController(native_window_);
       generation_available_ = !output_retiring_;
     }
@@ -2517,6 +2655,8 @@ class Window {
     // InitializeWindow can retry on this same Window after a direct-output
     // refusal. The depth/dilation pipeline belongs to the retired device.
     depth_rebase_ = {};
+    hudless_pass_ = {};
+    ingress_hudless_pass_ = {};
     depth_rebase_available_ = false;
     swapchain_.Reset();
     bool destroy_deferred = false;
@@ -2631,11 +2771,12 @@ class Window {
 
   // Snapshot on the application's queue. The old FG queue owns only these
   // copies, so its retirement cannot extend the application's color/guide reads.
-  HRESULT SnapshotInputs(Slot& slot, Frame* frame, bool interpolation_eligible
+  HRESULT SnapshotInputs(UINT slot_index, Frame* frame, bool interpolation_eligible
 #if defined(NR_NEXUS_DEV_CONTROL)
                          , IngressSnapshotTiming* timing
 #endif
   ) noexcept {
+    auto& slot = slots_[slot_index];
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (timing != nullptr) {
       timing->begin_qpc = xefg_stage_timing::Qpc();
@@ -2665,12 +2806,13 @@ class Window {
     const bool split_guides = frame->early_guides != nullptr;
     const std::array resources{&frame->base, split_guides ? nullptr : &frame->motion,
                                split_guides ? nullptr : &frame->depth, &frame->hudless, &frame->ui};
-    for (size_t index = 0; index < resources.size(); ++index) {
-      if (resources[index] == nullptr) continue;
+    const auto reserve_copy = [&](size_t index) -> HRESULT {
       const auto& input = *resources[index];
-      if (input.texture == nullptr) continue;
-      if (!SameDevice(input.texture)) return E_INVALIDARG;
       auto desc = input.texture->GetDesc();
+      if (&input == &frame->hudless && input.color_transform) {
+        // A copy-only source still needs a shader-readable private snapshot.
+        desc.Flags &= ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+      }
       auto& image = slot.ingress_images[index];
       if (index == 0) {
         desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
@@ -2713,6 +2855,24 @@ class Window {
 #endif
         if (FAILED(result)) return result;
       }
+      return S_OK;
+    };
+    // For an absolute scRGB source, the PQ conversion itself can take the
+    // snapshot. Both queues already retire this slot before it is rewritten.
+    // Leave tone mapping and its queue-local scratch on the generation list.
+    bool encode_hudless = false;
+    for (size_t index = 0; index < resources.size(); ++index) {
+      const auto* input = resources[index];
+      if (!input || !input->texture) continue;
+      if (!SameDevice(input->texture)) return E_INVALIDARG;
+      if (input == &frame->hudless && input->color_transform && input->color_transform->mode == 6 && !frame->ui.texture) {
+        const auto desc = input->texture->GetDesc();
+        encode_hudless = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+            && !(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+            && frame->base.texture->GetDesc().Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        if (encode_hudless) continue;
+      }
+      if (const auto result = reserve_copy(index); FAILED(result)) return result;
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (timing != nullptr) {
@@ -2748,8 +2908,23 @@ class Window {
       if (resources[index] == nullptr) continue;
       auto& input = *resources[index];
       if (input.texture == nullptr) continue;
-      auto* image = slot.ingress_images[index].Get();
       slot.inputs.emplace_back(input.texture);
+      if (&input == &frame->hudless && encode_hudless) {
+        if (RecordHudlessColor(device_.Get(), ingress_queue_.Get(), &ingress_hudless_pass_,
+                               &slot, slot_index, frame, commands)) {
+          slot.ingress_images[index].Reset();
+          input.producer_fence = nullptr;
+          input.producer_value = 0;
+          continue;
+        }
+        // Record restores the original state on failure. Preserve the normal
+        // later conversion and its base-only fallback on the FG queue.
+        if (const auto result = reserve_copy(index); FAILED(result)) {
+          slot.ingress_commands.Reset();
+          return result;
+        }
+      }
+      auto* image = slot.ingress_images[index].Get();
       Transition(commands, input.texture, input.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
       Transition(commands, image, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
       commands->CopyResource(image, input.texture);
@@ -2884,6 +3059,9 @@ class Window {
     if (SUCCEEDED(signal)) {
       submitted_ = value;
       slots_[index].fence_value = value;
+      if (auto token = std::exchange(slots_[index].layer_view_signal, {})) {
+        token->store(value, std::memory_order_release);
+      }
       unfenced_slot_.reset();
     }
     return signal;
@@ -2989,6 +3167,9 @@ class Window {
   xefg_swapchain_properties_t properties_{};
   xefg_swapchain_d3d12_init_params_t initialization_{};
   std::vector<Slot> slots_;
+  hdr::PassDx12 hudless_pass_;
+  hdr::PassDx12 ingress_hudless_pass_;
+  renodx::addons::dlss5::ui::layer_view::CaptureDx12 layer_view_;
   uint64_t submitted_ = 0;
   std::optional<UINT> unfenced_slot_;
   std::optional<bool> sdk_enabled_;

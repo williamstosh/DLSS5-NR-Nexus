@@ -16,6 +16,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "scene_legacy_dx10.hpp"
+
 namespace renodx::addons::dlss5::bridge {
 
 // One instance per swap chain. Serialize Present and Reset with the other
@@ -53,6 +55,7 @@ class Dx10Source {
     uint64_t read_until = 0;
     uint64_t serial = 0;
     int64_t qpc = 0;
+    legacy::SceneSlot10 scene;
   };
 
   Policy policy_ = Policy::AUTOMATIC;
@@ -83,7 +86,8 @@ class Dx10Source {
   }
 
   template <class Sink, class Begin = std::nullptr_t, class Current = std::nullptr_t>
-  bool Present(ID3D10Texture2D* back_buffer, Sink* sink, Begin begin = nullptr, Current current = nullptr) {
+  bool Present(ID3D10Texture2D* back_buffer, Sink* sink, Begin begin = nullptr, Current current = nullptr,
+               const legacy::Frame& fields = {}) {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     if (back_buffer == nullptr || sink == nullptr) {
@@ -211,12 +215,42 @@ class Dx10Source {
     if (stats_.route == Route::NONE) return false;
     if constexpr (!std::is_same_v<Begin, std::nullptr_t>) begin(stats_.route, now.QuadPart);
     ++stats_.presents;
-    auto submit = [&](ID3D11DeviceContext* immediate, ID3D11Texture2D* color, uint64_t serial, int64_t qpc) {
-      // A relay can finish an earlier source frame. Only the isolated
-      // same-device context may attach this Present's live depth.
+    constexpr bool legacy_submit = requires(Sink& output, ID3D11DeviceContext* ctx, ID3D11Texture2D* picture,
+                                            const legacy::Relay11& sample) {
+      output.SubmitLegacy11(ctx, picture, int64_t{}, sample);
+    };
+    const auto stage = [&](Slot& slot) {
+      legacy::Relay11 sample;
+      ComPtr<ID3D11Device> relay;
+      if constexpr (requires(Sink& output) { output.GetSceneTicket(int64_t{}); }) {
+        if (fields.motion || fields.alternate_motion || fields.depth || fields.alternate_depth || fields.before_ui
+            || fields.camera || fields.jitter_known || fields.jitter_declared || fields.jitter_mixed
+            || fields.raster_shifted || fields.reset) {
+          const auto ticket = sink->GetSceneTicket(now.QuadPart);
+          if (ticket.sequence && ticket.generation) {
+            sample.fields = fields;
+            sample.generation = ticket.generation;
+            sample.sequence = ticket.sequence;
+            if (stats_.route != Route::CONTEXT) context_->GetDevice(&relay);
+          }
+        }
+      }
+      slot.scene.Write(device.Get(), relay.Get(), stats_.route == Route::KEYED_MUTEX, sample);
+    };
+    auto submit = [&](ID3D11DeviceContext* immediate, ID3D11Texture2D* color, uint64_t serial, int64_t qpc,
+                      [[maybe_unused]] const legacy::Relay11& planes) {
       const auto send = [&] {
         if constexpr (!std::is_same_v<Current, std::nullptr_t>) {
-          if (stats_.route == Route::CONTEXT) return current(immediate, color);
+          if (stats_.route == Route::CONTEXT) {
+            if constexpr (std::is_invocable_v<Current&, ID3D11DeviceContext*, ID3D11Texture2D*, const legacy::Relay11&>) {
+              return current(immediate, color, planes);
+            } else {
+              return current(immediate, color);
+            }
+          }
+        }
+        if constexpr (legacy_submit) {
+          if (planes.sequence) return sink->SubmitLegacy11(immediate, color, qpc, planes);
         }
         return sink->Submit11(immediate, color, qpc);
       };
@@ -256,12 +290,15 @@ class Dx10Source {
       if (threading_) {
         threading_->Enter();
       }
+      // Query D3D10 resources before entering 11 emulation state.
+      stage(slots_[0]);
+      legacy::SceneSlot10::Access access(slots_[0].scene);
       context_->SwapDeviceContextState(copy_state_.Get(), &restore.previous);
       if (!restore.previous) {
         stats_.last_result = E_FAIL;
         return false;
       }
-      return submit(context_.Get(), native_color.Get(), stats_.presents, now.QuadPart);
+      return submit(context_.Get(), native_color.Get(), stats_.presents, now.QuadPart, access.planes);
     }
 
     Slot* writable = nullptr;
@@ -297,6 +334,7 @@ class Dx10Source {
       } else {
         device->CopyResource(writable->color10.Get(), back_buffer);
       }
+      stage(*writable);
       if (predicate) {
         device->SetPredication(predicate.Get(), predicate_value);
       }
@@ -353,7 +391,8 @@ class Dx10Source {
     }
     bool sent = false;
     try {
-      sent = submit(context_.Get(), latest->color11.Get(), latest->serial, latest->qpc);
+      legacy::SceneSlot10::Access access(latest->scene);
+      sent = submit(context_.Get(), latest->color11.Get(), latest->serial, latest->qpc, access.planes);
     } catch (...) {
       if (latest->reader) {
         latest->reader->ReleaseSync(0);

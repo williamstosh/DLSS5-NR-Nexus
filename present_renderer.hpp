@@ -236,7 +236,8 @@ inline void OnReset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initia
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return;
   auto owner = FindDevice(device.Get());
-  if (!owner || (!owner->requested.load(std::memory_order_acquire) && !watched_h.load(std::memory_order_acquire))) return;
+  if (!owner || !owner->composition_descriptors
+      || (!owner->requested.load(std::memory_order_acquire) && !watched_h.load(std::memory_order_acquire))) return;
   // The SDK can run on a different queue. Observe the actual graphics list
   // without changing which list supplies the original compute-state hooks.
   auto** table = *reinterpret_cast<void***>(list);
@@ -572,7 +573,7 @@ inline std::shared_ptr<Snapshot> Take(ID3D12Device* device, ID3D12GraphicsComman
   // same PSOs also run on title screens with no frame-generation request.
   renodx::utils::directx::NativeFromReShadeProxy(&device);
   auto owner = FindDevice(device);
-  if (!owner) return {};
+  if (!owner || !owner->composition_descriptors) return {};
   const auto desc = backbuffer->GetDesc();
   if (desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM || hudless->GetDesc().Format != desc.Format) return {};
   owner->Request(static_cast<uint32_t>(desc.Width), desc.Height);

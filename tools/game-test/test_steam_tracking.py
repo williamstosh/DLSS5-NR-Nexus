@@ -52,6 +52,49 @@ class SteamTrackingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "rotated"):
                 read()
 
+    def test_cloud_exit_resolves_only_the_exact_pending_title_after_prompt(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            logs = root / "logs"
+            logs.mkdir()
+            steam = root / "steam.exe"
+            console, cloud = logs / "console_log.txt", logs / "cloud_log.txt"
+            console.write_bytes(b"prior\n")
+            nonce = "-NRNexusGameplayDiag=" + "a" * 24
+            marker = steam_tracking.log_start(steam, "console_log.txt")
+            stamp = "[2026-12-29 04:01:05]"
+            action = f"{stamp} GameAction [AppID 1332010, ActionID 180] : LaunchApp "
+            with console.open("a", encoding="utf-8") as stream:
+                stream.write(f'[2026-12-29 04:00:18] ExecCommandLine: "{steam} -applaunch 1332010 "{nonce}""\n')
+                stream.write(action + 'changed task to SynchronizingCloud with ""\n')
+                stream.write(action + 'waiting for user response to SynchronizingCloud "syncfailed"\n')
+
+            def pending():
+                self.assertEqual(steam_tracking.launch_prompt(
+                    steam_tracking.log_start(steam, "console_log.txt"), 1332010)["task"], "SynchronizingCloud")
+                self.assertEqual(steam_tracking.launch_progress(
+                    marker, steam, "1332010", nonce)["task"], "SynchronizingCloud")
+
+            start = "[2026-12-29 08:08:48] [AppID 1332010] "
+            complete = start + "Starting sync (up,AC Exit,)\n" + start + "Upload complete in build list\n"
+            pending()
+            cloud.write_text(complete.replace("08:08:48", "03:59:59"), encoding="utf-8")
+            pending()
+            cloud.write_text(complete.replace("1332010", "13320100"), encoding="utf-8")
+            pending()
+            cloud.write_text(complete.rstrip(), encoding="utf-8")
+            pending()  # Incomplete row isn't completion.
+            cloud.write_text(start + "Starting sync (up,AC Exit,)\n" + start + "Failed sync for 'AC Exit'\n",
+                             encoding="utf-8")
+            pending()
+            cloud.write_text(complete, encoding="utf-8")
+            self.assertIsNone(steam_tracking.launch_prompt(steam_tracking.log_start(steam, "console_log.txt"), 1332010))
+            self.assertEqual(steam_tracking.launch_progress(marker, steam, "1332010", nonce),
+                             dict(action_id="180", task="CloudExit"))
+            with cloud.open("a", encoding="utf-8") as stream:
+                stream.write("[2026-12-29 08:09:00] [AppID 1332010] Starting sync (AC Launch,down,)\n")
+            pending()
+
     def test_fresh_appid_pid_required_argument_and_complete_line(self):
         with project_temporary_directory() as temporary:
             root = Path(temporary)

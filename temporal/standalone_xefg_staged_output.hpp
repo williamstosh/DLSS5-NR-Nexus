@@ -20,6 +20,7 @@
 
 #include "standalone_xefg_output_factory.hpp"
 #include "standalone_xefg_physical_group.hpp"
+#include "present_diagnostic_overlay.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -65,6 +66,8 @@ class StagedOutput {
     int64_t allocator_wait_begin = 0;
     int64_t allocator_wait_end = 0;
   };
+
+  void SetDiagnosticOverlay(PresentDiagnosticOverlay overlay) noexcept { diagnostic_ = std::move(overlay); }
 
   StagedOutput() = default;
   StagedOutput(const StagedOutput&) = delete;
@@ -523,6 +526,16 @@ class StagedOutput {
       {
         std::unique_lock lock(mutex_);
         if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
+        if (diagnostic_outstanding_ && diagnostic_.active && !diagnostic_.active(diagnostic_.context.get())) {
+          // Off retires the actual diagnostic leases; the normal disabled
+          // route performs no diagnostic slot scan once those reads finish.
+          diagnostic_outstanding_ = false;
+          for (auto& prior : copies_) {
+            if (prior.diagnostic && prior.retire <= completed) prior.diagnostic.reset();
+            diagnostic_outstanding_ |= prior.diagnostic != nullptr;
+          }
+          if (!diagnostic_outstanding_ && diagnostic_.idle) diagnostic_.idle(diagnostic_.context.get());
+        }
         if (base == nullptr && (slot >= buffer_count_ || (!relay && !buffers_[slot].pending))) {
           return DXGI_ERROR_INVALID_CALL;
         }
@@ -606,6 +619,14 @@ class StagedOutput {
       std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     }
     commands_->ResourceBarrier(barrier_count, barriers.data());
+    // The generated (or base) image has already been copied to the real
+    // physical backbuffer. Diagnostic color cannot feed an SDK input.
+    const bool diagnostic_drawn = diagnostic_.record != nullptr && diagnostic_.active != nullptr
+        && diagnostic_.active(diagnostic_.context.get()) && diagnostic_.record(
+        diagnostic_.context.get(), commands_.Get(), destination.Get(), display_.Get(),
+        output != nullptr ? output->color_space.load(std::memory_order_acquire) : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        copy->diagnostic);
+    diagnostic_outstanding_ |= copy->diagnostic != nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
     copy->timing.Mark(commands_.Get(), 3);
     copy->timing.Resolve(commands_.Get());
@@ -638,6 +659,8 @@ class StagedOutput {
 #endif
     copy->retire = ++submitted_;
     const auto hr = display_->Signal(fence_.Get(), submitted_);
+    if (diagnostic_drawn && SUCCEEDED(hr) && diagnostic_.submitted)
+      diagnostic_.submitted(diagnostic_.context.get(), copy->diagnostic, fence_.Get(), submitted_);
     // A refused Present leaves this same slot writable by the SDK again.
     // Both a retry and the next image must follow the outstanding read.
     const auto producer_wait = (SUCCEEDED(hr) && relay && producer_ != nullptr ? producer_->Wait(fence_.Get(), copy->retire) : S_OK);
@@ -744,6 +767,7 @@ class StagedOutput {
     for (auto& copy : copies_) {
       copy.snapshot.Reset();
       copy.destination.Reset();
+      copy.diagnostic.reset();
     }
     const auto result = resize();
     if (SUCCEEDED(result)) {
@@ -792,10 +816,14 @@ class StagedOutput {
     std::condition_variable* changed = nullptr;
   };
 
+  PresentDiagnosticOverlay diagnostic_;
+  bool diagnostic_outstanding_ = false;
+
   struct Copy {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12Resource> snapshot;
     ComPtr<ID3D12Resource> destination;
+    std::shared_ptr<void> diagnostic;
     uint64_t retire = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     xefg_stage_timing::Sample timing;

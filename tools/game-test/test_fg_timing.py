@@ -279,9 +279,9 @@ class VfgTimingTests(unittest.TestCase):
         self.assertEqual(timing.reduce_vfg_timeline(trace, display)["sdk_runs"], [])
 
     def test_trace_reader_collects_only_the_requested_process_sdk_events(self):
-        def xml_event(provider, pid, qpc, task, fields):
+        def xml_event(provider, pid, qpc, task, fields, event_id=0):
             data = "".join(f'<Data Name="{name}">{value}</Data>' for name, value in fields.items())
-            return (f'<Event><System><Provider Guid="{provider}"/><EventID>0</EventID><Opcode>0</Opcode>'
+            return (f'<Event><System><Provider Guid="{provider}"/><EventID>{event_id}</EventID><Opcode>0</Opcode>'
                     f'<Execution ProcessID="{pid}" ThreadID="98"/><TimeCreated RawTime="{qpc}"/></System>'
                     f'<EventData>{data}</EventData><RenderingInfo><Task>{task}</Task></RenderingInfo></Event>')
 
@@ -291,11 +291,52 @@ class VfgTimingTests(unittest.TestCase):
             PerfFreq=1000, ReservedFlags=1, EventsLost=0, BuffersLost=0, StartTime=1, EndTime=2))
         xml = '<Events xmlns="http://schemas.microsoft.com/win/2004/08/events/event">' + header
         xml += xml_event(timing.VFG_PROVIDER, 13, 105, "StandaloneVfgSdkRun", fields)
-        xml += xml_event(timing.VFG_PROVIDER, 12, 105, "StandaloneVfgSdkRun", fields) + '</Events>'
+        xml += xml_event(timing.VFG_PROVIDER, 12, 105, "StandaloneVfgSdkRun", fields)
+        xml += xml_event(timing.VFG_PROVIDER, 12, 106, "SceneConsumer", dict(Consumer='sr', Sequence=7))
+        xml += xml_event(timing.VFG_PROVIDER, 12, 106, "SceneLayerDx11Take", dict(ApplicationColor=41, FirstTarget=42))
+        xml += xml_event(timing.VFG_PROVIDER, 12, 106, "SceneLayerDx12Take", dict(Sequence=7, Origin=4, Candidate=43, Handoff=44))
+        xml += xml_event(timing.VFG_PROVIDER, 12, 107, "SceneLayerStagedProbe", dict(Sequence=7, Reason="quiet"))
+        xml += xml_event(timing.VFG_PROVIDER, 12, 108, "StandaloneFsrGenerate", dict(Sequence=7, Hudless=44, SdkResult=0))
+        xml += xml_event(timing.DXGI_PROVIDER, 12, 112, "", dict(pIDXGISwapChain="0x50", Flags=0), 55)
+        xml += xml_event(timing.DXGI_PROVIDER, 12, 116, "", dict(Result=0), 56)
+        xml += xml_event(timing.VFG_PROVIDER, 12, 119, "Dx11OrdinaryApplicationPresent", dict(
+            Window=41, Frontend=80, Generation=5, SourceEpoch=5, SourceSequence=7, EntryQpc=110, ReturnQpc=118))
+        xml += xml_event(timing.VFG_PROVIDER, 13, 107, "SceneConsumer", dict(Consumer='nr', Sequence=7)) + '</Events>'
         trace = timing.read_vfg_trace(StringIO(xml), 12)
+        self.assertFalse(trace['scene_events'])
+        self.assertFalse(trace['application'])
+        scene = timing.read_vfg_trace(StringIO(xml), 12, include_scene=True)
+        receipt, take, take12, probe, generated = scene['scene_events']
+        ordinary, = scene['application']
+        self.assertEqual(ordinary["task"], "Dx11OrdinaryApplicationPresent")
+        self.assertEqual(ordinary["fields"], dict(Window="41", Frontend="80", Generation="5", SourceEpoch="5",
+            SourceSequence="7", EntryQpc="110", ReturnQpc="118", OwnerEnterQpc="112", OwnerReturnQpc="116", Result="0"))
+        self.assertEqual(receipt['fields'], dict(Consumer='sr', Sequence='7'))
+        self.assertEqual(take['fields'], dict(ApplicationColor='41', FirstTarget='42'))
+        self.assertEqual(take12['fields'], dict(Sequence='7', Origin='4', Candidate='43', Handoff='44'))
+        self.assertEqual(probe['fields'], dict(Sequence='7', Reason='quiet'))
+        self.assertEqual(generated['fields'], dict(Sequence='7', Hudless='44', SdkResult='0'))
         self.assertTrue(trace["valid"])
         run, = timing.reduce_vfg_timeline(trace)["sdk_runs"]
         self.assertEqual((run["pid"], run["tid"], run["run_begin_qpc"], run["sdk_result"]), (12, 98, 95, 0))
+
+    def test_ordinary_dx11_requires_one_accepted_call_and_no_wrapped_present(self):
+        turn = dict(pid=12, tid=34, qpc=120, task="Dx11OrdinaryApplicationPresent",
+                    fields=dict(Window="41", Frontend="80", Generation="5", SourceEpoch="5",
+                                SourceSequence="7", EntryQpc="100", ReturnQpc="119"))
+        call = self.call(110, flags=0)
+        match, = timing.ordinary_dx11_presents([turn], call + self.call(105, flags=0, swapchain=81), [])
+        self.assertEqual(match["fields"]["OwnerEnterQpc"], "110")
+        for calls in [[], call[:1], call[1:], call + self.call(115, flags=0), self.call(110, flags=1),
+                      self.call(110, flags=0, result=1), self.call(110, flags=0, result=0x887a000a),
+                      self.call(99, flags=0), self.call(118, flags=0), self.call(110, flags=0, tid=35),
+                      self.call(110, flags=0, pid=13), self.call(110, flags=0, swapchain=81)]:
+            with self.subTest(calls=calls):
+                self.assertFalse(timing.ordinary_dx11_presents([turn], calls, []))
+        self.assertFalse(timing.ordinary_dx11_presents([turn, turn], call, []))
+        frontend = dict(pid=12, tid=34, qpc=115, task="Dx11ApplicationPresent")
+        self.assertFalse(timing.ordinary_dx11_presents([turn], call, [frontend]))
+        self.assertFalse(timing.ordinary_dx11_presents([dict(turn, fields=dict(turn["fields"], SourceSequence="0"))], call, []))
 
     def test_retry_acceptance_display_and_phase_stay_separate(self):
         trace, display = self.fixture()

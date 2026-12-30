@@ -1,5 +1,8 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include "../../bridge/official_dx11/depth_events.hpp"
+#include "../../bridge/depth_source_dx11.hpp"
+#include "../../bridge/scene_camera_vs.hpp"
+#include "../../bridge/depth_source_dx12.hpp"
 #pragma warning(push)
 #pragma warning(disable : 4100)  // Shared device stubs name their unused arguments.
 #include "../vulkan_test_api_stubs.hpp"
@@ -142,6 +145,11 @@ struct Input final : ID3D11View {
 struct Device final : nr::test::vk::DeviceApiStubs {
   Face native{D3D};
   api::device_api type = api::device_api::d3d11;
+  api::resource depth{};
+  api::resource get_resource_from_view(api::resource_view) const override { return depth; }
+  api::resource_view_desc get_resource_view_desc(api::resource_view) const override {
+    return api::resource_view_desc(static_cast<api::format>(DXGI_FORMAT_D24_UNORM_S8_UINT));
+  }
   uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(&native); }
   api::device_api get_api() const override { return type; }
 };
@@ -168,12 +176,16 @@ struct Queue final : api::command_queue {
     return owner.refs == 1 && proxy.refs == 1 && device.native.refs == 1 && context.refs == 1 && immediate.refs == 1
         && input.resource.refs == 1;
   }
-  uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(&immediate); }
+  ID3D12CommandQueue* direct = nullptr;
+  api::command_list* list = nullptr;
+  uint64_t get_native() const override {
+    return direct ? reinterpret_cast<uintptr_t>(direct) : reinterpret_cast<uintptr_t>(&immediate);
+  }
   api::device* get_device() override { return &device; }
   void get_private_data(const uint8_t*, uint64_t*) const override {}
   void set_private_data(const uint8_t*, uint64_t) override {}
   api::command_queue_type get_type() const override { return api::command_queue_type::graphics; }
-  api::command_list* get_immediate_command_list() override { return nullptr; }
+  api::command_list* get_immediate_command_list() override { return list; }
   void wait_idle() const override { Unused(); }
   void flush_immediate_command_list() const override { Unused(); }
   void begin_debug_event(const char*, const float*) override {}
@@ -184,7 +196,7 @@ struct Queue final : api::command_queue {
   uint64_t get_timestamp_frequency() const override { return 0; }
 };
 
-void Notify(api::command_queue* queue, ID3D11Resource* resource) noexcept {
+void Notify(api::command_queue* queue, ID3D11Resource* resource, ID3D11View*) noexcept {
   auto& q = *static_cast<Queue*>(queue);
   Check(events::Attached(queue), "observer callback is reentrant");
   q.last = resource;
@@ -311,9 +323,198 @@ void Takeover(HMODULE host) {
             && !a.context.notified && a.context.calls == 2 && !a.input.reads && a.Balanced() && b.Balanced()
             && detail::owner_lease && detail::host_lease, "early unload keeps only pass-through");
 }
+void CameraSearch() {
+  namespace depth = renodx::addons::dlss5::bridge::depth11;
+  namespace camera = renodx::addons::dlss5::bridge::camera_vs;
+  struct List final : nr::test::vk::CommandListApiStubs {
+    Face context{nullptr};
+    uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(&context); }
+    static void STDMETHODCALLTYPE Constants(Face* face, UINT slot, UINT count, ID3D11Buffer** buffers) {
+      Check(slot == 2 && count == 1, "only inspect the missing binding");
+      ++face->reads;
+      *buffers = nullptr;  // Stop at VSGetConstantBuffers, before any real GPU work.
+    }
+  } list;
+  auto commands = std::to_array(COMMANDS);
+  commands[72] = std::bit_cast<void*>(&List::Constants);
+  list.context.table = commands.data();
+  auto* chain = reinterpret_cast<api::swapchain*>(&list);
+  constexpr api::resource cb{0x1000};
+  constexpr api::viewport near_z{0, 0, 640, 360, 0, .98f}, far_z{0, 0, 640, 360, .98f, 1};
+  depth::Observer owner;
+  owner.immediate = &list;
+  owner.InitView(1, 2, {.width = 640, .height = 360, .format = DXGI_FORMAT_R24G8_TYPELESS,
+                       .samples = 1, .simple = true, .copy = true}, false);
+  owner.Bind(2);
+  owner.camera.Init(cb, {256, api::memory_heap::gpu_only, api::resource_usage::constant_buffer}, nullptr);
+  std::array<api::buffer_range, camera::kSlots> slots{};
+  const auto frame = [&](bool search) {
+    auto prior = owner.Seal(640, 360, chain);
+    owner.Take(chain, prior, nullptr, 0, true);
+    depth::Receipt held;
+    owner.Clear(2, 1, 0, nullptr, nullptr, &held);
+    Check(held.resource == 1, "camera-only mock did not arm the depth interval");
+    slots[2] = {search ? cb : api::resource{}, 0, 256};
+    owner.camera.Bind({{}, 0, 0, camera::kSlots, api::descriptor_type::constant_buffer, slots.data()});
+    owner.InvalidateCamera(cb, true);
+    owner.Viewport(near_z);
+    owner.Draw(3, 1, nullptr, &list);
+    const auto first = list.context.reads;
+    owner.Viewport(far_z);
+    owner.Draw(3, 1, nullptr, &list);
+    owner.Viewport(near_z);
+    owner.Draw(3, 1, nullptr, &list);
+    Check(list.context.reads == first, "partitioned range continued GPU camera search");
+    owner.Clear(2, 1, 0);
+  };
+  for (uint32_t i = 0; i < camera::CameraOwners11::kSearchFrames; ++i) {
+    frame(false);
+    frame(true);
+    Check(list.context.reads == i + 1, "empty frames advanced the search or a previous partition blocked this frame");
+  }
+  const auto before = list.context.reads;
+  for (uint32_t i = 0; i < camera::policy::kCameraTurns; ++i) frame(true);
+  Check(list.context.reads == before + 1, "no-Finish searches did not rotate over mapped buffers");
+  (void)owner.Retire(chain);
+}
+
+void SceneCamera() {
+  namespace camera = renodx::addons::dlss5::bridge::camera_vs;
+  camera::Observer observer;
+  const api::resource cb{0x1000};
+  std::array<float, 128> bytes{};
+  const api::resource_desc desc{sizeof(bytes), api::memory_heap::gpu_only, api::resource_usage::constant_buffer};
+  const api::subresource_data initial{.data = bytes.data()};
+  api::buffer_range range{cb, 256, 256};
+  const api::descriptor_table_update vs{
+      .binding = 1, .count = 1, .type = api::descriptor_type::constant_buffer, .descriptors = &range};
+  const auto draw = [&] {
+    camera::Tally draws{};
+    observer.Draw(draws, 640, 360);
+    return draws;
+  };
+  const auto empty = [&](const camera::Tally& draws) {
+    return observer.Pick(draws).world_to_clip == std::array<double, 16>{};
+  };
+
+  // A different valid camera before the D3D11.1 bound range must not participate.
+  constexpr float fx = 0.5625f;
+  constexpr float jitter = 0.5f / 640;
+  const std::array<float, 16> vp{fx, 0, jitter, -fx - jitter * 0.5f,
+                                 0, 1, 0, 0, 0, 0, 0, 0.125f, 0, 0, 1, -0.5f};
+  std::copy(vp.begin(), vp.end(), bytes.begin());
+  bytes[3] -= fx;
+  std::copy(vp.begin(), vp.end(), bytes.begin() + 64);
+  observer.Init(cb, desc, &initial);
+  Check(empty(draw()), "an uploaded camera alone did not draw");
+  observer.Bind(vs);
+  const auto first = draw();
+  const auto sealed = observer.Pick(first);
+  const auto& a = sealed.world_to_clip;
+  Check(a[0] == fx && a[2] == 0 && std::abs(a[3] + fx) < 1e-6 && a[11] == 0.125 && a[14] == 1,
+        "de-jittered row-major device-depth camera in the bound range");
+  bytes[64 + 3] -= fx;
+  observer.Update(cb, 256, 256, bytes.data() + 64);
+  Check(empty(first) && std::abs(observer.Pick(draw()).world_to_clip[3] + 2 * fx) < 1e-6
+            && std::abs(a[3] + fx) < 1e-6,
+        "new upload updates the learned position without changing a pre-clear seal");
+  const auto mapped = draw();
+  observer.Invalidate(cb);
+  Check(empty(mapped) && empty(draw()), "write mapping invalidates even a previously bound camera");
+
+  // Production callbacks can preserve only the active depth interval. An
+  // out-of-range camera and a later, less-used VP must not displace its winner.
+  bytes[3] += 4 * fx;
+  observer.Update(cb, 0, sizeof(bytes), bytes.data());
+  auto dominant = draw();
+  observer.Draw(dominant, 640, 360);
+  bytes[64 + 3] -= fx;
+  observer.Update(cb, 256, 256, bytes.data() + 64, &dominant);
+  observer.Draw(dominant, 640, 360);
+  Check(std::abs(observer.Pick(dominant).world_to_clip[3] + 2 * fx) < 1e-6
+            && std::abs(observer.Pick(draw()).world_to_clip[3] + 3 * fx) < 1e-6,
+        "the strongest displaced draw keeps just its bound upload range");
+  auto before_map = draw();
+  observer.Invalidate(cb, &before_map);
+  Check(std::abs(observer.Pick(before_map).world_to_clip[3] + 3 * fx) < 1e-6 && empty(draw()),
+        "mapping retires the live bytes without discarding a completed draw's camera");
+  observer.Destroy(cb);
+  observer.Init(cb, desc, &initial);
+  Check(empty(before_map) && empty(draw()), "recreated buffer cannot resurrect a preserved VS sample");
+
+  // A non-camera can occupy the same VS slot at the end of a depth interval.
+  observer.Unknown();
+  observer.Update(cb, 0, sizeof(bytes), bytes.data());
+  observer.Bind(vs);
+  auto tail = draw();
+  const std::array<float, 128> unrelated{};
+  observer.Update(cb, 0, sizeof(unrelated), unrelated.data(), &tail);
+  observer.Draw(tail, 640, 360);
+  Check(std::abs(observer.Pick(tail).world_to_clip[3] + 3 * fx) < 1e-6 && empty(draw()),
+        "equal live non-camera cannot hide a displaced depth draw");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(tail.evidence.from_saved, "the fallback is attributed to the displaced range");
+#endif
+
+  const api::resource other{0x2000};
+  observer.Init(other, desc, nullptr);
+  observer.Update(other, 0, sizeof(unrelated), unrelated.data());
+  observer.Update(cb, 0, sizeof(bytes), bytes.data());
+  auto prior = draw();
+  range.buffer = other;
+  observer.Bind(vs);
+  observer.Draw(prior, 640, 360);
+  observer.Draw(prior, 640, 360);
+  Check(std::abs(observer.Pick(prior).world_to_clip[3] + 3 * fx) < 1e-6,
+        "a more frequent non-camera cannot hide a different live VS buffer");
+  range.buffer = cb;
+  observer.Bind(vs);
+  auto tie = draw();
+  bytes[64 + 3] -= fx;
+  observer.Update(cb, 0, sizeof(bytes), bytes.data(), &tie);
+  observer.Draw(tie, 640, 360);
+  Check(std::abs(observer.Pick(tie).world_to_clip[3] + 4 * fx) < 1e-6,
+        "equal valid VS runs keep the existing live preference");
+
+  // A longer run on another live buffer must not block capture of this
+  // buffer just before its only remaining copy is overwritten.
+  range.buffer = other;
+  observer.Bind(vs);
+  auto displaced = draw();
+  observer.Draw(displaced, 640, 360);
+  range.buffer = cb;
+  observer.Bind(vs);
+  observer.Draw(displaced, 640, 360);
+  observer.Update(cb, 0, sizeof(unrelated), unrelated.data(), &displaced);
+  Check(std::abs(observer.Pick(displaced).world_to_clip[3] + 4 * fx) < 1e-6 && empty(draw()),
+        "unrelated live VS run cannot block saving the displaced camera");
+  observer.Destroy(cb);
+  observer.Init(cb, desc, &initial);
+  Check(empty(displaced) && empty(draw()), "recreated handle cannot supply the displaced run");
+
+  // DX10/11 whole-buffer bindings and adjacent V + P in a single CPU upload.
+  observer.Unknown();
+  const std::array<float, 32> pair{1, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+                                  fx, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1.1f, -0.9f, 0, 0, 1, 0};
+  observer.Update(cb, 0, sizeof(pair), pair.data());
+  Check(empty(draw()), "lost context clears bindings");
+  range = {cb};
+  observer.Bind(vs);
+  const auto current = draw();
+  Check(observer.Pick(current).world_to_clip[3] == 2 * fx, "known size survives context loss, V then P");
+  observer.Destroy(cb);
+  observer.Init(cb, desc, &initial);
+  Check(empty(current) && empty(draw()), "reused resource identity cannot revive a binding or a draw");
+}
 }  // namespace
 
+#include "depth_events_dx12.hpp"
+
 int main() {
+  CameraSearch();
+  SceneCamera();
+  depth_events_dx12::Exercise();
+  depth_events_dx12::EmbeddedHotToggle();
   const auto host = GetModuleHandleW(nullptr);
   Refusal(host);
   Lifecycle(host);

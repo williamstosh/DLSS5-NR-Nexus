@@ -1,5 +1,7 @@
 # Frayxel native D3D12 verification
 
+`-Production` checks whether the production consumer discovers the optional HUD setter on its actual SDK and, when present, applies the Nexus default-off preference before recording the first group and exercises explicit switching while submitted frame slots are in flight. Supply `-SdkPath` to compare the 0.8.3, 0.8.4, 0.9.1 extension or an unmodified upstream SDK. `-HudProtection` supports either enhanced SDK when the matching unmodified version is supplied in `-StockSdkPath`; it checks the named export and the version-specific capability bit. See the [0.8.4 fixed-HUD, GPU cost and real-display measurements](frayxel-084-update.md).
+
 Run from the NR Nexus source directory after preparing the locked redistributable SDK with `tools/setup-frayxel.ps1`. The isolated executable is built and retired using the existing fixture lifecycle. Its input identity, GPU and output are recorded under the selected project `tmp` directory.
 
 ~~~powershell
@@ -15,11 +17,13 @@ The production fixture exercises `frayxel::Stream` directly through Begin, its r
 
 ## Integration choices
 
-The development build uses the [upstream 0.8.3 source revision](https://github.com/shiquc/Frayxel-Frame-Generation/tree/c521d94e5938d9e748e6fac88414f76c2985f93e) and its real-time V2 contract. It supplies images to the active Streamline session; it does not present additional frames itself. The historical 0.8.1 measurements below describe the initial Nexus integration.
+The development build uses the [upstream 0.9.1 source revision](https://github.com/shiquc/Frayxel-Frame-Generation/tree/5845ea0508b26f42474d9262772ceeeba88928e1) and its real-time V2 contract. It supplies images to the active Streamline session; it does not present additional frames itself. The historical 0.8.1 measurements below describe the initial Nexus integration. The recorded-image benchmark (test-frayxel-quality.ps1) explicitly retains the enhanced arm for reproducibility across product defaults.
 
 | Upstream feature | How Nexus uses it |
 |---|---|
 | Three flow qualities | Standard is the default. Balanced reduces work at full motion resolution; Performance uses half-resolution motion with full-size output. |
+| Cached flow / Edge V4 (0.9.1) | The SDK supports reuse of a submitted source pair for later composition. Existing Streamline phase callbacks deliver the full count but no target timestamp; Nexus retains its single fixed batch for them. Edge V4 corrects SDR border reconstruction in upstream-supported profiles; the optional HUD extension preserves the same motion and HUD support when composing cached pairs. |
+| Fixed HUD edges (0.8.4) | Standard and Balanced SDR retain upstream fixed-edge protection even when the separate Nexus enhanced HUD option is off. HDR and Performance retain their own paths. The Vulkan BGRA output option belongs to the upstream Vulkan SDK; Nexus uses its D3D12 SDK even when game input is Vulkan. |
 | Typed D3D12 input views (0.8.3) | The SDK can consume an explicit compatible view of a typeless color resource directly. Nexus keeps its existing copies when inputs require a color conversion or a queue-ownership transfer, and retains compatibility with SDKs that do not export the view API. The actual format and ownership determine the route. |
 | HUD, occlusion edges and fast pans | When ReShade supplies a real separate GUI layer, Frayxel estimates motion from the clean scene and composites the current premultiplied FP16 GUI onto each generated phase. Baked game HUD and other overlays use the locked screen-space edge-protection shader. New targeted GPU and in-game HUD validation are pending. |
 | Scene cuts / arbitrary phases | The three profiles retain upstream cut detection; the caller also resets on actual input discontinuity. The provider generates the phase count the real output group requested. The separate [nonuniform phase study](#explicit-nonuniform-phase-study) measures the value of a real timing request and the missing production scheduler contract. |

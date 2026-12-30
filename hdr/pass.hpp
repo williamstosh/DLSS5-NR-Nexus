@@ -18,24 +18,9 @@
 
 #include "../temporal_fg_api.hpp"
 #include "host_gui_domain.hpp"
+#include "pass_settings.hpp"
 
 namespace renodx::addons::dlss5::hdr {
-
-struct PassSettings {
-  uint32_t mode = 0;
-  uint32_t output = 1;
-  uint32_t flags = 0;
-  uint32_t reserved = 0;
-  float peak_nits = 1000.f;
-  float paper_white_nits = 203.f;
-  float highlight_strength = 1.f;
-  float saturation = 1.f;
-  float contrast = 1.f;
-  float hud_protection = 0.f;
-  float hans_strength = 1.f;
-  float reserved1 = 0.f;
-};
-static_assert(sizeof(PassSettings) == 12 * sizeof(uint32_t));
 
 // One pass per frontend DIRECT queue. The frontend retires each descriptor
 // slot before reuse and drains the queue before RetireBuffers. Only the two

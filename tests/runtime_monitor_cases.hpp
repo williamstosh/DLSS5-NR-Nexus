@@ -34,12 +34,14 @@ void RunRuntimeMonitorCases(const Check& check) {
     for (auto stage : {renodx::addons::dlss5::stage_plan::Stage::RENDER,
                        renodx::addons::dlss5::stage_plan::Stage::UPSCALED,
                        renodx::addons::dlss5::stage_plan::Stage::PRESENT}) {
-      check(std::strcmp(ui::StageDisplayName(stage), ui::Tr(renodx::addons::dlss5::stage_plan::Name(stage))) == 0,
+      using Stage = renodx::addons::dlss5::stage_plan::Stage;
+      const char* label = stage == Stage::RENDER ? "Before SR" : stage == Stage::UPSCALED ? "After SR" : "Present";
+      check(std::strcmp(ui::StageDisplayName(stage), ui::Tr(label)) == 0,
             "all supported languages share the menu and monitor stage vocabulary");
     }
   }
   ui::SelectLanguage(ui::kLanguageCount - 2);
-  check(std::strcmp(ui::StageDisplayName(renodx::addons::dlss5::stage_plan::Stage::RENDER), "渲染") == 0
+  check(std::strcmp(ui::StageDisplayName(renodx::addons::dlss5::stage_plan::Stage::RENDER), "超分前") == 0
             && std::strcmp(ui::StageDisplayName(renodx::addons::dlss5::stage_plan::Stage::UPSCALED), "超分后") == 0
             && std::strcmp(ui::StageDisplayName(renodx::addons::dlss5::stage_plan::Stage::PRESENT), "呈现") == 0,
         "Simplified Chinese uses the existing player-facing stage names");

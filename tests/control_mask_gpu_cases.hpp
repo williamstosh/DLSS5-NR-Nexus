@@ -1189,23 +1189,33 @@ void RunInline(Gpu& gpu, bool hardware, bool safety) {
     std::cout << "CASE path=D3D12-final-Present gpu=" << (hardware ? "NATIVE_GPU" : "WARP")
               << " ngx=MOCK completion=Fence mask=bound+cleared" << std::endl;
     target.guide_serial = 0;
-    for (uint32_t attempt = 0; attempt < addon::kContractDebounceFrames + 32; ++attempt) {
-      const auto model_before = model_calls;
-      bool touched = false;
-      present_mask = nullptr;
-      addon::ProcessInline(gpu.list.Get(), present_owner, &parameters, &touched, &target);
-      gpu.Submit();
-      addon::DrainRetiredResources(true);
-      if (model_calls == model_before + 1) {
-        Check(present_mask != nullptr,
-              "final Present without a depth-guide serial keeps manual mask settings active");
-        verify_motion_mask(present_mask, 255);
-        break;
+    const auto check_without_serial = [&](uint8_t expected_red) {
+      for (uint32_t attempt = 0; attempt < addon::kContractDebounceFrames + 32; ++attempt) {
+        const auto model_before = model_calls;
+        bool touched = false;
+        present_mask = nullptr;
+        addon::ProcessInline(gpu.list.Get(), present_owner, &parameters, &touched, &target);
+        gpu.Submit();
+        addon::DrainRetiredResources(true);
+        if (model_calls == model_before + 1) {
+          Check(present_mask != nullptr,
+                "final Present without a depth-guide serial keeps manual mask settings active");
+          verify_motion_mask(present_mask, expected_red);
+          break;
+        }
       }
-    }
-    Check(present_mask != nullptr && !feature.slots[0].control_mask_bound
-              && addon::GetD3D12Resource(feature.slots[0].parameters, "DLSSNR.ControlMask") == nullptr,
-          "final Present fallback clears its transient ControlMask binding");
+      Check(present_mask != nullptr && !feature.slots[0].control_mask_bound
+                && addon::GetD3D12Resource(feature.slots[0].parameters, "DLSSNR.ControlMask") == nullptr,
+            "final Present without an SR serial clears its transient ControlMask binding");
+    };
+    check_without_serial(255);
+    target.ordinary_sl_motion = renodx::addons::dlss5::temporal_guides::Rect{0, 0, 8, 8};
+    target.nr_motion_source = renodx::addons::dlss5::temporal_backend::MotionSourceDx12::UNAVAILABLE;
+    check_without_serial(255);
+    target.nr_motion_source = renodx::addons::dlss5::temporal_backend::MotionSourceDx12::NATIVE;
+    check_without_serial(142);
+    target.ordinary_sl_motion.reset();
+    target.nr_motion_source.reset();
     const bool saved_motion_enabled = addon::control_mask_motion_enabled.exchange(false);
     auto estimated_depth = texture(DXGI_FORMAT_R16_FLOAT, false);
     std::array<uint16_t, 8 * 8> inverse_depth{};
@@ -1303,6 +1313,39 @@ void RunInline(Gpu& gpu, bool hardware, bool safety) {
     addon::BindTemporalPresentGuides(&target, carried, false, true, false);
     Check(read_estimated_mask() == stable, "R4 restores the depth rule when varying depth returns");
     std::cout << "PASS DXGI bound plane preserves RGB and motion while depth falls back and recovers\n";
+
+    // The same uploaded texture stands in for a direct or normalized scene
+    // view. Deliberately leave the unrelated SR color proof unavailable.
+    namespace scene = renodx::addons::dlss5::scene_feed;
+    const float old_near = addon::control_mask_depth_near.exchange(.72f);
+    const float old_far = addon::control_mask_depth_far.exchange(.78f);
+    addon::control_mask_motion_enabled = false;
+    target.guide_serial = 0;
+    target.depth_matches_color = false;
+    target.scene_depth = scene::Source::DISCOVERED;
+    const auto verify_native = [&](bool expect_fade) {
+      const auto bytes = read_estimated_mask();
+      for (size_t i = 0; i < inverse_depth.size(); ++i) {
+        const uint8_t red = expect_fade && i % 8 >= 2 && i % 8 < 4 ? 0 : 255;
+        Check(bytes[4 * i] == red && bytes[4 * i + 1] == 255
+                  && bytes[4 * i + 2] == 255 && bytes[4 * i + 3] == 255,
+              "ControlMask samples the bound scene depth and preserves unaffected channels");
+      }
+    };
+    verify_native(true);  // An adapter-bound scene field owns its device-depth convention.
+    target.control_mask_present_estimated_depth.reset();
+    target.temporal_depth_bound = false;
+    verify_native(false);  // A source label alone does not establish a binding.
+    target.temporal_depth_bound = true;
+    target.temporal_depth_plane = true;
+    target.scene_depth = scene::Source::PLANE;
+    target.guide_serial = 1;
+    verify_native(false);
+    target.depth_matches_color.reset();
+    target.temporal_depth_plane = false;
+    target.scene_depth = scene::Source::NONE;
+    addon::control_mask_depth_near = old_near;
+    addon::control_mask_depth_far = old_far;
 
     addon::control_mask_mode = addon::kControlMaskDepthFar;
     addon::control_mask_motion_enabled = saved_motion_enabled;
@@ -2617,7 +2660,6 @@ int RunSafety(bool hardware, bool safety = true) {
           DXGI_FORMAT_R8G8B8A8_UNORM, 0, 1, 0, false, nullptr, nullptr, true);
       Check(workset != nullptr && workset->control_mask != nullptr, "motion mask fixture owns a production workset");
       auto vectors = gpu.Texture(14, 4, DXGI_FORMAT_R32G32_FLOAT);
-      const auto vector_desc = vectors->GetDesc();
       const auto depth_desc = depth_input->GetDesc();
       const float saved_multiplier_x = addon::motion_scale_x_multiplier.exchange(1.f);
       const float saved_multiplier_y = addon::motion_scale_y_multiplier.exchange(1.f);
@@ -2660,12 +2702,12 @@ int RunSafety(bool hardware, bool safety = true) {
           {"invalid-window", false, 1.f, false, true, false, false, {204, 204, 204, 204, 204}, false, true},
           {"neutral-hidden-rgb", false, 1.f, false, true, false, false,
               {255, 0, 128, 255, 255}, false, false, true}};
-      bool first_upload = true;
-      for (const auto& test : cases) {
+      const auto check_motion = [&](const MotionCase& test, ID3D12Resource* guide, bool first_upload) {
+        const auto vector_desc = guide->GetDesc();
         addon::EvaluationContract frame{};
         frame.input_width = 5;
         frame.input_height = 1;
-        frame.motion = (test.missing_motion ? nullptr : vectors.Get());
+        frame.motion = (test.missing_motion ? nullptr : guide);
         frame.motion_x = 3;
         frame.motion_y = 1;
         frame.depth_x = 1;
@@ -2691,14 +2733,18 @@ int RunSafety(bool hardware, bool safety = true) {
             }
           }
         }
-        auto transfer = gpu.CreateTextureTransfer(vectors.Get());
-        gpu.Transition(vectors.Get(), first_upload ? D3D12_RESOURCE_STATE_COMMON
-                                                  : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COPY_DEST);
-        gpu.UploadTexture(vectors.Get(), transfer, reinterpret_cast<const uint8_t*>(vector_data.data()),
-            sizeof(vector_data), 14 * 2 * sizeof(float));
-        gpu.Transition(vectors.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        first_upload = false;
+        auto transfer = gpu.CreateTextureTransfer(guide);
+        gpu.Transition(guide, first_upload ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+        if (vector_desc.Format == DXGI_FORMAT_R16G16_TYPELESS) {
+          std::array<uint16_t, 14 * 4 * 2> packed;
+          for (size_t i = 0; i < packed.size(); ++i) packed[i] = DirectX::PackedVector::XMConvertFloatToHalf(vector_data[i]);
+          gpu.UploadTexture(guide, transfer, reinterpret_cast<const uint8_t*>(packed.data()), sizeof(packed), 14 * 2 * sizeof(uint16_t));
+        } else {
+          gpu.UploadTexture(guide, transfer, reinterpret_cast<const uint8_t*>(vector_data.data()),
+                            sizeof(vector_data), 14 * 2 * sizeof(float));
+        }
+        gpu.Transition(guide, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         const addon::ControlMaskParameters settings{
             test.neutral ? addon::kControlMaskNeutral : (test.depth ? addon::kControlMaskDepthFar : addon::kControlMaskRgb),
             2, {0.8f, 0.5f, 0.25f}, 0.25f, 0.75f, test.motion, 2.f, 16.f};
@@ -2730,6 +2776,20 @@ int RunSafety(bool hardware, bool safety = true) {
         }
         std::cout << "MOTION_MASK case=" << test.name << " size=5x1 motion_base=3,1 grid="
                   << frame.motion_width << 'x' << frame.motion_height << " rgba8=PASS\n";
+      };
+      for (size_t i = 0; i < std::size(cases); ++i) check_motion(cases[i], vectors.Get(), i == 0);
+      for (const auto format : {DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R32G32_TYPELESS}) {
+        const auto raw = gpu.Texture(14, 4, format);
+        auto test = cases[0];
+        test.name = format == DXGI_FORMAT_R16G16_TYPELESS ? "rg16-typeless" : "rg32-typeless";
+        check_motion(test, raw.Get(), true);
+      }
+      {
+        const auto integer = gpu.Texture(14, 4, DXGI_FORMAT_R32G32_UINT);
+        auto test = cases[0];
+        test.name = "rg32-uint-rejected";
+        test.red.fill(204);
+        check_motion(test, integer.Get(), true);
       }
       // Keep the same guide vectors and manual upper bound while only the
       // automatic NR working size changes. Both axes retain reference pixels.
@@ -4284,7 +4344,6 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
         target.output_state = back_state;
         target.workset_key = reinterpret_cast<const ID3D12Resource*>(&role);
         target.original_identity = reinterpret_cast<uintptr_t>(cache_color);
-        target.guide_mode = addon::kPresentGuidesRequired;
         target.game_frame_observed = true;
         addon::NrRecording recording;
         const auto accepted = addon::ProcessInline(gpu.list.Get(), model, &block, nullptr, &target, &recording);

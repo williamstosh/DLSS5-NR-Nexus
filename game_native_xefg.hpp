@@ -207,7 +207,8 @@ struct Slot {
   std::optional<std::array<float, 2>> source_jitter;
   bool motion_ready = true;
   std::optional<native_hdr_pair::Profile> renderer_profile;
-  std::array<ComPtr<ID3D12DescriptorHeap>, 5> renderer_heaps;
+  std::array<ComPtr<ID3D12DescriptorHeap>, 2> input_heaps;
+  std::array<ComPtr<ID3D12DescriptorHeap>, 5> output_heaps;
   bool alpha_plane = false;
   ColourMode colour_mode = ColourMode::Composited;
 };
@@ -221,7 +222,10 @@ struct Session {
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12Resource> flags;
   std::array<ComPtr<ID3D12Resource>, 5> generated;
+  DXGI_FORMAT game_format = DXGI_FORMAT_UNKNOWN;
+  ComPtr<ID3D12Resource> unpacked;
   ComPtr<ID3D12Resource> regional_composite;
+  ComPtr<ID3D12PipelineState> color_pipeline;
   ComPtr<ID3D12PipelineState> renderer_pipeline;
   std::vector<std::unique_ptr<Slot>> slots;
   size_t source_capacity = 3;
@@ -411,6 +415,35 @@ inline std::optional<Region> ColourRegion(const NVSDK_NGX_Parameter* parameters,
   return NativeFgColourWindow(parameters, desc, base_desc, window, fields);
 }
 
+inline constexpr std::array kUiFields{NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX,
+    NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UISubrectWidth,
+    NVSDK_NGX_DLSSG_Parameter_UISubrectHeight};
+inline constexpr std::array kAlphaFields{NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX,
+    NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth,
+    NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight};
+
+// The exact compositor reads .r on scalar UIAlpha and .a on colour layers.
+// An unusable optional plane must not hide a valid UI or the SDK's B/H path.
+inline NativeFgUiWindow GameUiLayer(const NVSDK_NGX_Parameter* parameters,
+                                    const D3D12_RESOURCE_DESC& base, const Region& window) {
+  for (const bool alpha : {true, false}) {
+    auto* layer = PreFgResource(parameters, alpha ? NVSDK_NGX_DLSSG_Parameter_UIAlpha : NVSDK_NGX_DLSSG_Parameter_UI);
+    if (!layer) continue;
+    const auto desc = layer->GetDesc();
+    const auto format = CodecViewFormat(ConcreteResourceFormat(desc.Format));
+    const bool scalar = format == DXGI_FORMAT_R8_UNORM || format == DXGI_FORMAT_R16_UNORM
+        || format == DXGI_FORMAT_R16_FLOAT || format == DXGI_FORMAT_R32_FLOAT;
+    const bool rgba = format == DXGI_FORMAT_A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM
+        || format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_R10G10B10A2_UNORM
+        || format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R16G16B16A16_UNORM
+        || format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+    if (!rgba && !(alpha && scalar)) continue;
+    const auto region = ColourRegion(parameters, desc, base, window, alpha ? kAlphaFields : kUiFields);
+    if (region) return {layer, *region, alpha};
+  }
+  return {};
+}
+
 // NGX's deprecated BackbufferSubrect fields cover both source and outputs.
 // The new InputBackbufferSubrect fields do not authorize an output offset.
 inline std::optional<Region> OutputRegion(const NVSDK_NGX_Parameter* parameters,
@@ -565,6 +598,50 @@ inline bool CopyInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3
   } else {
     fg_service::CopyColor(list,target->Get(),state,source,source_state,region.x,region.y,0,0,region.width,region.height);
   }
+  return true;
+}
+
+// Only the replacement paired with this NGX binding has a known normalized
+// domain. A foreign UNORM16 scene can carry a different transfer function.
+inline bool CoupledHudless(const NativePreFgBindings& prepared, ID3D12Resource* clean,
+                           DXGI_FORMAT base_format) {
+  const auto& binding = prepared.inputs[0];
+  if (!clean || binding.replacement.Get() != clean || !binding.original
+      || clean->GetDesc().Format != DXGI_FORMAT_R16G16B16A16_UNORM) return false;
+  const auto original = binding.original->GetDesc();
+  return SimpleTexture(original)
+      && fg_ui_composition::FormatFamily(original.Format) == fg_ui_composition::FormatFamily(base_format);
+}
+
+inline bool EnsureColorSurface(ID3D12Device* device, ComPtr<ID3D12Resource>* surface, const Region& region,
+                               DXGI_FORMAT format) {
+  if (*surface) {
+    const auto desc = (*surface)->GetDesc();
+    if (desc.Width == region.width && desc.Height == region.height && desc.Format == format
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) return true;
+    surface->Reset();
+  }
+  return SupportsCodecFormat(device, format)
+      && CreateScratchTexture(device, region.width, region.height, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, surface->GetAddressOf(),
+                              L"" NR_NEXUS_NAME " native FG colour conversion");
+}
+
+// The game supplies an NPS-readable image. Each owner retains a descriptor
+// heap per recording and a compact model input until its last reader retires.
+inline bool ConvertColorInput(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3D12Resource* source,
+                              const Region& region, DXGI_FORMAT format, fg_service::NativeLayerOperation operation,
+                              ID3D12PipelineState** pipeline, ID3D12DescriptorHeap** heap,
+                              ComPtr<ID3D12Resource>* surface) {
+  if ((source->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
+      || !EnsureCodecRootSignature(device)
+      || !CreateCodecPipelineState(device, __native_fg_color, pipeline, L"" NR_NEXUS_NAME " native FG colour",
+                                  "native FG colour", codec_pipeline.root_signature, true)
+      || !fg_service::EnsureNativeLayerHeap(device, heap) || !EnsureColorSurface(device, surface, region, format)) {
+    return false;
+  }
+  fg_service::DispatchNativeLayers(device, list, *pipeline, *heap, {source}, {surface->Get()}, format,
+      region.width, region.height, nullptr, {.operation = operation, .source_x = region.x, .source_y = region.y});
   return true;
 }
 
@@ -771,6 +848,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     return failed();
   }
   const Region compact{0, 0, base_window->width, base_window->height};
+  const bool sc_rgb = dst_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   constexpr auto output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   constexpr auto producer_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -792,26 +870,33 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       return {};
     };
     if (s.invalid || base_desc.Width > UINT32_MAX
-        || (dst_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM && dst_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM)) {
+        || (!sc_rgb && dst_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM
+            && dst_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && dst_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)) {
       return reject("output format or retired recorder");
+    }
+    if (sc_rgb && owner) {
+      // FP16 defaults to linear BT.709 in DXGI. Honour a contrary declaration
+      // on this output; an internal FP16 alias need not be display-linear.
+      for (const auto& [chain, stream] : present_streams) {
+        if (stream.d3d11 || !stream.prefg_target_valid
+            || (stream.output != owner && stream.application_output != owner)) continue;
+        const auto space = stream.prefg_target.hdr_color_space;
+        if (space != reshade::api::color_space::unknown && space != reshade::api::color_space::scrgb) {
+          return reject("FP16 colour is not a linear scRGB presentation");
+        }
+      }
     }
     auto* motion = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_MVecs);
     auto* depth = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_Depth);
     auto* game_hudless = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_HUDLess);
-    auto* alpha = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_UIAlpha);
-    const bool alpha_plane = alpha != nullptr;
-    if (!alpha) alpha = PreFgResource(parameters,NVSDK_NGX_DLSSG_Parameter_UI);
+    const auto ui_layer = GameUiLayer(parameters, base_desc, *base_window);
+    auto* alpha = ui_layer.resource;
+    const bool alpha_plane = ui_layer.alpha;
     const auto* hudless_identity = game_hudless ? renodx::utils::directx::NativeIdentity(game_hudless) : nullptr;
     const bool distinct_hudless = game_hudless && hudless_identity != base_identity;
     constexpr std::array hudless_fields{NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX,
         NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth,
         NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight};
-    constexpr std::array ui_fields{NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX,
-        NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UISubrectWidth,
-        NVSDK_NGX_DLSSG_Parameter_UISubrectHeight};
-    constexpr std::array alpha_fields{NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX,
-        NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth,
-        NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight};
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto describe_geometry = [](ID3D12Resource* resource, const std::optional<Region>& resolved,
                              const std::array<const char*, 4>& keys, const NVSDK_NGX_Parameter* parameters) {
@@ -858,7 +943,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     const auto source_hudless_window = (distinct_hudless
         ? ColourRegion(parameters, game_hudless->GetDesc(), base_desc, *base_window, hudless_fields)
         : std::nullopt);
-    const bool valid_hudless = source_hudless_window && compatible(game_hudless->GetDesc());
+    // The coupled NR route keeps normalized H in UNORM16 so it can recover
+    // premultiplied UI without quantizing it to the swapchain's alpha bits.
+    const bool repack_hudless = !sc_rgb && distinct_hudless && CoupledHudless(prepared, game_hudless, base_desc.Format);
+    const bool valid_hudless = source_hudless_window && (repack_hudless || compatible(game_hudless->GetDesc()));
     // With B and H but no alpha, the Intel recorder can extract UI itself.
     // Use the same BACKBUFFER_HUDLESS mode as the private Streamline provider.
     const auto colour_mode = SelectColourMode(distinct_hudless, valid_hudless, alpha != nullptr, renderer != nullptr);
@@ -890,9 +978,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       alpha = renderer->ui.Get();
     }
     const auto alpha_window = (renderer != nullptr ? std::optional(FullRegion(alpha->GetDesc()))
-        : hud && alpha ? ColourRegion(parameters,alpha->GetDesc(),base_desc,*base_window,
-                                      alpha_plane ? alpha_fields : ui_fields) : std::nullopt);
-    if (hud && (!alpha_window || !hudless_window || !compatible(game_hudless->GetDesc())
+        : hud && alpha ? std::optional(ui_layer.region) : std::nullopt);
+    if (hud && (!alpha_window || !valid_hudless
         || (!regional && (*alpha_window != FullRegion(alpha->GetDesc())
                          || *hudless_window != FullRegion(game_hudless->GetDesc()))))) {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -902,7 +989,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         std::ostringstream evidence;
         evidence << "native XeSS HUD input: B=" << describe_geometry(base,base_window,backbuffer_fields,parameters)
                  << " H=" << describe_geometry(game_hudless,hudless_window,hudless_fields,parameters)
-                 << " A=" << describe_geometry(alpha,alpha_window,alpha_plane ? alpha_fields : ui_fields,parameters)
+                 << " A=" << describe_geometry(alpha,alpha_window,alpha_plane ? kAlphaFields : kUiFields,parameters)
                  << " alpha_plane=" << alpha_plane << " regional=" << regional << " count=" << count;
         LogPresent(reshade::log::level::info,evidence.str());
       }
@@ -953,12 +1040,15 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     const bool continuing_output = s.group_output == owner && s.history_epoch == history_epoch;
     const bool continuing_viewport = s.base_window == *base_window;
     const bool sequence = !frame_id || !s.frame_id || frame_id == s.frame_id + 1;
+    // The private Intel recorder takes a format, not a swapchain or a
+    // SetColorSpace1 call. Its HDR colour inputs and outputs are RGB10A2 PQ.
     const recording::Configuration requested{
-        .width = compact.width, .height = compact.height, .format = dst_desc.Format,
+        .width = compact.width, .height = compact.height,
+        .format = (sc_rgb ? DXGI_FORMAT_R10G10B10A2_UNORM : dst_desc.Format),
         .flags = (GetUInt(parameters,NVSDK_NGX_DLSSG_Parameter_DepthInverted) != 0 ? 1u : 0u) | (jittered && !normalize_jitter ? 16u : 0u),
         .interpolations = capacity,
     };
-    if (s.model.Ready() && s.model.Format() != requested) {
+    if (s.model.Ready() && (s.model.Format() != requested || s.game_format != dst_desc.Format)) {
       Release(handle);
       return {};
     }
@@ -982,6 +1072,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       return reject("caller snapshot aliases writable colour");
     }
     if (!PrepareImages(&s, requested)) { s.invalid = true; return reject("Intel context or output flags"); }
+    s.game_format = dst_desc.Format;
     // A failed growth affects only groups that need the missing image. The
     // already allocated lower rates remain usable on the same context.
     for (uint32_t i = 0; i < count; ++i) {
@@ -1043,12 +1134,18 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     }
     auto& target = *next;
     target.renderer_profile = std::nullopt;
-    if (renderer != nullptr) {
+    if (renderer != nullptr || sc_rgb) {
       for (uint32_t index = 0; index < count; ++index) {
-        if (!fg_service::EnsureNativeLayerHeap(s.device.Get(), target.renderer_heaps[index].GetAddressOf())) {
-          return reject("renderer HUD descriptors");
+        if (!fg_service::EnsureNativeLayerHeap(s.device.Get(), target.output_heaps[index].GetAddressOf())) {
+          return reject("generated colour descriptors");
         }
       }
+    }
+    // One compact decoded I suffices. The session's model recording orders
+    // the complete conversion and compositing work across phases and queues.
+    if (sc_rgb && (hud || regional)
+        && !EnsureColorSurface(s.device.Get(), std::addressof(s.unpacked), compact, dst_desc.Format)) {
+      return reject("generated scRGB staging");
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.slot=timing.Now();
@@ -1067,7 +1164,18 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
 #endif
                        );
     };
-    if (!snapshot(clean,clean_state,0,false,regional ? std::addressof(*hudless_window) : nullptr)
+    const auto capture_color = [&](ID3D12Resource* source, D3D12_RESOURCE_STATES state,
+                                   size_t destination, const Region& region) {
+      if (!sc_rgb && (!repack_hudless || source != game_hudless)) {
+        return snapshot(source, state, destination, false, &region);
+      }
+      auto& heap = target.input_heaps[destination == 0 ? 0 : 1];
+      using Operation = fg_service::NativeLayerOperation;
+      return ConvertColorInput(list, s.device.Get(), source, region, requested.format,
+          sc_rgb ? Operation::SCRGB_TO_PQ : Operation::REPACK, s.color_pipeline.GetAddressOf(),
+          heap.GetAddressOf(), std::addressof(target.owned[destination]));
+    };
+    if (!capture_color(clean, clean_state, 0, *hudless_window)
         || !snapshot(depth,producer_state,1,true)
         || !snapshot(motion,producer_state,2)) return reject("guide snapshots");
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1089,7 +1197,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     } else if (extract_hud) {
       // Both B and H are the actual caller inputs after the pre-FG edit.
       // Mixing an unedited H with edited B would misclassify NR as UI.
-      if (!snapshot(game_hudless, producer_state, 5, false, std::addressof(*source_hudless_window))) {
+      if (!capture_color(game_hudless, producer_state, 5, *source_hudless_window)) {
         return reject("SDK HUD-less color snapshot");
       }
     }
@@ -1161,6 +1269,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     s.bypass=false;
   }
   if (phase != s.expected || count != s.total || s.base_identity != base_identity || s.base_window != *base_window
+      || s.game_format != dst_desc.Format
       || s.group_output != owner || (s.frame_id && frame_id && s.frame_id != frame_id)) {
     if (phase != s.expected || count != s.total) ExplainAdmission("nonsequential phase index or count");
     if (s.base_identity != base_identity || s.base_window != *base_window) ExplainAdmission("phase changed original backbuffer or viewport");
@@ -1216,10 +1325,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   };
   auto* generated=s.generated[phase-1].Get();
   submission::TrackUse(list,&s);
-  if (s.current && s.current->renderer_profile
-      && (ConcreteResourceFormat(dst_desc.Format) != DXGI_FORMAT_R10G10B10A2_UNORM
+  const bool direct_decode = sc_rgb && !regional && s.current && s.current->colour_mode != ColourMode::RecomposeHud;
+  if ((direct_decode || (s.current && s.current->renderer_profile))
+      && ((!direct_decode && ConcreteResourceFormat(dst_desc.Format) != DXGI_FORMAT_R10G10B10A2_UNORM)
           || (dst_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)) {
-    ExplainAdmission("renderer HUD phase has no writable interpolation view");
+    ExplainAdmission("no writable interpolation view for the colour pass");
     // NGX can present the real frame without consuming this I. Do not
     // transition or copy to a target for which the UAV state is illegal.
     if (!flags) return failed();
@@ -1257,13 +1367,24 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   timing.model=timing.Now();
   gpu.Mark(2);
 #endif
+  if (sc_rgb) {
+    // Decode before applying UI. Its alpha and the original B/H residual are
+    // defined in the game's domain, never in the private PQ representation.
+    auto* decoded = (direct_decode ? output : s.unpacked.Get());
+    Transition(list, generated, output_state, read);
+    fg_service::DispatchNativeLayers(s.device.Get(), list, s.color_pipeline.Get(), current.output_heaps[phase-1].Get(),
+        {generated}, {decoded}, dst_desc.Format, compact.width, compact.height, nullptr,
+        {.operation = fg_service::NativeLayerOperation::PQ_TO_SCRGB, .output_state = (direct_decode ? output_state : read)});
+    Transition(list, generated, read, output_state);
+    generated = decoded;
+  }
   if (current.renderer_profile) {
     const std::array sources{current.owned[3].Get(), current.owned[5].Get(), generated,
                              current.owned[6].Get(), current.owned[4].Get()};
     const std::array<ID3D12Resource*, 2> targets{output, nullptr};
     Transition(list, generated, output_state, read);
     Transition(list, output, output_state, read);
-    fg_service::DispatchNativeLayers(s.device.Get(), list, s.renderer_pipeline.Get(), current.renderer_heaps[phase-1].Get(),
+    fg_service::DispatchNativeLayers(s.device.Get(), list, s.renderer_pipeline.Get(), current.output_heaps[phase-1].Get(),
         sources, targets, DXGI_FORMAT_R10G10B10A2_UNORM, compact.width, compact.height, &*current.renderer_profile);
     Transition(list, output, read, output_state);
     Transition(list, generated, read, output_state);
@@ -1274,10 +1395,14 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     const bool copy_composite = regional;
     const NativeFgCompositeTarget write{copy_composite ? s.regional_composite.Get() : output,
                                         output_state,&composited_in_place};
-    Transition(list,generated,output_state,read);
+    if (!sc_rgb) {
+      Transition(list, generated, output_state, read);
+    }
     const auto ready=ComposePresentPreFg(list,parameters,current.owned[3].Get(),current.owned[5].Get(),
                                        current.owned[3]->GetDesc(),read,generated,&layer,&write);
-    Transition(list,generated,read,output_state);
+    if (!sc_rgb) {
+      Transition(list, generated, read, output_state);
+    }
     if (composited_in_place) ++s.direct_composites;
     if (ready != 0) {
       ExplainAdmission("HUD composition failed at an admitted phase");
@@ -1291,9 +1416,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       if (output_outside == OutsideRegion::CopyBase) copy_base(output, *out_window, output_outside);
       copy(output, *out_window, write.image, output_state, compact);
     }
-  } else {
+  } else if (!direct_decode) {
     if (output_outside == OutsideRegion::CopyBase) copy_base(output, *out_window, output_outside);
-    copy(output, *out_window, generated, output_state, compact);
+    copy(output, *out_window, generated, sc_rgb ? read : output_state, compact);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   timing.composition=timing.Now();
@@ -1301,6 +1426,42 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   gpu.Mark(3);
 #endif
   ++s.phases_recorded;
+  namespace lv = ui::layer_view;
+  if (phase == 1 && lv::ObserveWanted(lv::Reader::FG)) {
+    try {
+      const auto plane = [](const recording::Image& image) {
+        return lv::Dx12Plane(image.resource, image.x, image.y, image.width, image.height);
+      };
+      const auto m = plane(current.input.motion);
+      const auto d = plane(current.input.depth);
+      const auto c = plane(current.input.hudless.resource ? current.input.hudless : current.input.color);
+      const bool inverted = (s.model.Format().flags & XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH) != 0;
+      lv::Details details{.api = lv::Api::DX12, .consumer = lv::Reader::FG,
+          .device = reinterpret_cast<uintptr_t>(s.device.Get()), .context = reinterpret_cast<uintptr_t>(handle),
+          .color = c.resource, .epoch = history_epoch, .sequence = s.frame_id,
+          .motion = m, .depth = d, .motion_scale_x = current.input.motion_scale[0], .motion_scale_y = current.input.motion_scale[1],
+          .jitter_x = current.input.jitter[0], .jitter_y = current.input.jitter[1], .jitter_known = true,
+          .reset = current.input.reset != 0, .depth_direction_known = true, .depth_near_one = inverted, .camera_known = true,
+          .camera = current.input.projection, .render_width = m.region.width, .render_height = m.region.height,
+          .output_width = c.region.width, .output_height = c.region.height};
+      lv::Inputs view{.depth = d.region, .motion = m.region, .current = c.region,
+          .motion_to_uv_x = m.region.width ? details.motion_scale_x / m.region.width : 0.f,
+          .motion_to_uv_y = m.region.height ? details.motion_scale_y / m.region.height : 0.f,
+          .depth_direction_known = true, .depth_near_one = inverted};
+      if (lv::Wanted(lv::Reader::FG)) {
+        ComputeStateEnvelope state(list);
+        state.StopCapture();
+        const bool restore = state.CanInject();
+        if (restore) state.MarkInjectionCommandsRecorded();
+        const InjectedCommandScope injected;
+        lv::ObserveBorrowedDx12(list, details, view,
+            {.depth = lv::Dx12Read(d, true), .motion = lv::Dx12Read(m), .current = lv::Dx12Read(c)},
+            {read, read, read}, restore);
+      } else {
+        lv::PublishDetails(details);
+      }
+    } catch (...) {}
+  }
   if (phase == count) {
     ++s.groups_recorded;
     CompleteGroup(handle, owner, history_epoch, count + 1, SteadyNowNs());

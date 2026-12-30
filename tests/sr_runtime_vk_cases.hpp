@@ -446,6 +446,113 @@ void Native(dlaa::RuntimeVk* runtime, dlaa::ScratchVk& scratch,
 
 #include "sr_vk_borrowed_core_cases.hpp"
 
+// These are the production import formats. Only the input pixels and their
+// provenance are synthetic. The graphics commands and NGX calls are real.
+void CheckPresentSr(vk_test::Device& device, const std::shared_ptr<dlaa::RuntimeVk>& runtime,
+                    const dlaa::ApiVk& core, const std::array<Image, 4>& colors,
+                    const Image& depth, const Image& plane, const Image& flow, const Image& attachment) {
+  namespace scene = renodx::addons::dlss5::scene_feed;
+  namespace backend = renodx::addons::dlss5::temporal_backend;
+  namespace input = backend::vulkan;
+  const auto& owner = runtime->device;
+  const input::Device native{.instance = owner.instance, .physical = owner.physical, .device = owner.device,
+      .instance_proc = owner.instance_proc, .device_proc = owner.device_proc,
+      .game_queue = owner.queue, .queue_family = probe->gpu.queue_family};
+  constexpr VkExtent2D extent{INPUT_W, INPUT_H};
+  input::Source source{.window = {.device = owner.device}, .queue = owner.queue, .color = colors[0].Native(),
+      .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .extent = extent, .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+      .color_space = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, .source_epoch = 1, .source_sequence = 1,
+      .visible = {.extent = extent}};
+  vk::NativeDlaaWindow window(native, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                              VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, sr::ReadSettings());
+  struct Binding {
+    decltype(dlaa::ApiVk::evaluate) next;
+    const Image* motion;
+    const Image* depth;
+    uint32_t calls;
+    bool matched;
+  };
+  static thread_local Binding binding;
+  // Feature creation runs on the production worker. Give it Core directly,
+  // without the game dispatch fixture's thread-local callbacks.
+  const auto saved = std::exchange(runtime->api, core);
+  runtime->api.evaluate = +[](VkCommandBuffer commands, const NVSDK_NGX_Handle* handle,
+                              const NVSDK_NGX_Parameter* params, PFN_NVSDK_NGX_ProgressCallback callback) {
+    auto* block = const_cast<NVSDK_NGX_Parameter*>(params);
+    const auto matches = [&](const char* key, const Image& image) {
+      void* value = nullptr;
+      if (NVSDK_NGX_FAILED(block->Get(key, &value)) || !value) return false;
+      const auto& resource = *static_cast<const NVSDK_NGX_Resource_VK*>(value);
+      const auto& actual = resource.Resource.ImageViewInfo;
+      const auto& expected = image.ngx.Resource.ImageViewInfo;
+      return resource.Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW && !resource.ReadWrite
+          && actual.Image == expected.Image && actual.ImageView == expected.ImageView && actual.Format == expected.Format
+          && actual.Width == INPUT_W && actual.Height == INPUT_H;
+    };
+    float x = 0.f, y = 0.f;
+    ++binding.calls;
+    binding.matched = matches(NVSDK_NGX_Parameter_MotionVectors, *binding.motion)
+        && matches(NVSDK_NGX_Parameter_Depth, *binding.depth)
+        && NVSDK_NGX_SUCCEED(block->Get(NVSDK_NGX_Parameter_MV_Scale_X, &x)) && x == float(INPUT_W)
+        && NVSDK_NGX_SUCCEED(block->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &y)) && y == float(INPUT_H);
+    return binding.next(commands, handle, params, callback);
+  };
+  try {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    auto status = window.Prepare(runtime, &device, source);
+    while (status.result == dlaa::ResultVk::BUSY && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      status = window.Prepare(runtime, &device, source);
+    }
+    if (status.result != dlaa::ResultVk::READY) {
+      std::cout << "VK_SR Present prepare=" << (status.reason ? status.reason : "unknown")
+                << " sdk=" << status.sdk << " vk=" << status.native << std::endl;
+    }
+    Check(status.result == dlaa::ResultVk::READY, "prepare the actual Vulkan Present DLAA session");
+    for (size_t i = 0; i < colors.size(); ++i) {
+      const auto& motion_image = i >= 2 ? flow : probe->motion;
+      const auto& depth_image = i == 1 ? plane : i == 3 ? attachment : depth;
+      source.color = colors[i].Native();
+      source.source_sequence = i + 1;
+      binding = {.next = core.evaluate, .motion = &motion_image, .depth = &depth_image};
+      input::EstimateReceipt receipt{.guides = {
+          .motion = motion_image.Native(), .motion_view = motion_image.ngx.Resource.ImageViewInfo.ImageView,
+          .depth = depth_image.Native(), .depth_view = depth_image.ngx.Resource.ImageViewInfo.ImageView,
+          .extent = extent, .motion_layout = source.layout, .depth_layout = source.layout,
+          .source_epoch = source.source_epoch, .source_sequence = source.source_sequence,
+          .motion_ready = true, .depth_ready = true},
+          .motion_source = i >= 2 ? backend::MotionSourceDx12::AMD_ESTIMATED : backend::MotionSourceDx12::NATIVE,
+          .guides_submitted = true, .native_motion = i < 2, .native_depth = i != 1,
+          .depth = {.source = i == 1 ? input::DepthSource::FIXED_PLANE : input::DepthSource::NATIVE,
+                    .native_source = i == 3 ? scene::Source::DISCOVERED : scene::Source::GAME}};
+      const auto origin = vk::SceneDepth(receipt.depth);
+      Check(origin == (i == 1 ? scene::Source::PLANE : i == 3 ? scene::Source::DISCOVERED : scene::Source::GAME),
+            "a normalized attachment keeps its own origin at Present SR");
+      if (i == 1) {
+        auto stale = receipt;
+        --stale.guides.source_sequence;
+        Check(!window.Record(&device, source, stale, 16.f).submitted_rgb && !binding.calls,
+              "a previous source cannot cause a second SR evaluation");
+      }
+      const auto write = window.Record(&device, source, receipt, 16.f);
+      std::cout << "VK_SR Present NATIVE_NGX synthetic_input=" << (i >= 2 ? "flow+" : "game+") << scene::Name(origin)
+                << " calls=" << binding.calls << " exact_views_and_scale=" << binding.matched
+                << " sdk=" << write.status.sdk << " vk=" << write.status.native
+                << " reason=" << (write.status.reason ? write.status.reason : "ready") << std::endl;
+      Check(write.submitted_rgb && write.status.result == dlaa::ResultVk::READY && binding.calls == 1 && binding.matched,
+            "one real Present SR evaluation binds the chosen motion and depth from the primary import");
+      vk_test::Require(probe->gpu.DeviceProc<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(owner.queue), "finish Present SR");
+    }
+  } catch (...) {
+    window.Retire(true);
+    runtime->api = saved;
+    throw;
+  }
+  const bool retired = window.Retire(true);
+  runtime->api = saved;
+  Check(retired && !runtime->outputs, "retire every Present SR command before testing game SDK hooks");
+}
+
 enum class Case { RUNTIME, AMD, INTEL };
 
 void Run(const wchar_t* project_id_path, Case test) {
@@ -576,12 +683,13 @@ void Run(const wchar_t* project_id_path, Case test) {
     addon::color_strength = 1.f;
     addon::look_mode = false;
     addon::look_accumulation_mode = 0;
-    const auto image = [&](api::format format, VkFormat native, bool output = false) {
+    const auto image = [&](api::format format, VkFormat native, bool output = false, bool present = false) {
       const auto width = output ? OUTPUT_W : INPUT_W;
       const auto height = output ? OUTPUT_H : INPUT_H;
       Image result{};
       Check(device.create_resource({width, height, 1, 1, format, 1, api::memory_heap::gpu_only,
-              Usage::unordered_access | Usage::shader_resource | Usage::copy_dest | Usage::copy_source},
+              Usage::unordered_access | Usage::shader_resource | Usage::copy_dest | Usage::copy_source
+                  | (present ? Usage::render_target : Usage::undefined)},
               nullptr, Usage::undefined, &result.resource)
           && device.create_resource_view(result.resource, Usage::undefined,
                  api::resource_view_desc(format), &result.view), "allocate Vulkan SR image and view");
@@ -620,7 +728,31 @@ void Run(const wchar_t* project_id_path, Case test) {
     upload(state.color, colors);
     upload(state.motion, motion);
     upload(state.depth, depth);
-    SubmitAndWait(*gpu);
+    if (use_core) {
+      std::array<Image, 4> targets{};
+      for (auto& target : targets) {
+        target = image(api::format::r16g16b16a16_float, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
+        upload(target, colors);
+      }
+      auto normalized = image(api::format::r16_float, VK_FORMAT_R16_SFLOAT);
+      auto plane = image(api::format::r16_float, VK_FORMAT_R16_SFLOAT);
+      auto flow = image(api::format::r16g16_float, VK_FORMAT_R16G16_SFLOAT);
+      auto attachment = image(api::format::r16_float, VK_FORMAT_R16_SFLOAT);
+      std::vector<uint16_t> z(depth.size());
+      std::ranges::transform(depth, z.begin(), [](float value) {
+        return DirectX::PackedVector::XMConvertFloatToHalf(1.f - value);
+      });
+      upload(normalized, z);
+      upload(plane, std::vector<uint16_t>(depth.size(), 0x3800));
+      upload(flow, std::vector<uint16_t>(motion.size(), 0));
+      // A distinct synthetic view exercises the real SDK binding. The D24S8
+      // transfer and AMD producer are covered by the guide-return fixture.
+      upload(attachment, std::vector<uint16_t>(depth.size(), 0x3600u));
+      SubmitAndWait(*gpu);
+      CheckPresentSr(device, runtime, core_api, targets, normalized, plane, flow, attachment);
+    } else {
+      SubmitAndWait(*gpu);
+    }
 
     auto previous = Usage::undefined;
     const auto start_frame = [&] {

@@ -108,6 +108,9 @@ foreach ($taskFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
 # Temporal files come from this exact candidate tree, not a mutable game
 # installation or a different build. The lock checks vendor/model identities;
 # the companion loads from the same private directory as its CRT and vendor DLLs.
+. (Join-Path $PSScriptRoot 'gameinput-package.ps1')
+$taskGameInput = Read-GameInputBuild $taskRoot $taskBinaryDirectory
+foreach($taskGameInputFile in $taskGameInput.files.Keys){$taskFiles[$taskGameInputFile]=$taskGameInput.files[$taskGameInputFile]}
 $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
 $taskCompanionName = 'NR-Nexus/nexus-temporal.dll'
 $taskCompanion = Join-Path $taskBinaryDirectory $taskCompanionName
@@ -116,7 +119,7 @@ $taskFiles[$taskCompanionName] = [IO.File]::ReadAllBytes($taskCompanion)
 if ($taskFiles[$taskCompanionName].Length -lt 64 -or [BitConverter]::ToUInt16($taskFiles[$taskCompanionName], 0) -ne 0x5a4d) {
     throw 'Temporal companion is not a PE DLL.'
 }
-$taskTemporalRuntimes = @($taskTemporalLock.redistributables) + @($taskTemporalLock.depth.runtime_files | Where-Object package -clike '*.dll')
+$taskTemporalRuntimes = @($taskTemporalLock.redistributables) + @($taskTemporalLock.inference_runtime.runtime_files)
 foreach ($taskTemporalInput in $taskTemporalRuntimes) {
     if ($taskTemporalInput.package -cnotmatch '^NR-Nexus/[a-zA-Z0-9_.-]+\.dll$') {
         throw "Invalid private runtime destination: $($taskTemporalInput.package)"
@@ -140,6 +143,7 @@ foreach ($taskTemporalLicense in $taskTemporalLock.licenses) {
     $taskFiles[$taskTemporalLicense.package] = [IO.File]::ReadAllBytes($taskLicensePath)
 }
 $taskTemporalSummary = [ordered]@{
+    GameInput = [ordered]@{Version=$taskGameInput.version;ArchiveSha256=$taskGameInput.archiveSha256;Files=@($taskGameInput.files.Keys)}
     FidelityFX = [ordered]@{Version = $taskTemporalLock.fidelityfx.version; Commit = $taskTemporalLock.fidelityfx.commit}
     DlssSR = [ordered]@{Version = $taskTemporalLock.dlss_sr.version; Commit = $taskTemporalLock.dlss_sr.commit}
     Depth = [ordered]@{Missing = 'fixed-plane'; ModelBundled = $false}
@@ -262,12 +266,26 @@ if ($taskMonitorLicenseHash -ine $taskMonitorLock.files.'LICENSE.txt') {
     throw 'PresentMon license differs from the pinned upstream license.'
 }
 $taskFiles[$taskMonitorLicense] = $taskMonitorLicenseBytes
+$taskMonitorVendor = Get-Content -LiteralPath (Join-Path $taskRoot 'tools/presentmon/provider-sources.json') -Raw | ConvertFrom-Json
+$taskMonitorProviderInputs = @(
+    foreach ($entry in $taskMonitorVendor.files | Where-Object { $_.path -match '^vendor/([^/]+)/LICENSE$' }) {
+        $name = 'NR-Nexus/monitor/licenses/' + $entry.path.Split('/')[1].ToUpperInvariant() + '.txt'
+        $path = Join-Path $taskBinaryDirectory $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing PresentMon provider license: $name" }
+        $bytes = [IO.File]::ReadAllBytes($path)
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+        if ($hash -ine $entry.sha256) { throw "PresentMon provider license differs: $name" }
+        $taskFiles[$name] = $bytes
+        [ordered]@{ package = $name; sha256 = $hash }
+    }
+)
 $taskTemporalSummary['PresentMon'] = [ordered]@{
     Version = $taskMonitorLock.version
     Commit = $taskMonitorLock.commit
     Inputs = @(
         [ordered]@{ package = $taskMonitorExe; sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskMonitorBytes)) },
         [ordered]@{ package = $taskMonitorLicense; sha256 = $taskMonitorLicenseHash }
+        $taskMonitorProviderInputs
     )
 }
 
@@ -382,6 +400,21 @@ foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
 Assert-PinnedRepository $taskHost $taskLock.host.commit
 $taskFiles['NR-Nexus/licenses/RenoFX/LICENSE'] = [IO.File]::ReadAllBytes((Join-Path $taskRoot 'third_party/renofx/LICENSE'))
 if (-not $taskFiles['NR-Nexus/licenses/RenoFX/LICENSE'].Length) { throw 'Empty RenoFX license.' }
+foreach ($taskSceneSource in 'mfg-unlocker','visage-dlss','stray-dlss','reno-mfg-unlock') {
+    $taskSceneNotice = [IO.File]::ReadAllBytes((Join-Path $taskRoot "third_party/$taskSceneSource/LICENSE"))
+    if (-not $taskSceneNotice.Length) { throw "Empty Scene Feed license text for $taskSceneSource." }
+    $taskFiles["NR-Nexus/licenses/$taskSceneSource/LICENSE"] = $taskSceneNotice
+}
+# Keep the offline snapshot and its notices together in Full and Core.
+foreach ($taskName in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'scene-database-files.txt')) {
+    $taskPath = "NR-Nexus/Database/$taskName"
+    $taskDatabaseBytes = [IO.File]::ReadAllBytes((Join-Path $taskBinaryDirectory $taskPath))
+    if (!$taskDatabaseBytes.Length -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskDatabaseBytes)) -cne
+        (Get-FileHash -LiteralPath (Join-Path $taskRoot "database/$taskName")).Hash) {
+        throw "Scene Feed database differs from the source: $taskName"
+    }
+    $taskFiles[$taskPath] = $taskDatabaseBytes
+}
 $taskFiles['licenses/RenoDX/LICENSE'] = Read-PinnedFile $taskHost $taskLock.host.commit 'LICENSE'
 $taskHostNotices = foreach ($taskHeader in @(
     'src/utils/directx.hpp', 'src/utils/float16.hpp', 'src/utils/path.hpp', 'src/utils/vtable.hpp',

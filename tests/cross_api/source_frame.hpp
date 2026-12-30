@@ -52,19 +52,21 @@ class Pattern {
     uint32_t left, top, right, bottom;
   };
 
-  static Box Foreground(Size size, uint32_t pan) {
+  static Box Foreground(Size size, uint32_t pan, bool camera = false) {
     const uint32_t span = size.width / 6U;
-    const uint32_t travel = size.width - span - 64U;
+    uint32_t travel = size.width - span - 64U;
+    if (camera) travel -= travel % 3U;  // Turn on an exact pixel of the distant texture.
     const uint32_t phase = pan * 3U % (travel * 2U);
     const uint32_t start = 32U + std::min(phase, travel * 2U - phase);
     return {start, size.height / 3U, start + span, size.height * 2U / 3U};
   }
 
-  void Draw(void* data, uint32_t pitch, Size size, uint32_t frame, bool still) const {
+  void Draw(void* data, uint32_t pitch, Size size, uint32_t frame, bool still, bool camera = false) const {
     Check(data && size.width >= 264 && size.height >= 64 && pitch / 4U >= size.width && pitch % 4U == 0,
           "invalid source dimensions or row pitch");
     const uint32_t pan = (still ? 0 : frame);
-    const auto box = Foreground(size, pan);
+    const auto box = Foreground(size, pan, camera);
+    const auto scroll = camera ? TILE - ((box.left - 32U) / 3U) % TILE : pan;
     const auto shadow = Pack(0xffde8438U);
     const auto highlight = Pack(0xffffcc66U);
     for (uint32_t y = 0; y < size.height; ++y) {
@@ -72,7 +74,7 @@ class Pattern {
       const auto* source = tile_.data() + y % TILE * TILE;
       uint32_t x = 0;
       while (x < size.width) {
-        const uint32_t offset = (x + pan) % TILE;
+        const uint32_t offset = (x + scroll) % TILE;
         const uint32_t count = std::min(size.width - x, TILE - offset);
         std::memcpy(row + x, source + offset, count * sizeof(uint32_t));
         x += count;
@@ -85,6 +87,11 @@ class Pattern {
       if (y < 32U || y >= size.height - 32U) {
         std::fill_n(row, 32, Pack(y < 32U ? 0xffff0000U : 0xff0000ffU));
         std::fill_n(row + size.width - 32U, 32, Pack(y < 32U ? 0xff00ff00U : 0xffffff00U));
+      }
+      if (camera && y >= size.height - 20U && y < size.height - 12U) {
+        // The bottom-center stamp witness in visible_probe.cpp is a screen-space marker.
+        const uint32_t left = (size.width - 192U) / 2U;
+        for (uint32_t i = left; i < left + 192U; ++i) row[i] = source[(i + pan) % TILE];
       }
       if (y >= 8U && y < 24U) {
         // 24-bit frame index, least significant bit on the left.

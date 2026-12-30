@@ -30,6 +30,7 @@ $taskExpectedLine = "$taskHash  $taskName"
 if ([IO.File]::ReadAllText($taskChecksum).Trim() -cne $taskExpectedLine) { throw 'Archive SHA-256 sidecar mismatch.' }
 # Keep the verified sidecar inside the build artifacts, not on the public release.
 $taskFiles = @($taskArchive)
+if ($taskNotes.HighlightsPath) { $taskFiles += $taskNotes.HighlightsPath }
 # The exact tag checkout opts into split publication only after a stable RHI
 # release has shipped support. Old tags lacking this file stay full-only.
 $taskPolicy = & (Join-Path $PSScriptRoot 'release-assets-policy.ps1') -SourceRoot $taskSourceRoot
@@ -51,6 +52,15 @@ if ($null -ne $taskPolicy.MinimumReleasedRhiVersion) {
     } else {
         & (Join-Path $PSScriptRoot 'check-rhi-package.ps1') -ManifestPath $taskManifestPath
     }
+}
+if ($taskPolicy.ManagerAssetSchema -eq 1) {
+    $managerDir=Split-Path -Parent $taskArchive
+    $manager=Join-Path $managerDir "NR-Nexus-Manager-v$($taskVersion.Version)-$($taskSource.Substring(0,8)).exe"
+    & (Join-Path $PSScriptRoot 'check-nnm-release.ps1') -Path $manager -ReceiptPath ($manager+'.receipt.json') -Version $taskVersion.Version -Source $taskSource | Out-Null
+    $managerChecksum = $manager + '.sha256'
+    $managerHash = (Get-FileHash -LiteralPath $manager -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ([IO.File]::ReadAllText($managerChecksum).Trim() -cne "$managerHash  $([IO.Path]::GetFileName($manager))") { throw 'Manager SHA-256 sidecar mismatch.' }
+    $taskFiles += $manager, $managerChecksum
 }
 $taskHeaders = @{
     Authorization = "Bearer $env:GH_TOKEN"

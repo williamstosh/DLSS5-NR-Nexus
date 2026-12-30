@@ -16,15 +16,18 @@
 #include <type_traits>
 
 #include "../version.h"
+#include "../temporal/scene_layer_rule.hpp"
 #include "capture.hpp"
 #include "fullscreen_mode.hpp"
 #include "memory.hpp"
+#include "scene_camera.hpp"
+#include "scene_transport.hpp"
 #include "source_tuning.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
 inline constexpr uint32_t WIRE_MAGIC = 0x4258524e;  // NRXB
-inline constexpr uint32_t WIRE_VERSION = 8;
+inline constexpr uint32_t WIRE_VERSION = 11;
 
 enum class DepthDemand : LONG { NONE = 0, AUTO = 1, FLOAT32 = 2 };
 
@@ -79,7 +82,54 @@ struct DepthFrame {
   uint8_t reversed = 0;
   uint8_t before_clear = 0;
   uint16_t reserved = 0;
+  SceneProjection camera;
 };
+
+// Optional fields travel with the source color and its ready fence. A
+// decoded field is already in previous UV minus current UV, without jitter.
+// Decoded fields share the active render extent. Legacy depth fills its own plane.
+enum class MotionKind : uint8_t { NONE, DISCOVERED, RECONSTRUCTED };
+
+struct SceneFrame {
+  uint64_t motion = 0, reference = 0;
+  uint32_t width = 0, height = 0;
+  float jitter_u = 0.f, jitter_v = 0.f;
+  MotionKind kind = MotionKind::NONE;
+  // Phase in source UV. 1 is measured, 2 was applied to the source raster.
+  uint8_t jitter_known = 0, camera_known = 0, has_depth = 0;
+  // Optional unjittered row-vector transforms. The relative transform
+  // refers to "reference", never to an arbitrary previous displayed frame.
+  std::array<float, 16> clip_to_previous{}, view_to_clip{};
+  // Carrier-local only. The wire carries raw M's extent on MotionCandidate.
+  // Preserve the source D rectangle when decoded M occupies a different one.
+  static constexpr uint8_t SEPARATE_DEPTH = 2;
+  uint16_t depth_width = 0, depth_height = 0;
+};
+
+// Raw game vectors are private to the color-reprojection audit. They
+// never enter SceneDelivery until decoding succeeds.
+struct MotionCandidate {
+  uint64_t texture = 0, key = 0, reference = 0;
+  uint32_t width = 0, height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+
+// Each typed candidate needs its own persistent handle per slot, even
+// when two formats occupy the same number of bytes.
+inline constexpr std::array MOTION_FORMATS{
+    DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R16G16B16A16_SNORM,
+    DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16_SNORM};
+
+inline constexpr size_t MotionFormatIndex(DXGI_FORMAT format) noexcept {
+  for (size_t i = 0; i < MOTION_FORMATS.size(); ++i) {
+    if (MOTION_FORMATS[i] == format) return i;
+  }
+  return MOTION_FORMATS.size();
+}
+
+inline bool MotionFormat(DXGI_FORMAT format) noexcept {
+  return MotionFormatIndex(format) < MOTION_FORMATS.size();
+}
 
 struct Frame {
   uint64_t sequence = 0;
@@ -88,16 +138,22 @@ struct Frame {
   int64_t input_qpc = 0;
   int64_t submitted_qpc = 0;
   uint32_t input_ping = 0;
-  uint32_t reserved = 0;
+  // Previously zero (no engine hint). Never evidence of a valid vector.
+  uint32_t motion_family = 0;
   HdrMetadata hdr;
   DepthFrame depth;
+  SceneFrame scene;
+  MotionCandidate candidate;
 };
 
 struct alignas(64) Mailbox {
   volatile LONG owner = 0;
-  uint32_t reserved = 0;
+  // This v11 word was always zero. Only this marker authorizes reading
+  // the corresponding optional handle in the session's old padding.
+  static constexpr uint32_t HUDLESS = 0x3148524e;  // NRH1
+  static constexpr uint32_t NOTHING_OVER = 0x3151524e;  // NRQ1: the source colour itself, no handle
+  uint32_t layer = 0;
   Frame frame;
-  std::array<uint64_t, 2> padding{};
 
   bool Claim(Owner from, Owner to) {
     const auto expected = static_cast<LONG>(from);
@@ -138,7 +194,46 @@ struct Route {
   uint64_t wake = 0;
   std::array<uint64_t, SLOT_COUNT> textures{};
   std::array<uint64_t, SLOT_COUNT> fences{};
+  // Transport capability. Per-frame demand comes from the live session.
   uint32_t depth_enabled = 0;
+  // Optional v11 tail word. Relays may carry M, camera and HUD without a DSV.
+  static constexpr uint32_t SCENE = 0x3143534e;  // NSC1
+  uint32_t scene_channel = 0;
+};
+
+// The output is known by the Carrier's SR pass. The source owns the
+// actual game setting. Carry one complete request, never a saved setting.
+struct ScreenRequest {
+  static constexpr uint16_t AUTOMATIC = 0x8000, DELIVERED = 0x4000;
+  uint16_t width = 0, height = 0, selection = 0;
+
+  static ScreenRequest For(uint32_t w, uint32_t h, uint32_t ratio, bool automatic) noexcept {
+    if (!w || !h || w > UINT16_MAX || h > UINT16_MAX || !ratio) return {};
+    return {static_cast<uint16_t>(w), static_cast<uint16_t>(h),
+            static_cast<uint16_t>(ratio | (automatic ? AUTOMATIC : 0))};
+  }
+  uint32_t Ratio() const noexcept { return selection & 0x3fffu; }
+  bool Automatic() const noexcept { return (selection & AUTOMATIC) != 0; }
+  bool Delivered() const noexcept { return (selection & DELIVERED) != 0; }
+
+  LONG64 Pack() const noexcept {
+    return width | (LONG64{height} << 16) | (LONG64{selection} << 32);
+  }
+  static ScreenRequest Unpack(LONG64 bits) noexcept {
+    return {static_cast<uint16_t>(bits), static_cast<uint16_t>(bits >> 16), static_cast<uint16_t>(bits >> 32)};
+  }
+};
+
+// A source camera sample shares its color slot and publication. An old
+// producer leaves this v11 padding unmarked. No cross-process pointer.
+struct SceneLens {
+  enum class Kind : uint16_t { UNKNOWN, PERSPECTIVE = 0x5031, ORTHOGRAPHIC = 0x4F31 };
+  Kind kind = Kind::UNKNOWN;
+  float vertical_focal = 0.f;
+
+  static SceneLens From(float focal, bool ortho) noexcept {
+    return ortho ? SceneLens{Kind::ORTHOGRAPHIC} : focal > 0.f ? SceneLens{Kind::PERSPECTIVE, focal} : SceneLens{};
+  }
 };
 
 struct alignas(64) Session {
@@ -156,7 +251,9 @@ struct alignas(64) Session {
   // slot. An older asynchronous copy must never count as the latest image.
   alignas(8) volatile LONG64 source_sequence = 0;
   volatile LONG depth_requested = 0;
-  std::array<uint32_t, 3> padding{};
+  volatile LONG camera_requested = 0;
+  volatile LONG motion_requested = 0;
+  volatile LONG discover_requested = 0;
   volatile LONG attempted = 0;
   volatile LONG submitted = 0;
   volatile LONG busy = 0;
@@ -166,6 +263,47 @@ struct alignas(64) Session {
   GpuMemory source_gpu;
   std::array<Mailbox, SLOT_COUNT> slots{};
   SourceTuningControl source_tuning;
+  // Reuse the v11 tail padding. A peer predating the request never
+  // sets the bit and does not interpret these bytes.
+  alignas(8) mutable volatile LONG64 screen_request = 0;
+  std::array<uint64_t, SLOT_COUNT> hudless{};
+  std::array<SceneLens, SLOT_COUNT> lenses{};
+  static constexpr LONG HUDLESS = 8;
+  static constexpr LONG HUDLESS_REDRAW = 16;
+  bool RequestedHudless() const noexcept { return (discover_requested & HUDLESS) != 0; }
+  bool RequestedHudlessRedraw() const noexcept { return (discover_requested & HUDLESS_REDRAW) != 0; }
+
+  // Published with the frame, while the producer owns this mailbox.
+  void PublishHudless(uint32_t slot, uint64_t texture, bool nothing_over = false) noexcept {
+    auto& box = slots[slot];
+    box.layer = 0;
+    if (texture && RequestedHudless()) {
+      hudless[slot] = texture;
+      box.layer = Mailbox::HUDLESS;
+    } else if (nothing_over && RequestedHudless()) {
+      box.layer = Mailbox::NOTHING_OVER;
+    }
+  }
+
+  static constexpr LONG SCREEN = 4;
+  ScreenRequest RequestedScreen() const noexcept {
+    return discover_requested & SCREEN ? ScreenRequest::Unpack(InterlockedCompareExchange64(&screen_request, 0, 0))
+                                       : ScreenRequest{};
+  }
+
+  // The carrier withdraws discovery before clearing the individual requests.
+  // A legacy precision preference cannot keep an observer running on its own.
+  bool RequestedScene() const noexcept { return discover_requested != 0; }
+  // One atomic field withdraws both discovery and the optional DXVK offset.
+  static constexpr LONG MOVE_VIEWPORT = 2;
+  bool RequestedRaster() const noexcept { return (discover_requested & MOVE_VIEWPORT) != 0; }
+  bool RequestedMotion() const noexcept { return RequestedScene() && motion_requested != 0; }
+  bool RequestedCamera() const noexcept { return RequestedScene() && camera_requested != 0; }
+  DepthDemand RequestedDepth() const noexcept {
+    if (!RequestedScene()) return DepthDemand::NONE;
+    const auto request = static_cast<DepthDemand>(depth_requested);
+    return request == DepthDemand::AUTO || request == DepthDemand::FLOAT32 ? request : DepthDemand::NONE;
+  }
 
   bool ReadBudget(GpuMemory* result) const {
     if (!result || InterlockedCompareExchange(&budget_lock, 1, 0)) return false;
@@ -188,13 +326,108 @@ struct alignas(64) Session {
 
 static_assert(sizeof(NR_NEXUS_VERSION) <= sizeof(Route::product));
 static_assert(sizeof(HdrMetadata) == 32 && offsetof(HdrMetadata, value) == 4);
-static_assert(sizeof(DepthFrame) == 24 && offsetof(DepthFrame, before_clear) == 21 && offsetof(Frame, depth) == 80);
-static_assert(sizeof(Frame) == 104 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 128);
+static_assert(sizeof(DepthFrame) == 152 && offsetof(DepthFrame, camera) == 24 && offsetof(DepthFrame, before_clear) == 21 && offsetof(Frame, depth) == 80);
+static_assert(sizeof(SceneFrame) == 168 && offsetof(Frame, scene) == 232 && offsetof(SceneFrame, clip_to_previous) == 36);
+static_assert(offsetof(SceneFrame, depth_width) == 164 && offsetof(Route, scene_channel) == 252);
+static_assert(sizeof(MotionCandidate) == 40 && offsetof(Frame, candidate) == 400);
+static_assert(sizeof(Frame) == 440 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 448);
 static_assert(std::is_standard_layout_v<Session> && std::is_trivially_copyable_v<Session>);
+static_assert(offsetof(Session, lenses) == 1896 && sizeof(SceneLens) == 8);
+static_assert(offsetof(Session, hudless) == 1872 && offsetof(Mailbox, layer) == 4);
+static_assert(offsetof(Session, screen_request) == 1864 && sizeof(ScreenRequest) == 6);
 static_assert(sizeof(Route) == 256 && offsetof(Session, status) == 264 && offsetof(Session, attempted) == 320);
 static_assert(offsetof(Session, fullscreen) == 256);
 static_assert(offsetof(Session, source_sequence) == 296 && offsetof(Session, depth_requested) == 304);
-static_assert(offsetof(Session, slots) == 384 && offsetof(Session, source_tuning) == 768 && sizeof(Session) == 960);
+static_assert(offsetof(Session, slots) == 384 && offsetof(Session, source_tuning) == 1728 && sizeof(Session) == 1920);
+
+// Optional suffix of the v11 mapping. Never alter the prefix read by an
+// older peer. One claim and one completion point cover both candidates.
+struct SceneSample {
+  SceneSupplement facts;
+  DepthFrame depth;
+  MotionCandidate motion;
+  // Optional R8_UINT plane for the decoded UVs in Frame::scene.motion.
+  uint64_t coverage = 0;
+};
+
+struct SceneSlot {
+  SceneSample other;
+  MotionFeedback feedback;
+};
+
+struct SharedSession {
+  Session base;
+  static constexpr uint32_t SCENE = 0x3253434e;  // NCS2
+  uint32_t magic = SCENE, stride = sizeof(SceneSlot);
+  std::array<SceneSlot, SLOT_COUNT> extra{};
+
+  bool Extended() const noexcept { return magic == SCENE && stride == sizeof(SceneSlot); }
+};
+
+static_assert(offsetof(SharedSession, base) == 0 && offsetof(SharedSession, magic) == sizeof(Session));
+static_assert(std::is_standard_layout_v<SharedSession> && std::is_trivially_copyable_v<SharedSession>);
+static_assert(sizeof(SceneSupplement) == 72 && sizeof(MotionFeedback) == 48);
+
+// Keep both earlier mappings and their slot strides intact. These facts
+// travel under the very same mailbox claim as the resources they describe.
+struct SceneLayout {
+  uint64_t motion_layout = 0, other_motion_layout = 0;
+  scene_feed::layer_rule::Sample layer;
+  // A decoder supplied by the database can keep its live texture
+  // selected, but must not count as new proof of its binding.
+  uint64_t direct_motion = 0;
+};
+
+struct LayoutSession {
+  SharedSession shared;
+  static constexpr uint32_t LAYOUTS = 0x314c534e;  // NSL1
+  uint32_t magic = LAYOUTS, stride = sizeof(SceneLayout);
+  std::array<SceneLayout, SLOT_COUNT> layouts{};
+  bool Extended() const noexcept {
+    return shared.Extended() && magic == LAYOUTS && stride == sizeof(SceneLayout);
+  }
+};
+static_assert(offsetof(LayoutSession, shared) == 0 && offsetof(LayoutSession, magic) == sizeof(SharedSession));
+static_assert(sizeof(SceneLayout) == 72 && std::is_standard_layout_v<LayoutSession>
+              && std::is_trivially_copyable_v<LayoutSession>);
+
+// Carrier-local, one per Session. A posted image may still be waiting on
+// its fence when the next request starts. A relay may even post it later.
+struct SceneRequestWindow {
+  uint64_t retired_through = 0;
+
+  bool Withdraw(Session& session) noexcept {
+    if (!InterlockedExchange(&session.discover_requested, FALSE)) return false;
+    // BeginFrame announces the sequence before sampling field requests.
+    // Include a producer already recording, but never advance while idle.
+    retired_through = static_cast<uint64_t>(InterlockedCompareExchange64(&session.source_sequence, 0, 0));
+    return true;
+  }
+
+  SceneLens Lens(const Session& session, uint32_t slot) const noexcept {
+    return session.RequestedScene() && slot < SLOT_COUNT && session.slots[slot].frame.sequence > retired_through
+        ? session.lenses[slot] : SceneLens{};
+  }
+
+  bool NothingOver(const Session& session, uint32_t slot) const noexcept {
+    return session.RequestedHudless() && slot < SLOT_COUNT && session.slots[slot].frame.sequence > retired_through
+        && session.slots[slot].layer == Mailbox::NOTHING_OVER;
+  }
+
+  uint64_t Hudless(const Session& session, uint32_t slot) const noexcept {
+    if (!session.RequestedHudless() || slot >= SLOT_COUNT) return 0;
+    const auto& box = session.slots[slot];
+    return box.layer == Mailbox::HUDLESS && box.frame.sequence > retired_through ? session.hudless[slot] : 0;
+  }
+
+  void Filter(Frame& frame) const noexcept {
+    if (frame.sequence > retired_through) return;
+    frame.depth = {};
+    frame.scene = {};
+    frame.candidate = {};
+    frame.motion_family = 0;
+  }
+};
 
 inline int64_t Counter() {
   LARGE_INTEGER now{};
@@ -244,20 +477,59 @@ inline bool ValidFrameMetadata(const Route& route, const Frame& frame) noexcept 
   return std::memcmp(&frame.hdr.value, &empty, sizeof(empty)) == 0;
 }
 
+// These APIs use the direct D3D12 and Vulkan scene discovery paths.
+inline bool SceneCandidateApi(Api api) noexcept {
+  return api == Api::D3D9 || api == Api::D3D10 || api == Api::OPENGL
+      || api == Api::D3D12 || api == Api::VULKAN;
+}
+
 inline bool SourceDepthApi(Api api) noexcept {
-  return api == Api::D3D9 || api == Api::D3D10 || api == Api::D3D11 || api == Api::OPENGL;
+  return api == Api::D3D11 || SceneCandidateApi(api);
+}
+
+// Older DX11 producers deliver decoded fields even without DSV transport.
+// Other pre-extension relays advertise only the planes they actually export.
+inline bool SceneLayers(const Route& route) noexcept {
+  return route.api == Api::D3D11 || route.scene_channel == Route::SCENE;
+}
+
+inline bool SceneChannel(const Route& route) noexcept {
+  return route.depth_enabled == 1 || SceneLayers(route);
+}
+
+inline bool SceneCandidates(const Route& route) noexcept {
+  return SceneCandidateApi(route.api)
+      && (route.scene_channel == Route::SCENE || route.api == Api::D3D12 || route.api == Api::VULKAN);
+}
+
+inline bool ValidSceneHandle(const Route& route, uint64_t handle) noexcept {
+  if (!handle || handle >= UINT32_MAX || handle == route.source || handle == route.stop || handle == route.wake) return false;
+  for (uint32_t i = 0; i < SLOT_COUNT; ++i) {
+    if (handle == route.textures[i] || handle == route.fences[i]) return false;
+  }
+  return true;
+}
+
+inline bool ActiveSceneRegion(const Route& route, const SceneFrame& scene) noexcept {
+  return scene.width && scene.height && scene.width <= route.width && scene.height <= route.height;
+}
+
+inline bool ValidCandidate(const Route& route, const MotionCandidate& field) noexcept {
+  return SceneCandidateApi(route.api) && MotionFormat(field.format) && ValidSceneHandle(route, field.texture)
+      && field.width && field.height && field.width <= route.width && field.height <= route.height;
+}
+
+inline bool ValidMotion(const Route& route, const SceneFrame& scene) noexcept {
+  return ActiveSceneRegion(route, scene) && ValidSceneHandle(route, scene.motion)
+      && (scene.kind == MotionKind::DISCOVERED || scene.kind == MotionKind::RECONSTRUCTED);
 }
 
 // An absent or malformed optional guide must not disqualify valid color.
-inline bool ValidDepth(const Route& route, const DepthFrame& depth) noexcept {
-  if (!SourceDepthApi(route.api) || (route.api != Api::D3D11 && depth.before_clear)
-      || route.depth_enabled != 1 || !depth.texture || depth.texture >= UINT32_MAX
+inline bool ValidDepth(const Route& route, const DepthFrame& depth, bool decoded = false) noexcept {
+  if (!SourceDepthApi(route.api) || (depth.before_clear && route.api != Api::D3D11 && route.api != Api::D3D9)
+      || (!route.depth_enabled && !(route.api == Api::D3D11 && decoded)) || !ValidSceneHandle(route, depth.texture)
       || !depth.resource_generation || depth.reversed > 1 || depth.before_clear > 1 || depth.reserved
-      || (depth.format != DXGI_FORMAT_R16_FLOAT && depth.format != DXGI_FORMAT_R32_FLOAT)
-      || depth.texture == route.source || depth.texture == route.stop || depth.texture == route.wake) return false;
-  for (uint32_t i = 0; i < SLOT_COUNT; ++i) {
-    if (depth.texture == route.textures[i] || depth.texture == route.fences[i]) return false;
-  }
+      || (depth.format != DXGI_FORMAT_R16_FLOAT && depth.format != DXGI_FORMAT_R32_FLOAT)) return false;
   return true;
 }
 

@@ -130,4 +130,78 @@ void RunChainUxCases(const Check& check) {
   check(selected_pass == 3, "four narrow wrapped pass cards keep independent clickable editor selection");
   io.AddMousePosEvent(-100.f, -100.f);
   check(ui::style_depth == 0, "chain geometry leaves style stacks balanced");
+
+  constexpr const char* future_pages[] = {
+      "Overview", "Neural Rendering", "Upscaling", "Frame Gen", "General", "Diagnostics"};
+  for (int language = 0; language < 15; ++language) {
+    ui::SelectLanguage(language);
+    for (const float width : {450.f, 1000.f, 1080.f}) {
+      for (const float size : {14.f, 22.f, 26.f}) {
+        ImGui::GetStyle().FontSizeBase = size;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.f, 0.f));
+        ImGui::SetNextWindowSize(ImVec2(width, 600.f));
+        ImGui::Begin("wrapped primary navigation", nullptr, ImGuiWindowFlags_NoSavedSettings);
+        const auto start = ImGui::GetCursorScreenPos();
+        const auto avail = ImGui::GetContentRegionAvail().x;
+        ImGui::SetNextItemWidth(-1.f);
+        const float item_width = ImGui::CalcItemWidth();
+        const float full_width = (item_width - 10.f) / 6.f;
+        float longest = 0.f;
+        for (const auto* label : future_pages) {
+          longest = (std::max)(longest, ImGui::CalcTextSize(ui::Tr(label)).x);
+        }
+        const float font = ImGui::GetFontSize();
+        const float label_room = full_width - font * 1.07f
+            - (std::min)(ImGui::GetStyle().FramePadding.x, font * .25f) * 2.f;
+        int single = 0;
+        bool two = true;
+        for (const auto* label : future_pages) {
+          const float lines = ImGui::CalcTextSize(ui::Tr(label), nullptr, false, label_room).y;
+          single += lines <= font + 1.f;
+          two &= lines <= 2.f * font + 1.f;
+        }
+        const bool wrapped = longest > label_room && !(label_room >= font * 5.5f && single >= 5 && two);
+        const int columns = (wrapped ? 3 : 6);
+        const float cell = (item_width - 2.f * (columns - 1)) / columns;
+        check(ui::NavigationTabs("##navigation", future_pages, 6, 0) == -1,
+              "layout alone never changes a page");
+        const auto lo = ImGui::GetItemRectMin();
+        const auto hi = ImGui::GetItemRectMax();
+        check(std::abs(hi.x - (start.x + item_width)) <= 1.f && hi.x <= start.x + avail + 1.f,
+              "the final tab ends inside the original horizontal bounds");
+        check(std::abs(hi.x - lo.x - cell) <= 1.f && (wrapped ? lo.y > start.y : std::abs(lo.y - start.y) <= 1.f),
+              "primary pages appear in one row or two equal-width rows, never a collapsed dropdown");
+        ImGui::PushID("##navigation");
+        check(ImGui::GetItemID() == ImGui::GetID("###Diagnostics"),
+              "wrapped tabs retain stable locale-independent item identities");
+        ImGui::PopID();
+        ImGui::End();
+        ImGui::Render();
+      }
+    }
+  }
+  ui::SelectLanguage(0);
+  ImGui::GetStyle().FontSizeBase = 26.f;
+  int selected_page = -1;
+  for (int tick = 0; tick < 4; ++tick) {
+    if (tick > 0) io.AddMousePosEvent(center.x, center.y);
+    if (tick == 2) io.AddMouseButtonEvent(0, true);
+    if (tick == 3) io.AddMouseButtonEvent(0, false);
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0.f, 0.f));
+    ImGui::SetNextWindowSize(ImVec2(450.f, 600.f));
+    ImGui::Begin("narrow tab click", nullptr, ImGuiWindowFlags_NoSavedSettings);
+    ImGui::SetNextItemWidth(-1.f);
+    const int clicked = ui::NavigationTabs("##navigation", future_pages, 6, 0);
+    if (clicked >= 0) selected_page = clicked;
+    const auto lo = ImGui::GetItemRectMin();
+    const auto hi = ImGui::GetItemRectMax();
+    center = ImVec2((lo.x + hi.x) * .5f, (lo.y + hi.y) * .5f);
+    ImGui::End();
+    ImGui::Render();
+  }
+  check(selected_page == 5, "the last tab is directly clickable in a wrapped menu");
+  io.AddMousePosEvent(-100.f, -100.f);
+  check(ui::style_depth == 0, "primary tab geometry leaves style stacks balanced");
 }

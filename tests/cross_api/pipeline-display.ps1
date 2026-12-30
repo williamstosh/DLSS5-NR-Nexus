@@ -1,5 +1,16 @@
+function Assert-PipelineSourceSignal([string]$Signal, [string]$Encoding, $Binding) {
+    $space = switch ($Signal) { 'hdr10' {12} 'scrgb' {1} default {0} }
+    $format = switch ($Signal) {
+        'hdr10' {24} 'sdr10' {24} 'scrgb' {10}
+        default { if ($Encoding -ceq 'sRGB BT.709 D65 RGBA8') {28} else {87} }
+    }
+    if ($Binding.color -ne $space -or $Binding.format -ne $format) {
+        throw "Bridge signal differs from source: expected format/space $format/$space, got $($Binding.format)/$($Binding.color)."
+    }
+}
+
 function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [int]$ResetHeight, [string]$Cds,
-                                 [switch]$BridgeSource) {
+                                 [switch]$BridgeSource, [string]$ReceiptProbe) {
     $options = @()
     $level = $null
     if (($BridgeSource -and $DpiUnaware) -and ($Api -ne 'gl' -or $FullscreenMode -ne 'Follow' -or $LegacyApi -or
@@ -90,15 +101,52 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
     }
     if (!$FullscreenMode) { $source += "SourceWindowed=$([int]$SourceWindowed.IsPresent)" }
     if ($SourceSyncInterval -ge 0) { $source += "SourceSyncInterval=$SourceSyncInterval" }
+    if ($BridgeSource -and $SceneFields) {
+        $dx10 = $FixtureApi -in 'dx10','dx10.1'
+        if ($FixtureApi -notin 'dx10','dx10.1','dx11','dx12','vk' -or $LegacyApi -or $SwitchAt -or $AbruptAt -or
+                ($DepthScene -and !$dx10 -and $FixtureApi -ne 'dx12') -or ($DepthCamera -and !$dx10) -or
+                ($Signal -and $Signal -ne 'sdr8')) {
+            throw 'SceneFields needs one DXGI/Vulkan SDR8 window with clean exit, optional DX10/12 depth or DX10 camera.'
+        }
+        if ($dx10 -and $DepthSamples -gt 1) { throw 'DX10 scene MRTs and the DSV must all be single-sample.' }
+        $options += '--scene-fields'
+    }
+    if ($BridgeSource -and $SceneHud) {
+        if (!$EmbeddedFsr2 -or $FixtureApi -ne 'dx12') { throw 'SceneHud uses DX12 EmbeddedFsr2.' }
+        $options += '--scene-hud'
+    }
+    if ($SceneCutAt) {
+        if ((!$SceneFields -or $FixtureApi -ne 'dx11') -and (!$EmbeddedFsr2 -or $FixtureApi -ne 'dx12')) {
+            throw 'SceneCutAt uses DX11 SceneFields or DX12 EmbeddedFsr2.'
+        }
+        $options += @('--scene-cut-at',$SceneCutAt)
+    }
+    if ($Fsr2DepthDirection) {
+        if (!$EmbeddedFsr2 -or $FixtureApi -ne 'dx12') { throw 'Fsr2DepthDirection uses DX12 EmbeddedFsr2.' }
+        $options += @('--fsr2-depth-direction', $Fsr2DepthDirection.ToLowerInvariant())
+    }
+    if ($ReceiptProbe) {
+        if (!$EmbeddedFsr2 -or $FixtureApi -ne 'dx12' -or $Fsr2DepthDirection -notin 'Forward','Reversed' -or $SceneCutAt -or $ResizeAt) {
+            throw 'Fsr2ReceiptProbe uses fixed DX12 EmbeddedFsr2 with explicit depth direction.'
+        }
+        $options += @('--fsr2-receipt-probe', $ReceiptProbe.ToLowerInvariant())
+    }
+    if ($BridgeSource -and $SceneMotionSnorm) {
+        if (!$SceneFields -or $FixtureApi -ne 'dx12') { throw 'SceneMotionSnorm requires DX12 SceneFields.' }
+        $options += '--scene-motion-snorm'
+    }
+    if ($BridgeSource -and $MappedDepthCamera -and (!$DepthCamera -or $FixtureApi -ne 'dx11')) {
+        throw 'MappedDepthCamera requires a DX11 DepthCamera.'
+    }
     if ($BridgeSource -and ($SourceDepthDX9 -or $SourceDepthGL -or $SourceDepthDX10 -or $DevDepthDX10 -or $DepthSamples -or $DepthReversed -or
-            $SourceDepthDX11 -or $DepthScene -or $DepthGapAt -or $DepthGapFrames -or $DepthGapAction -or
+            $SourceDepthDX11 -or $DepthScene -or $DepthCamera -or $DepthGapAt -or $DepthGapFrames -or $DepthGapAction -or
             $DepthClearBeforePresent -or $null -ne $DepthViewportMax -or $DepthComplementary -or $DevDepthDX11 -or $DevDepthDX11Gpu)) {
         $dx10 = $FixtureApi -in 'dx10','dx10.1'
-        $old = $FixtureApi -in 'dx9ex','gl'
-        if (!$dx10 -and !$old -and $FixtureApi -ne 'dx11') { throw 'Depth controls require a DX9Ex, DX10/10.1, DX11 or OpenGL source.' }
+        $singleDepth = $FixtureApi -in 'dx9ex','gl','dx12','vk'
+        if (!$dx10 -and !$singleDepth -and $FixtureApi -ne 'dx11') { throw 'Depth controls require a supported Bridge source.' }
         if (($SourceDepthDX9 -and $FixtureApi -ne 'dx9ex') -or ($SourceDepthGL -and $FixtureApi -ne 'gl') -or
             (($SourceDepthDX10 -or $DevDepthDX10) -and !$dx10)) { throw 'Source depth settings must match the fixture API.' }
-        if (!$dx10 -and (($DepthSamples -and (!$old -or $DepthSamples -ne 1)) -or ($DepthReversed -and !$old))) {
+        if (!$dx10 -and (($DepthSamples -and (!$singleDepth -or $DepthSamples -ne 1)) -or ($DepthReversed -and !$singleDepth))) {
             throw 'This source does not support the requested depth samples/direction.'
         }
         if ($FixtureApi -ne 'dx11' -and ($SourceDepthDX11 -or $DevDepthDX11 -or $DevDepthDX11Gpu -or $DepthGapAction -or
@@ -106,6 +154,10 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
             throw 'Viewport, partition, gap action and DX11 diagnostics require DX11; a closing clear requires DX11 or OpenGL.'
         }
         if (($DepthSamples -or $DepthReversed) -and !$DepthScene) { throw 'DepthSamples and DepthReversed require DepthScene.' }
+        if ($DepthCamera -and (!$DepthScene -or $FixtureApi -notin 'dx10','dx10.1','dx11','dx12','vk' -or
+                $DepthComplementary -or ($Signal -and $Signal -ne 'sdr8'))) {
+            throw 'DepthCamera requires DX10/10.1, DX11, DX12 or Vulkan DepthScene with the moving SDR8 pattern.'
+        }
         if (($DevDepthDX10 -or $DevDepthDX11 -or $DevDepthDX11Gpu) -and !$DevControl) { throw 'Depth diagnostics require DevControl.' }
         if ($DepthScene -and ($SwitchAt -or $AbruptAt)) { throw 'DepthScene requires one window and a clean exit.' }
         if (($DepthClearBeforePresent -or $null -ne $DepthViewportMax) -and !$DepthScene) {
@@ -128,6 +180,8 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
         if ($DevDepthDX11 -or $DevDepthDX11Gpu) { $source += 'DevDepthDX11=1' }
         if ($DevDepthDX11Gpu) { $source += 'DevDepthDX11Gpu=1' }
         if ($DepthScene) { $options += '--depth-scene' }
+        if ($DepthCamera) { $options += '--depth-camera' }
+        if ($MappedDepthCamera) { $options += '--mapped-depth-camera' }
         if ($DepthSamples) { $options += @('--depth-samples',$DepthSamples) }
         if ($DepthReversed) { $options += '--depth-reversed' }
         if ($DepthClearBeforePresent) { $options += '--depth-clear-before-present' }
@@ -343,19 +397,117 @@ function Assert-PipelineDx10MsaaFallback($Started, [string]$SourceLog, $Records)
     throw 'Missing FL10_0 multisample depth demand or correlated visible Carrier color Present.'
 }
 
+function Get-PipelineSceneName([string]$FixtureApi) {
+    if ($FixtureApi -in 'dx10','dx10.1') { return 'dx10-mrt' }
+    if ($FixtureApi -eq 'vk') { return 'vk-mrt' }
+    if ($FixtureApi -eq 'dx12') { return 'dx12-mrt' }
+    if ($FixtureApi -eq 'dx11') { return 'ue4-taa' }
+    throw 'Unknown scene field API.'
+}
+
+# Source submissions only. Discovery, transport and actual consumption require the separate Bridge/Carrier receipts.
+# The shader records an actual prior-history read marker after the scheduled
+# camera cut; direction samples are independent and derive from the DSV SRV.
+function Assert-PipelineFsr2Probes($Events, [int]$CutAt = 0, [string]$DepthDirection = '', [string]$ReceiptProbe,
+                                   [switch]$SceneHud) {
+    $start = $Events[0]
+    $end = $Events[-1]
+    if ($SceneHud) {
+        # The source checks a status bar pixel in every composited frame.
+        # This receipt covers the fixture independently of Carrier settings.
+        $sample = @($Events | Where-Object event -ceq 'fsr2_hud_sample')
+        if (!$start.scene_hud -or $sample.Count -ne 1 -or $sample[0].rgba.Count -ne 4 -or
+            !$end.fsr2_hud_frames -or $end.fsr2_hud_frames -ne $end.frames) {
+            throw 'Missing DX12 status bar swap-chain samples.'
+        }
+    }
+    if ($ReceiptProbe) {
+        $sample = @($Events | Where-Object event -ceq 'fsr2_receipt_sample')
+        if ($start.fsr2_receipt_probe -cne $ReceiptProbe.ToLowerInvariant() -or $end.fsr2_receipt_frames -ne $end.frames -or $sample.Count -ne 1) {
+            throw 'Missing actual FSR2 receipt probe source evidence.'
+        }
+        if ($ReceiptProbe -eq 'ReadOnly') {
+            if (!$sample[0].read_only -or $sample[0].alias -or $sample[0].motion_x -ne 0 -or $sample[0].motion_y -ne 0 -or
+                $end.fsr2_read_only_frames -ne ($end.frames - 1) -or $end.fsr2_alias_frames) {
+                throw 'Missing retained SRV reads without current-frame barriers.'
+            }
+        } else {
+            $offset = if ($ReceiptProbe -eq 'Overlap') { 0 } else { $sample[0].allocation_bytes }
+            if (!$sample[0].alias -or !$sample[0].allocation_bytes -or $sample[0].after_offset -ne $offset -or
+                $end.fsr2_alias_frames -ne $end.frames -or $end.fsr2_read_only_frames) {
+                throw 'Missing actual incoming alias allocation interval.'
+            }
+        }
+    }
+    if ($CutAt) {
+        $cut = @($Events | Where-Object event -ceq 'scene_cut')
+        $probe = @($Events | Where-Object event -ceq 'fsr2_reset_probe' | Sort-Object frame)
+        if ($start.fsr2_cut_at -ne $CutAt -or $cut.Count -ne 1 -or $cut[0].frame -ne $CutAt -or
+            $cut[0].return_qpc -lt $cut[0].present_qpc -or $probe.Count -ne 2 -or $end.fsr2_cut_probe_frames -ne 2 -or
+            $probe[0].frame -ne $CutAt -or $probe[1].frame -ne ($CutAt + 1) -or
+            $probe[0].frame_index -ne 0 -or $probe[1].frame_index -ne 1 -or
+            $probe[0].prior_read -ne 0 -or $probe[1].prior_read -ne 1) {
+            throw 'Missing scheduled FSR2 cut and GPU history recovery proof.'
+        }
+    }
+    if ($DepthDirection -and $start.fsr2_depth_direction -cne $DepthDirection.ToLowerInvariant()) {
+        throw 'FSR2 source depth direction differs from the requested fixture.'
+    }
+    if ($DepthDirection -in 'Forward','Reversed') {
+        $sample = @($Events | Where-Object event -ceq 'fsr2_depth_sample')
+        $far = if ($DepthDirection -eq 'Reversed') {0} else {1}
+        $near = if ($DepthDirection -eq 'Reversed') {0.75} else {0.25}
+        if ($sample.Count -ne 1 -or $sample[0].distant -ne $far -or $sample[0].near -ne $near -or
+            $end.fsr2_depth_frames -ne $end.frames) {
+            throw 'Missing FSR2 real depth plane probe.'
+        }
+    }
+}
+
+function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11', [bool]$Snorm = $false, [int]$CutAt = 0) {
+    $start = $Events[0]
+    $end = $Events[-1]
+    if ($start.event -ne 'started' -or $start.api -ne $FixtureApi -or
+            $start.scene_fields -ne (Get-PipelineSceneName $FixtureApi) -or
+            $end.event -ne 'finished' -or $end.api -ne $FixtureApi -or $end.scene_fields_frames -ne $end.frames -or
+            $end.scene_fields_resets -lt 1 -or $end.frames -le $end.scene_fields_resets) {
+        throw 'Missing scene submissions or consecutive frames.'
+    }
+    if ($CutAt) {
+        $cuts = @($Events | Where-Object event -eq 'scene_cut')
+        if ($cuts.Count -ne 1 -or $cuts[0].frame -ne $CutAt -or $cuts[0].return_qpc -lt $cuts[0].present_qpc -or $end.scene_fields_resets -lt 2) {
+            throw 'Missing scheduled source camera cut.'
+        }
+    }
+    if ($FixtureApi -in 'dx10','dx10.1' -and $start.scene_motion_dxgi -ne 16) {
+        throw 'DX10 source did not create an R32G32_FLOAT motion target.'
+    }
+    if ($Snorm -and $start.scene_motion_dxgi -ne 13) {
+        throw 'DX12 source did not create an R16G16B16A16_SNORM motion target.'
+    }
+}
+
 # Source-side binding only. Actual sampled/transported depth needs independent
 # evidence from the bridge. A retained texture is not a valid frame in the gap.
 function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$ResizeAt, [string]$GapAction,
                                    [bool]$ClosingClear, [Nullable[double]]$ViewportMax, [bool]$Complementary,
-                                   [string]$FixtureApi = 'dx11', [int]$DepthSamples, [bool]$Reversed, [int]$RestoreAt) {
+                                   [string]$FixtureApi = 'dx11', [int]$DepthSamples, [bool]$Reversed, [int]$RestoreAt,
+                                   [bool]$Camera, [bool]$MappedCamera) {
     $first = $Events[0]
     $last = $Events[-1]
     $samples = @($Events | Where-Object event -CEQ 'depth_scene')
     $expectedDraws = if ($GapAction) { $last.frames } else { $last.frames - $GapFrames }
+    if ($Camera -and ($first.depth_camera -isnot [bool] -or !$first.depth_camera -or
+            $last.depth_camera_frames -ne $expectedDraws)) {
+        throw 'Missing VS camera binding on a depth scene frame.'
+    }
+    if ($MappedCamera -and ($first.mapped_depth_camera -isnot [bool] -or !$first.mapped_depth_camera)) {
+        throw 'Missing DX11 mapped camera upload mode.'
+    }
     $dx10 = $FixtureApi -in 'dx10','dx10.1'
     $expectedSamples = if ($DepthSamples) { $DepthSamples } else { 1 }
     $compare = if ($Reversed) { 'GREATER' } else { 'LESS' }
-    $sampleReceipt = $dx10 -or $FixtureApi -in 'dx9ex','gl'
+    $sampleReceipt = $dx10 -or $FixtureApi -in 'dx9ex','gl','dx12','vk'
     if ($sampleReceipt -and ($first.depth_samples -ne $expectedSamples -or
             $first.depth_near -ne $(if ($Reversed) { 0.8 } else { 0.2 }) -or
             $first.depth_far -ne $(if ($Reversed) { 0.2 } else { 0.8 }))) {
@@ -379,7 +531,8 @@ function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$
             throw 'Unexpected DX11 viewport depth range or closing clear count.'
         }
     }
-    if ($first.api -cne $FixtureApi -or $first.depth_scene -cne 'D24S8' -or $first.depth_compare -cne $compare -or
+    $depthFormat = if ($FixtureApi -eq 'vk') { 'D32_SFLOAT' } else { 'D24S8' }
+    if ($first.api -cne $FixtureApi -or $first.depth_scene -cne $depthFormat -or $first.depth_compare -cne $compare -or
         $first.depth_clear -ne [int](!$Reversed) -or $first.depth_gap_at -ne $GapAt -or $first.depth_gap_frames -ne $GapFrames -or
         $last.event -cne 'finished' -or $last.quit -or $last.frames -le ($GapAt + $GapFrames) -or
         $last.depth_draw_frames -ne $expectedDraws -or !$samples.Count) {
@@ -430,7 +583,7 @@ function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$
                 throw 'Missing DX11 viewport readback or invalid closing clear timeline.'
             }
         }
-        if (($dx10 -and $row.depth_samples -ne $expectedSamples) -or
+        if (($sampleReceipt -and $row.depth_samples -ne $expectedSamples) -or
             $row.hwnd -ne $first.hwnd -or $row.frame -le $previous -or $row.frame -ge $last.frames -or
             $row.present_qpc -le 0 -or $row.return_qpc -lt $row.present_qpc -or $row.hr -lt 0 -or
             $row.bound -ne $expected -or $row.generation -notin @($generation, ($generation + 1)) -or

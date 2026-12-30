@@ -20,6 +20,7 @@
 #include "xefg_streamline_provider.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+#include <cmath>
 #include <cstdio>
 
 #include "dev_xefg_stage_timing.hpp"
@@ -318,6 +319,10 @@ class Session {
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
+      const auto q4096 = [](float value) -> int32_t {
+        return std::isfinite(value) ? static_cast<int32_t>(std::round(std::clamp(
+            4096.0 * value, static_cast<double>(INT32_MIN), static_cast<double>(INT32_MAX)))) : 0;
+      };
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGStreamline", TraceLoggingLevel(5),
           TraceLoggingPointer(chain, "Output"), TraceLoggingUInt64(frame.source_epoch, "Epoch"),
           TraceLoggingUInt64(frame.source_sequence, "Sequence"), TraceLoggingUInt32(frame.present_id, "PresentId"),
@@ -333,6 +338,11 @@ class Session {
           TraceLoggingInt32(static_cast<int32_t>(receipt.result), "SlResult"), TraceLoggingString(receipt.stage, "Stage"),
           TraceLoggingBool(provider.NativeInference(), "NativeDLSSG"),
           TraceLoggingBool(frame.color_only, "ColorOnly"),
+          TraceLoggingInt32(q4096(receipt.guide_jitter.x), "GuideJitterX4096"),
+          TraceLoggingInt32(q4096(receipt.guide_jitter.y), "GuideJitterY4096"),
+          TraceLoggingBool(receipt.guide_motion_jittered, "GuideMotionJittered"),
+          TraceLoggingBool(receipt.guide_clip_to_previous, "GuideClipToPrevious"),
+          TraceLoggingInt32(q4096(receipt.guide_clip_8), "GuideClip8Q"),
           TraceLoggingBool(recorded.packed_output, "PackedOutput"),
           TraceLoggingUInt32(receipt.reflex_limit_us, "ReflexLimitUs"),
           TraceLoggingBool(receipt.reflex_limit_refused, "ReflexLimitRefused"),

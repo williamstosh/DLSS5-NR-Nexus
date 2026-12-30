@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 // Included after stage_execution_cases.hpp; reuses its GPU model and readback.
@@ -34,6 +36,29 @@ int RunLifecycleBoundaries() {
     native::RegisterCreatedFeatureLocked(a, native::kFeatureDlss, &parameters);
     native::RegisterCreatedFeatureLocked(b, native::kFeatureDlssd, &parameters);
     const auto generation = native::features.at(a).source_generation;
+    {
+      const auto scales = [](const NVSDK_NGX_Handle* handle, float x, float y) {
+        addon::bridge::OwnedParameters block;
+        block.Set(NVSDK_NGX_Parameter_MV_Scale_X, x);
+        block.Set(NVSDK_NGX_Parameter_MV_Scale_Y, y);
+        auto captured = native::DeriveFeatureState(&block);
+        Check(native::CompletePresentContract(handle, 8, 8, &captured)
+                  && captured.has_motion_scale_x && captured.has_motion_scale_y,
+              "DX11 and DX12 Present preserve both declared NGX scale axes");
+        return std::pair{captured.motion_scale_x, captured.motion_scale_y};
+      };
+      Check(scales(a, 0.f, -2.f) == std::pair{1.f, -2.f} && scales(b, -3.f, -0.f) == std::pair{-3.f, 1.f},
+            "native DLSS and RR retain game motion with per-axis unit defaults");
+      Check(!std::isfinite(scales(a, std::numeric_limits<float>::infinity(), 0.f).first),
+            "a declared non-finite axis still disqualifies native motion");
+      const auto* other = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x5F005});
+      Check(scales(other, 0.f, 0.f) == std::pair{0.f, 0.f}, "unknown motion units cannot claim the NGX default");
+      for (const auto source : {addon::sr::Source::FFX, addon::sr::Source::XESS}) {
+        native::RegisterCreatedFeatureLocked(other, native::kFeatureDlss, &parameters, nullptr, {.source = source});
+        Check(scales(other, 0.f, 0.f) == std::pair{0.f, 0.f}, "translated motion units keep provider validation");
+        native::ForgetSourceHandleLocked(other);
+      }
+    }
     const auto plan = native::EvaluationStagePlan(a);
     Check(plan.valid && plan.At(addon::stage_plan::Stage::UPSCALED).count == 1,
           "retained source starts on its requested single-stage plan");

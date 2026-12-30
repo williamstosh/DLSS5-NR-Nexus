@@ -67,7 +67,6 @@ int RunOutputFramerateRegistrationCases() {
     native::hook_point = native::kHookPresent;
     native::present_pre_fg = 0;
     native::present_frames = 0;
-    native::present_guides = native::kPresentGuidesNever;
     native::stack_passes = 1;
     native::edit_reuse_enabled = false;
     native::nr_follow_input_res = false;

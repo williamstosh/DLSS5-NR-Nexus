@@ -2,7 +2,6 @@
  * Copyright (C) 2026
  * SPDX-License-Identifier: MIT
  */
-#include <atomic>
 #include <optional>
 
 #include "dx12.hpp"
@@ -14,15 +13,8 @@
 
 namespace backend = renodx::addons::dlss5::temporal_backend;
 
-namespace {
-constinit std::atomic<backend::DepthModelInput> depth_model_input{backend::DepthModelInput::ORIGINAL};
-}
-
-extern "C" __declspec(dllexport) void NexusTemporalSetDepthModelInput(uint32_t input) noexcept {
-  if (backend::ValidDepthModelInput(input)) {
-    depth_model_input.store(static_cast<backend::DepthModelInput>(input), std::memory_order_relaxed);
-  }
-}
+// Retain the historical companion export without accepting retired model settings.
+extern "C" __declspec(dllexport) void NexusTemporalSetDepthModelInput(uint32_t) noexcept {}
 
 extern "C" __declspec(dllexport) uint64_t NexusTemporalObserveHostGuiFrontendDx12(
     const backend::HostGuiDrawDx12* draw) noexcept {
@@ -42,7 +34,6 @@ static backend::Result CreateGuidesDx12(const backend::CreateDx12* info, void** 
   *context = nullptr;
   try {
     auto result = std::make_unique<backend::dx12::Context>();
-    result->depth_model_input = depth_model_input.load(std::memory_order_relaxed);
     if (!result->Initialize(*info, native_only)) return backend::Result::FAILED;
     *context = result.release();
     return backend::Result::READY;
@@ -69,7 +60,8 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordDx12(
 
 static backend::Result RecordGuidesWithMotionSourceDx12(
     void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
-    backend::MotionSourceDx12* origin, backend::dx12::Context::GuideWork guide_work) noexcept {
+    backend::MotionSourceDx12* origin, backend::dx12::Context::GuideWork guide_work,
+    const backend::SceneMotionDx12* scene = nullptr) noexcept {
   if (output != nullptr) *output = {};
   if (origin != nullptr) *origin = backend::MotionSourceDx12::UNAVAILABLE;
   if (context == nullptr || input == nullptr || output == nullptr || origin == nullptr) {
@@ -78,7 +70,7 @@ static backend::Result RecordGuidesWithMotionSourceDx12(
   try {
     return static_cast<backend::dx12::Context*>(context)->Record(
         *input, output, nullptr, origin, backend::AmdFlowRefinement::STANDARD, nullptr,
-        false, nullptr, std::nullopt, false, guide_work);
+        false, nullptr, std::nullopt, false, guide_work, scene);
   } catch (...) {
     return backend::Result::FAILED;
   }
@@ -96,26 +88,75 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordNativeGuides
   return RecordGuidesWithMotionSourceDx12(context, input, output, origin, backend::dx12::Context::GuideWork::NATIVE_ONLY);
 }
 
-extern "C" __declspec(dllexport) void NexusTemporalEnableStandaloneEstimateDx12(
-    void* context, ID3D12CommandQueue* queue) noexcept {
-  if (context == nullptr) return;
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordCurrentGuidesDx12(
+    void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
+    backend::MotionSourceDx12* origin, bool shared_depth) noexcept {
+  if (output) *output = {};
+  if (origin) *origin = backend::MotionSourceDx12::UNAVAILABLE;
+  if (!context || !input || !output || !origin) return backend::Result::INVALID_INPUT;
+  auto* owner = static_cast<backend::dx12::Context*>(context);
+  using Work = backend::dx12::Context::GuideWork;
   try {
-    static_cast<backend::dx12::Context*>(context)->EnableStandaloneEstimate(queue);
+    return owner->Record(*input, output, nullptr, origin, backend::AmdFlowRefinement::STANDARD, nullptr,
+        false, nullptr, shared_depth ? std::optional{backend::DepthPolicy::FIXED_PLANE} : std::nullopt,
+        false, owner->native_guides_only ? Work::NATIVE_ONLY : Work::ESTIMATION_ALLOWED, nullptr, true);
   } catch (...) {
-    return;
+    return backend::Result::FAILED;
   }
 }
 
-extern "C" __declspec(dllexport) bool NexusTemporalEnqueueStandaloneEstimateDx12(
-    void* context, const backend::FrameDx12* frame, backend::StandaloneEstimatedGuidesDx12* guides) noexcept {
-  if (guides == nullptr) return false;
-  *guides = {};
-  if (context == nullptr || frame == nullptr) return false;
-  try {
-    return static_cast<backend::dx12::Context*>(context)->EnqueueStandaloneEstimate(*frame, guides);
-  } catch (...) {
-    return false;
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordSceneGuidesDx12(
+    void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
+    backend::MotionSourceDx12* origin, const backend::SceneMotionDx12* scene) noexcept {
+  if (!scene) {
+    if (output) *output = {};
+    if (origin) *origin = backend::MotionSourceDx12::UNAVAILABLE;
+    return backend::Result::INVALID_INPUT;
   }
+  return RecordGuidesWithMotionSourceDx12(context, input, output, origin, backend::dx12::Context::GuideWork::NATIVE_ONLY, scene);
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalRecordSceneComposeOptionsDx12(
+    void* context, const backend::FrameDx12* input, const backend::SceneMotionDx12* scene,
+    uint64_t discovery_generation, backend::SceneCompositionDx12* output, const backend::SparseMotionDx12* sparse,
+    backend::CompositionSourceDx12 source, uint32_t flags) noexcept {
+  auto* owner = static_cast<backend::dx12::Context*>(context);
+  return owner && input && owner->picture.Record(owner->device.Get(), *input, scene, discovery_generation,
+                                                 output, sparse, source, nullptr, flags);
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalRecordSceneComposeSourceDx12(
+    void* context, const backend::FrameDx12* input, const backend::SceneMotionDx12* scene,
+    uint64_t discovery_generation, backend::SceneCompositionDx12* output, const backend::SparseMotionDx12* sparse,
+    backend::CompositionSourceDx12 source) noexcept {
+  return NexusTemporalRecordSceneComposeOptionsDx12(context, input, scene, discovery_generation, output, sparse, source, 0);
+}
+
+// Keep the original ABI for callers without the source identity extension.
+extern "C" __declspec(dllexport) bool NexusTemporalRecordSceneComposeDx12(
+    void* context, const backend::FrameDx12* input, const backend::SceneMotionDx12* scene,
+    uint64_t discovery_generation, backend::SceneCompositionDx12* output, const backend::SparseMotionDx12* sparse) noexcept {
+  return NexusTemporalRecordSceneComposeSourceDx12(context, input, scene, discovery_generation, output, sparse, {});
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalReadSceneGeneratorCameraDx12(
+    void* context, uint64_t generation, uint64_t sequence, backend::SceneGeneratorCameraDx12* output) noexcept {
+  return context && static_cast<backend::dx12::Context*>(context)->picture.ReadGeneratorCamera(generation, sequence, output);
+}
+
+extern "C" __declspec(dllexport) void NexusTemporalSubmitSceneComposeDx12(
+    void* context, ID3D12CommandQueue* queue) noexcept {
+  if (context) static_cast<backend::dx12::Context*>(context)->picture.Submitted(queue);
+}
+
+// Retired model-only ABI; the shared guide recorder continues to produce native depth or a plane.
+extern "C" __declspec(dllexport) void NexusTemporalEnableStandaloneEstimateDx12(
+    void*, ID3D12CommandQueue*) noexcept {}
+
+extern "C" __declspec(dllexport) bool NexusTemporalEnqueueStandaloneEstimateDx12(
+    void*, const backend::FrameDx12*, backend::StandaloneEstimatedGuidesDx12* guides) noexcept {
+  if (guides != nullptr) *guides = {};
+  return false;
 }
 
 extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofDx12(
@@ -200,8 +241,7 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalStageMediaDx12(
     void* context, const backend::StageMediaDx12* frame, backend::StagedMediaDx12* staged) noexcept {
   if (context == nullptr || frame == nullptr || staged == nullptr) return backend::Result::INVALID_INPUT;
   *staged = {};
-  try { return static_cast<backend::dx12::Context*>(context)->StageMedia(*frame, staged); }
-  catch (...) { return backend::Result::FAILED; }
+  return backend::Result::UNSUPPORTED;
 }
 
 extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordMediaDx12(
@@ -232,10 +272,6 @@ static backend::Result RecordAmdFlowDx12(
   }
   try {
     auto* source = static_cast<backend::dx12::Context*>(context);
-    if (depth_prefix != nullptr && (!depth_policy.has_value()
-        || (*depth_policy == backend::DepthPolicy::EVERY_FRAME && input->want_estimated_depth && input->native_depth == nullptr))) {
-      source->EnableStandaloneEstimate(depth_prefix->owner, depth_prefix->compute);
-    }
     const auto result = source->Record(*input, output, ticket, origin, refinement, receipt,
                                        asynchronous_receipt, depth_prefix, depth_policy, resolve_depth);
     if (!asynchronous_receipt && (receipt->actual == backend::AmdFlowRefinement::PENDING
@@ -311,9 +347,8 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordResolvedGuid
 }
 
 extern "C" __declspec(dllexport) backend::DepthCoverage NexusTemporalReadDepthCoverageDx12(
-    void* context, const backend::OutputDx12* output, ID3D12Fence* fence, uint64_t value) noexcept {
-  if (context == nullptr || output == nullptr) return backend::DepthCoverage::UNAVAILABLE;
-  return static_cast<backend::dx12::Context*>(context)->ReadDepthCoverage(*output, fence, value);
+    void*, const backend::OutputDx12*, ID3D12Fence*, uint64_t) noexcept {
+  return backend::DepthCoverage::UNAVAILABLE;
 }
 
 extern "C" __declspec(dllexport) backend::AmdFlowWriteStatus NexusTemporalReadAmdFlowStatusDx12(uint64_t product_id) noexcept {
@@ -336,11 +371,7 @@ extern "C" __declspec(dllexport) backend::AmdFlowCompletionState NexusTemporalQu
   return backend::dx12::QueryAmdFlowCompletion(product_id, &completion->completion, &completion->work);
 }
 
-extern "C" __declspec(dllexport) void NexusTemporalRetireMediaDx12(void* context, uint64_t owner) noexcept {
-  if (context == nullptr || owner == 0) return;
-  try { static_cast<backend::dx12::Context*>(context)->RetireMedia(owner); }
-  catch (...) {}
-}
+extern "C" __declspec(dllexport) void NexusTemporalRetireMediaDx12(void*, uint64_t) noexcept {}
 
 extern "C" __declspec(dllexport) void NexusTemporalDestroyDx12(void* context) noexcept {
   delete static_cast<backend::dx12::Context*>(context);

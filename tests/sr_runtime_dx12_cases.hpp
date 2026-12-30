@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -32,6 +33,166 @@ namespace sr_runtime_dx12_cases {
 inline NVSDK_NGX_Result NVSDK_CONV RejectEvaluation(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*,
                                                    const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback) {
   return NVSDK_NGX_Result_Fail;
+}
+
+// Preserve the real SDK command recording. Only the result observed by the
+// dispatcher is replaced, after NGX has accepted its private output.
+struct PrivateEvaluation {
+  static inline thread_local PrivateEvaluation* active = nullptr;
+  native::DirectEvaluateFn original = nullptr;
+  bool reject = false;
+  unsigned calls = 0;
+  int reset = -1;
+  Microsoft::WRL::ComPtr<ID3D12Resource> target;
+  Microsoft::WRL::ComPtr<ID3D12Resource> motion;
+  NVSDK_NGX_Result sdk = NVSDK_NGX_Result_Fail;
+
+  static NVSDK_NGX_Result NVSDK_CONV Evaluate(
+      ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params,
+      PFN_NVSDK_NGX_ProgressCallback progress) {
+    auto& call = *active;
+    ++call.calls;
+    call.target = native::GetD3D12Resource(params, NVSDK_NGX_Parameter_Output);
+    call.motion = native::GetD3D12Resource(params, NVSDK_NGX_Parameter_MotionVectors);
+    call.reset = native::GetInt(params, NVSDK_NGX_Parameter_Reset, -1);
+    call.sdk = call.original(list, handle, params, progress);
+    if (call.reject && NVSDK_NGX_SUCCEED(call.sdk)) return RejectEvaluation(list, handle, params, progress);
+    return call.sdk;
+  }
+};
+
+// The caller's Core is still live, but the detours are gone. Invoke the
+// production policy exactly once around each SDK callback, with no feature,
+// game-owned map, or persistent setting involved.
+inline void ProbeNativeDefault(const NVSDK_NGX_Parameter* game, uint32_t width, uint32_t height) {
+  namespace sr = renodx::addons::dlss5::sr;
+  struct Restore {
+    bool enabled = sr::enabled.exchange(true);
+    bool unified = sr::unified_ratio.exchange(true);
+    uint32_t ratio = sr::global_ratio.exchange(0);
+    uint32_t requested = sr::requested_mode.exchange(0);
+    sr::GameMode profile = sr::profile_mode.load();
+    std::array<sr::QueryStatus, sr::GAME_MODE_COUNT> modes{};
+    sr::QueryStatus latest = sr::SizeQuerySnapshot(sr::Source::NATIVE, &modes);
+    ~Restore() {
+      sr::profile_mode = profile;
+      sr::requested_mode = requested;
+      sr::global_ratio = ratio;
+      sr::unified_ratio = unified;
+      sr::enabled = enabled;
+      auto& history = sr::resolution::queries[static_cast<unsigned>(sr::Source::NATIVE)];
+      const std::unique_lock lock(history.mutex);
+      history.latest = latest;
+      history.modes = modes;
+    }
+  } restore;
+  const auto sample = [&](sr::GameMode profile, bool performance) {
+    const auto log = [&]() -> std::ostream& {
+      return std::cout << "SR NGX default profile=" << (profile == sr::GameMode::BALANCED ? "Balanced" : "Quality")
+                       << " game=" << (performance ? "Performance" : "missing") << " output=" << width << 'x' << height;
+    };
+    NVSDK_NGX_Parameter* map = nullptr;
+    const auto allocated = NVSDK_NGX_D3D12_GetCapabilityParameters(&map);
+    if (NVSDK_NGX_FAILED(allocated) || !map || map == game) {
+      log() << " status=no_fresh_map result=" << static_cast<uint32_t>(allocated) << '\n';
+      return;
+    }
+    const auto release = [&](NVSDK_NGX_Parameter* owned) {
+      const auto result = NVSDK_NGX_D3D12_DestroyParameters(owned);
+      if (NVSDK_NGX_FAILED(result)) log() << " status=release_failed result=" << static_cast<uint32_t>(result) << '\n';
+    };
+    const std::unique_ptr<NVSDK_NGX_Parameter, decltype(release)> owner(map, release);
+    const auto callback = reinterpret_cast<PFN_NVSDK_NGX_DLSS_GetOptimalSettingsCallback>(
+        sr::native_resolution::Callback(map));
+    if (!callback) {
+      log() << " status=no_callback\n";
+      return;
+    }
+    // The high-level helper always writes PerfQualityValue. Check both public
+    // spellings before supplying the remaining normal helper inputs.
+    int named = -1, encoded = -1;
+    const auto a = map->Get(NVSDK_NGX_Parameter_PerfQualityValue, &named);
+    const auto b = map->Get(NVSDK_NGX_EParameter_PerfQualityValue, &encoded);
+    uint32_t initial_width = 0;
+    const auto blank = map->Get(NVSDK_NGX_Parameter_Width, &initial_width);
+    const auto missing = [blank](NVSDK_NGX_Result status) {
+      return status == NVSDK_NGX_Result_FAIL_MissingInput
+          || (status == blank && (status == NVSDK_NGX_Result_Fail || status == NVSDK_NGX_Result_FAIL_InvalidParameter
+                                  || status == NVSDK_NGX_Result_FAIL_UnsupportedParameter));
+    };
+    if (!performance && (!missing(a) || !missing(b))) {
+      log() << " status=" << (NVSDK_NGX_SUCCEED(a) || NVSDK_NGX_SUCCEED(b) ? "predefined" : "indeterminate")
+            << " named=" << named << " encoded=" << encoded << " get=" << static_cast<uint32_t>(a)
+            << ',' << static_cast<uint32_t>(b) << " blank=" << static_cast<uint32_t>(blank) << '\n';
+      return;
+    }
+    map->Set(NVSDK_NGX_Parameter_Width, width);
+    map->Set(NVSDK_NGX_Parameter_Height, height);
+    map->Set(NVSDK_NGX_Parameter_RTXValue, 0);
+    if (performance) map->Set(NVSDK_NGX_Parameter_PerfQualityValue, int(NVSDK_NGX_PerfQuality_Value_MaxPerf));
+    int input = -1;
+    const auto key = map->Get(NVSDK_NGX_Parameter_PerfQualityValue, &input);
+    const bool confirmed = performance
+        ? NVSDK_NGX_SUCCEED(key) && input == NVSDK_NGX_PerfQuality_Value_MaxPerf
+        : missing(key) && missing(map->Get(NVSDK_NGX_EParameter_PerfQualityValue, &encoded));
+    uint32_t w = 0, h = 0;
+    if (!confirmed || NVSDK_NGX_FAILED(map->Get(NVSDK_NGX_Parameter_Width, &w)) || w != width
+        || NVSDK_NGX_FAILED(map->Get(NVSDK_NGX_Parameter_Height, &h)) || h != height) {
+      log() << " status=input_unconfirmed\n";
+      return;
+    }
+    sr::profile_mode = profile;
+    const auto prior = sr::SizeQuerySnapshot(sr::Source::NATIVE).size_queries;
+    sr::RenderExtent original{}, returned{}, minimum{}, maximum{};
+    int sdk_mode = -1;
+    unsigned calls = 0;
+    const auto result = sr::native_resolution::GetOptimalSettings(map, [&](NVSDK_NGX_Parameter* parameters) {
+      ++calls;
+      parameters->Get(NVSDK_NGX_Parameter_PerfQualityValue, &sdk_mode);
+      const auto sdk = callback(parameters);
+      if (NVSDK_NGX_SUCCEED(sdk)) {
+        parameters->Get(NVSDK_NGX_Parameter_OutWidth, &original.width);
+        parameters->Get(NVSDK_NGX_Parameter_OutHeight, &original.height);
+        parameters->Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, &minimum.width);
+        parameters->Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, &minimum.height);
+        parameters->Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, &maximum.width);
+        parameters->Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, &maximum.height);
+      }
+      return sdk;
+    });
+    int after = -1;
+    const bool clean = performance ? NVSDK_NGX_SUCCEED(map->Get(NVSDK_NGX_Parameter_PerfQualityValue, &after))
+                                        && after == input
+        : map->Get(NVSDK_NGX_Parameter_PerfQualityValue, &after) == a
+          && map->Get(NVSDK_NGX_EParameter_PerfQualityValue, &after) == b;
+    if (NVSDK_NGX_FAILED(result)) {
+      log() << " status=sdk_rejected result=" << static_cast<uint32_t>(result)
+            << " calls=" << calls << " sdk_mode=" << sdk_mode << " map_clean=" << clean << '\n';
+      return;
+    }
+    map->Get(NVSDK_NGX_Parameter_OutWidth, &returned.width);
+    map->Get(NVSDK_NGX_Parameter_OutHeight, &returned.height);
+    int final_mode = -1;
+    if (NVSDK_NGX_FAILED(map->Get(NVSDK_NGX_Parameter_PerfQualityValue, &final_mode))) {
+      map->Get(NVSDK_NGX_EParameter_PerfQualityValue, &final_mode);
+    }
+    const auto receipt = sr::SizeQuerySnapshot(sr::Source::NATIVE);
+    const bool valid = original.width && original.height && returned.width && returned.height;
+    const bool recorded = valid && calls == 1 && receipt.size_queries == prior + 1
+        && receipt.original == original && receipt.returned == returned;
+    log() << " status=" << (!valid ? "incomplete" : returned == original ? "unchanged" : "changed")
+          << " result=" << static_cast<uint32_t>(result) << " original=" << original.width << 'x' << original.height
+          << " range=" << minimum.width << 'x' << minimum.height << '-' << maximum.width << 'x' << maximum.height
+          << " returned=" << returned.width << 'x' << returned.height << " final_mode=" << final_mode
+          << " calls=" << calls << " sdk_mode=" << sdk_mode << " map_clean=" << clean << " recorded=" << recorded
+          << " profile_used=" << (recorded && clean && receipt.native_default && receipt.size_profile == profile
+                                  && sdk_mode == static_cast<int>(profile) && returned == original)
+          << '\n';
+  };
+  for (const auto profile : {sr::GameMode::BALANCED, sr::GameMode::QUALITY}) {
+    sample(profile, false);
+    sample(profile, true);
+  }
 }
 
 inline const char* ImageSource(HMODULE image, const std::filesystem::path& directory) {
@@ -325,7 +486,9 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     native::control_mask_enabled = false;
     native::edit_reuse_enabled = false;
     native::dedupe_mode = addon::kDedupePerEvaluate;
-    native::PrimeNgxLoaderSymbols(gpu.device.Get());
+    native::PreloadNrRuntime(gpu.device.Get(), false);
+    Check(!native::NgxLoaderView().nr_ready && !native::NgxLoaderView().nr_failed,
+          "SR-only startup does not prepare the signed NR image");
     native::InstallHooks();
     Check(native::InstallQueueCompletionHooks(gpu.queue.Get())
               && native::InstallCommandListStateHooks(gpu.list.Get()) && native::cmd_hooks_on_reshade_proxy.load() == proxy,
@@ -378,13 +541,13 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
 
     auto readback = gpu.CreateTextureTransfer(output.Get());
     const std::vector<uint8_t> empty(OUTPUT_WIDTH * OUTPUT_HEIGHT * sizeof(Pixel));
-    const auto clear_output = [&] {
+    const auto restore_source = [&](const std::vector<uint8_t>& contents) {
       gpu.Transition(output.Get(), OUTPUT, D3D12_RESOURCE_STATE_COPY_DEST);
-      gpu.UploadTexture(output.Get(), readback, empty.data(), empty.size(), OUTPUT_WIDTH * sizeof(Pixel));
+      gpu.UploadTexture(output.Get(), readback, contents.data(), contents.size(), OUTPUT_WIDTH * sizeof(Pixel));
       gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_COPY_DEST, OUTPUT);
     };
     const auto record = [&](bool startup = false, int expected_quality = NVSDK_NGX_PerfQuality_Value_MaxQuality) {
-      clear_output();
+      restore_source(empty);
       const auto before = sr::Snapshot();
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
       auto result = sr::DispatchDx12(frame);
@@ -420,12 +583,26 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     // Use synthetic guide values and a real queue point for their upload.
     // Exercise both production DLAA lists, the actual 1:1 NGX feature and
     // its RGB draw on the native owner queue while translated SR is live.
-    const auto edit_with_dlaa = [&](bool owned) {
+    const auto edit_with_dlaa = [&](bool owned, backend::MotionSourceDx12 motion_input, client::DepthBindingDx12 depth_input) {
       auto session = dlss::SessionDx12::ForDevice(identity);
       auto* runtime = session ? session->Read(nullptr) : nullptr;
       Check(runtime != nullptr && runtime->initialized_here == owned && runtime->outputs == 1
                 && runtime->CanRecord(gpu.list.Get()) != owned && runtime->CanRecord(native_list) == owned,
             "one live SDK session and only its matching recording face");
+      {
+        const addon::ngx_serial::PresentTurn turn;
+        Check(turn.owns(), "ordinary Present can inspect the live SR session");
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        const auto owner = dlss::SessionDx12::OwnedRecordingDevice(identity);
+        Check(owner.Get() == (owned ? native_device : nullptr),
+              "only a successful local Core Init proves the device interface");
+        Check(native::direct_device == nullptr && native::EnsureOrdinaryPresentRing(output.Get(), gpu.device.Get())
+                  && native::present_ring.device == (owned ? native_device : gpu.device.Get())
+                  && runtime->CanRecord(native::present_ring.slots[0].list),
+              "cold ordinary NR uses a private list matching the existing Core recording device");
+        Check(native::ReleasePresentRing() && session->Read(nullptr) == runtime && runtime->outputs == 1,
+              "ring retirement leaves the SR session and its feature intact");
+      }
       dlss::Status video_status;
       Check(session->ReadVideo(&video_status) == (runtime->video_available ? runtime : nullptr)
                 && video_status.result == (runtime->video_available ? dlss::Result::READY : dlss::Result::UNSUPPORTED),
@@ -443,6 +620,12 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
                 && preparation.CompletedFeature() != nullptr, "real DLAA preparation and submission");
       const auto* prepared = *preparation.CompletedFeature();
       Check(prepared != nullptr, "retain the prepared DLAA feature for the shared provider check");
+      const bool supplied_depth = depth_input == client::DepthBindingDx12::NATIVE;
+      if (supplied_depth) {
+        std::vector<float> pattern(WIDTH * HEIGHT);
+        for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = (i % WIDTH < WIDTH / 2) ? .25f : .75f;
+        upload(depth.Get(), pattern);
+      }
       for (auto* resource : {motion.Get(), depth.Get()}) {
         gpu.Transition(resource, INPUT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       }
@@ -461,32 +644,44 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       delivery.guides = {.result = backend::Result::READY, .motion = motion.Get(), .depth = depth.Get(),
           .source_generation = 1, .source_sequence = 1, .width = WIDTH, .height = HEIGHT,
           .motion_ready = true, .depth_ready = true};
-      delivery.motion_source = backend::MotionSourceDx12::NV_ESTIMATED;
-      delivery.depth_binding = client::DepthBindingDx12::CURRENT_OR_PLANE;
+      // The normalized textures are synthetic. Vary their source fields
+      // independently of each other and of the SDK session's owner.
+      delivery.motion_source = motion_input;
+      delivery.depth_binding = depth_input;
       delivery.fence = lane.fence;
       delivery.value = 1;
       lane.slots[0] = std::make_unique<client::GuideSubmission::Slot>();
       lane.slots[0]->guide_value = 1;
+      lane.slots[0]->inputs[0] = output;
       lane.slots[0]->source = delivery.context;
       struct Turn {
         dlss::RuntimeDx12* runtime;
         dlss::ContextDx12** prepared;
+        backend::MotionSourceDx12 expected_motion;
+        client::DepthBindingDx12 expected_depth;
+        ID3D12Resource* motion;
+        ID3D12Resource* depth;
         dlss::PresentDx12 edit;
         bool recorded = false;
         bool committed = false;
-      } turn{runtime, preparation.CompletedFeature()};
+      } turn{runtime, preparation.CompletedFeature(), motion_input, depth_input, motion.Get(), depth.Get()};
       const client::SceneEditDx12 edit{
           .context = &turn, .recording_device = runtime->device.Get(),
           .record = +[](void* context, ID3D12CommandQueue* queue, const backend::FrameDx12& source,
-                        const backend::OutputDx12& guides, backend::MotionSourceDx12, client::DepthBindingDx12) noexcept {
+                        const backend::OutputDx12& guides, backend::MotionSourceDx12 origin, client::DepthBindingDx12 depth) noexcept {
             auto& state = *static_cast<Turn*>(context);
+            const bool supplied = origin == backend::MotionSourceDx12::NATIVE;
+            if (origin != state.expected_motion || depth != state.expected_depth
+                || guides.motion != state.motion || guides.depth != state.depth) return false;
             const auto result = state.edit.Record(state.runtime, {
                 .commands = source.commands, .queue = queue, .source = &source, .guides = &guides,
                 .shaders = {.prepare = {__temporal_native_dlaa_prepare.data(), __temporal_native_dlaa_prepare.size()},
                             .vertex = {__temporal_native_dlaa_vertex.data(), __temporal_native_dlaa_vertex.size()},
                             .pixel = {__temporal_native_dlaa_pixel.data(), __temporal_native_dlaa_pixel.size()}},
-                .estimated_motion = dlss::EstimatedMotionDx12::NVOF, .jitter = dlss::FrameJitterDx12::EXPERIMENTAL_ZERO,
-                .recording = 1, .delta_ms = 16.67f, .prepared_feature = state.prepared, .prepared_source_generation = 1});
+                .motion_source = origin,
+                .jitter = supplied ? dlss::FrameJitterDx12::MEASURED : dlss::FrameJitterDx12::EXPERIMENTAL_ZERO,
+                .recording = 1, .jitter_x = supplied ? .25f : 0.f, .jitter_y = supplied ? -.125f : 0.f,
+                .delta_ms = 16.67f, .prepared_feature = state.prepared, .prepared_source_generation = 1});
             state.recorded = result.recorded_rgb;
             return result.needs_resolution;
           },
@@ -497,17 +692,21 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
           }};
       Check(lane.Submit(native_queue, {.color = output.Get(), .color_state = OUTPUT, .color_space = SPACE,
                 .source_generation = 1, .source_sequence = 1}, {}, &delivery, nullptr, 0, nullptr, {}, nullptr,
-                &edit, {}, nullptr, nullptr, false, false, backend::DepthPolicy::EVERY_FRAME)
+                &edit, {}, nullptr, nullptr, false, false, backend::DepthPolicy::FIXED_PLANE)
                 && turn.recorded && turn.committed && preparation.AcknowledgeTransfer(),
             "prepared DLAA evaluated and submitted a real RGB edit");
       for (auto* resource : {motion.Get(), depth.Get()}) {
         gpu.Transition(resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, INPUT);
       }
+      if (supplied_depth) upload(depth.Get(), std::vector<float>(WIDTH * HEIGHT, .5f));
       gpu.RecordTextureReadback(output.Get(), readback);
       submit();
       image();
       // The edit owns the transferred context until Destroy below.
       ReportProxyImage(directory, before, *prepared);
+      std::cout << "SR Present DLAA guides=MOCK evaluation=NATIVE_NGX readback=NATIVE_GPU motion="
+                << (motion_input == backend::MotionSourceDx12::NATIVE ? "supplied" : "flow")
+                << " depth=" << (depth_input == client::DepthBindingDx12::NATIVE ? "supplied" : "plane") << '\n';
       Check(lane.fence->GetCompletedValue() >= 2 && turn.edit.Destroy().result == dlss::Result::READY
                 && runtime->outputs == 1 && sr::Snapshot().evaluations == before.evaluations,
             "retiring the DLAA output leaves the original SR feature intact");
@@ -530,8 +729,12 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     submit();
     check_model();
     ReportDriver();
-    image();
-    if (proxy) edit_with_dlaa(true);
+    const auto source_pixels = image();
+    if (proxy) {
+      edit_with_dlaa(true, backend::MotionSourceDx12::NV_ESTIMATED, client::DepthBindingDx12::FIXED_PLANE);
+      restore_source(source_pixels);
+      edit_with_dlaa(true, backend::MotionSourceDx12::NV_ESTIMATED, client::DepthBindingDx12::NATIVE);
+    }
     invalid = frame;
     invalid.output.x = 1;
     Check(sr::DispatchDx12(invalid) == sr::DispatchResult::BYPASS && sr::Snapshot().evaluations == 1,
@@ -684,28 +887,76 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     submit();
     const auto original = image();
     if (proxy) {
-      edit_with_dlaa(false);
+      edit_with_dlaa(false, backend::MotionSourceDx12::NATIVE, client::DepthBindingDx12::FIXED_PLANE);
+      restore_source(original);
+      edit_with_dlaa(false, backend::MotionSourceDx12::NATIVE, client::DepthBindingDx12::NATIVE);
       std::cout << "SR proxy native_first=passed proxy_first=passed guides=MOCK\n";
     }
+    Check(native::NgxLoaderView().core_ready && !native::NgxLoaderView().nr_ready && !native::NgxLoaderView().nr_failed,
+          "SR-only evaluations discover the public Core without loading the NR feature");
     {
-      const addon::RuntimeLock lock(native::runtime_mutex);
-      Check(native::EnsureDirectRuntime(gpu.list.Get()) && native::core_evaluate_feature != nullptr,
-            "load real NR after SR-only processing");
-      native_runtime_evaluate = native::core_evaluate_feature;
-      native::core_evaluate_feature = ObserveNativeRuntimeEvaluation;
+      // Creation and first Evaluate are on separate recordings. Observe the
+      // selected slot once, after any Core-to-signed fallback has completed.
+      const auto* devices = sr::internal::registry.devices;
+      Check(devices && devices->streams.size() == 1 && devices->streams.front().binding == token
+                && devices->streams.front().dlss && devices->streams.front().dlss->feature,
+            "identify the translated SR owning this NR slot");
+      struct NrObservation {
+        const NVSDK_NGX_Handle* source;
+        const NVSDK_NGX_Handle* model = nullptr;
+        native::DirectEvaluateFn original = nullptr;
+        native::DirectEvaluateFn previous = native_runtime_evaluate;
+        bool was_enabled = native::enabled.exchange(true);
+
+        ~NrObservation() {
+          const addon::RuntimeLock lock(native::runtime_mutex);
+          native::enabled = was_enabled;
+          native_runtime_evaluate = previous;
+          const auto owner = native::features.find(source);
+          if (model == nullptr || owner == native::features.end()) return;
+          auto& slot = owner->second.slots[0];
+          if (slot.handle == model && slot.evaluate_feature == ObserveNativeRuntimeEvaluation) {
+            slot.evaluate_feature = original;
+          }
+        }
+      } observation{devices->streams.front().dlss->feature};
+      native::PrimeNgxLoaderSymbols(gpu.device.Get());
+      {
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        Check(native::EnsureDirectRuntime(gpu.list.Get()) && native::core_evaluate_feature != nullptr,
+              "load real NR after SR-only processing");
+      }
+      Check(native_runtime_evaluations.empty() && native_runtime_evaluation_results.empty(),
+            "no NR evaluations during SR-only processing");
+      const auto before = native::successful_evaluations.load();
+      frame.reset = true;
+      for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8 && native_runtime_evaluations.empty(); ++attempt) {
+        Check(record() == token, "enabling NR does not duplicate or rebuild the game's SR");
+        submit();
+        if (observation.model != nullptr) continue;
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        const auto owner = native::features.find(observation.source);
+        if (owner == native::features.end()) continue;
+        auto& slot = owner->second.slots[0];
+        if (slot.handle == nullptr) continue;
+        Check(!native::direct_api.private_instance && slot.evaluate_feature != nullptr
+                  && slot.evaluate_feature != ObserveNativeRuntimeEvaluation
+                  && slot.evaluate_feature == (slot.via_core ? native::core_evaluate_feature : native::direct_api.evaluate),
+              "NR retained the actual Evaluate entry of its creating family");
+        observation.model = slot.handle;
+        observation.original = std::exchange(slot.evaluate_feature, ObserveNativeRuntimeEvaluation);
+        native_runtime_evaluate = observation.original;
+        std::cout << "SR NR observation family=" << (slot.via_core ? "core" : "signed") << '\n';
+      }
+      Check(native_runtime_evaluations.size() == 1 && native_runtime_evaluation_results.size() == 1
+                && NVSDK_NGX_SUCCEED(native_runtime_evaluation_results.front())
+                && native_runtime_evaluations.front().model == observation.model
+                && native_runtime_evaluations.front().motion == motion.Get()
+                && native_runtime_evaluations.front().depth == depth.Get()
+                && native::successful_evaluations.load() == before + 1,
+            "real NR evaluated once with the original motion and depth");
+      Check(image() != original, "downstream read contains the edited output");
     }
-    native::enabled = true;
-    frame.reset = true;
-    for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8 && native_runtime_evaluations.empty(); ++attempt) {
-      Check(record() == token, "enabling NR does not duplicate or rebuild the game's SR");
-      submit();
-    }
-    Check(native_runtime_evaluations.size() == 1 && NVSDK_NGX_SUCCEED(native_runtime_evaluation_results.back())
-              && native_runtime_evaluations.back().motion == motion.Get()
-              && native_runtime_evaluations.back().depth == depth.Get() && native::successful_evaluations.load() != 0,
-          "real NR evaluated once with the original motion and depth");
-    Check(image() != original, "downstream read contains the edited output");
-    native::enabled = false;
     // Exercise a rejected API call separately from the real GPU evidence.
     // An estimate user acquires the same session while SR owns the device.
     {
@@ -729,6 +980,120 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     submit();
     Check(!sr::Snapshot().active, "release after real queue completion and list reset");
 
+    {
+      auto session = dlss::SessionDx12::ForDevice(identity);
+      auto* runtime = session ? session->Read(nullptr) : nullptr;
+      Check(runtime && runtime->api.evaluate, "shared NGX session for embedded FSR2");
+      constexpr auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      constexpr auto SRV = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      auto embedded = frame;
+      embedded.source = sr::Source::TEMPORAL;
+      embedded.context = reinterpret_cast<uintptr_t>(&embedded);
+      embedded.color.state = embedded.motion.state = embedded.depth.state = SRV;
+      embedded.output.state = UAV;
+      embedded.output_view = FP16;
+      embedded.motion_view = DXGI_FORMAT_R16G16_FLOAT;
+      embedded.dynamic_resolution = true;
+      embedded.reset = false;
+      const std::vector<uint8_t> sentinel(empty.size(), 0x35);
+      auto scratch = gpu.CreateTextureTransfer(output.Get());
+      const auto run = [&](ID3D12Resource* previous, bool reject, int expected_reset,
+                           const std::vector<uint8_t>& signed_motion = {}) {
+        restore_source(sentinel);
+        if (previous) {
+          // Prove this recording wrote a fresh private image, even though
+          // the preceding successful evaluation used the same scene.
+          gpu.Transition(previous, UAV, INPUT);
+          gpu.UploadTexture(previous, scratch, empty.data(), empty.size(), OUTPUT_WIDTH * sizeof(Pixel));
+          gpu.Transition(previous, INPUT, UAV);
+        }
+        for (auto* input : {color.Get(), embedded.motion.resource, depth.Get()}) {
+          gpu.Transition(input, INPUT, SRV);
+        }
+        gpu.Transition(output.Get(), OUTPUT, UAV);
+        PrivateEvaluation call{.original = runtime->api.evaluate, .reject = reject};
+        PrivateEvaluation::active = &call;
+        runtime->api.evaluate = PrivateEvaluation::Evaluate;
+        const auto result = sr::DispatchDx12(embedded);
+        runtime->api.evaluate = call.original;
+        PrivateEvaluation::active = nullptr;
+        Check(call.calls == 1 && NVSDK_NGX_SUCCEED(call.sdk) && call.reset == expected_reset
+                  && result == (reject ? sr::DispatchResult::FAILED : sr::DispatchResult::SUCCESS),
+              "real embedded NGX call, history reset and outer result");
+        Check(call.target && !renodx::utils::directx::SameNativeObject(call.target.Get(), output.Get())
+                  && (!previous || renodx::utils::directx::SameNativeObject(call.target.Get(), previous)),
+              "NGX writes a distinct private texture for this generation");
+        if (reject) {
+          Check(sr::DispatchDx12(embedded) == sr::DispatchResult::BYPASS,
+                "the failed embedded generation defers to the original pass");
+        }
+        std::optional<d3d12_test::TextureTransfer> copied;
+        const bool direct = renodx::utils::directx::SameNativeObject(call.motion.Get(), embedded.motion.resource);
+        Check(call.motion && direct == signed_motion.empty() && call.motion->GetDesc().Format == embedded.motion_view,
+              "NGX receives the signed motion view or the original typed resource");
+        if (!direct) {
+          copied = gpu.CreateTextureTransfer(call.motion.Get());
+          gpu.Transition(call.motion.Get(), SRV, OUTPUT);
+          gpu.RecordTextureReadback(call.motion.Get(), *copied);
+          gpu.Transition(call.motion.Get(), OUTPUT, SRV);
+        }
+        for (auto* input : {color.Get(), embedded.motion.resource, depth.Get()}) {
+          gpu.Transition(input, SRV, INPUT);
+        }
+        gpu.Transition(output.Get(), UAV, OUTPUT);
+        gpu.RecordTextureReadback(output.Get(), readback);
+        gpu.Transition(call.target.Get(), UAV, OUTPUT);
+        gpu.RecordTextureReadback(call.target.Get(), scratch);
+        gpu.Transition(call.target.Get(), OUTPUT, UAV);
+        submit();
+        if (copied) {
+          const auto bytes = gpu.ReadTexture(*copied);
+          const auto row = signed_motion.size() / HEIGHT;
+          Check(copied->rows >= HEIGHT && copied->row_bytes >= row, "signed motion extent");
+          for (size_t y = 0; y < HEIGHT; ++y) {
+            Check(std::memcmp(bytes.data() + y * copied->row_bytes, signed_motion.data() + y * row, row) == 0,
+                  "entire signed motion region reached the NGX input bit-for-bit");
+          }
+        }
+        const auto private_pixels = gpu.ReadTexture(scratch);
+        Check(red_minus_green(private_pixels, OUTPUT_WIDTH / 4) > 0.f
+                  && red_minus_green(private_pixels, OUTPUT_WIDTH * 3 / 4) < 0.f,
+              "NGX actually wrote the private image before the outer result");
+        if (reject) {
+          Check(gpu.ReadTexture(readback) == sentinel, "a rejected private write left every game output byte intact");
+        } else {
+          Check(image() == private_pixels, "the committed game image matches the accepted private result");
+        }
+        return call.target;
+      };
+
+      const auto first = run(nullptr, false, 1);
+      const auto generation = sr::Snapshot().token;
+      run(first.Get(), true, 0);
+      sr::RetireDx12(embedded.source, embedded.context);
+      run(nullptr, false, 1);
+      Check(sr::Snapshot().token != generation, "new embedded SR feature recovered with fresh history");
+      const auto recovered = sr::Snapshot().token;
+      for (const bool rgba : {false, true}) {
+        auto source = gpu.Texture(WIDTH, HEIGHT,
+            rgba ? DXGI_FORMAT_R16G16B16A16_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS, INPUT);
+        embedded.motion.resource = source.Get();
+        embedded.motion_view = rgba ? DXGI_FORMAT_R16G16B16A16_SNORM : DXGI_FORMAT_R16G16_SNORM;
+        const UINT stride = WIDTH * (rgba ? 8u : 4u);
+        std::vector<uint8_t> bytes(stride * HEIGHT);
+        for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i + i / stride);
+        auto transfer = gpu.CreateTextureTransfer(source.Get());
+        gpu.UploadTexture(source.Get(), transfer, bytes.data(), bytes.size(), stride);
+        run(nullptr, false, 0, bytes);
+        Check(sr::Snapshot().token == recovered, "motion view changes preserve the embedded feature");
+      }
+      std::cout << "SR embedded typeless_to_snorm=RG16,RGBA16 evidence=NATIVE_NGX+NATIVE_GPU bit_exact=1\n";
+      sr::RetireDx12(embedded.source, embedded.context);
+      Check(!sr::Snapshot().active, "retire the isolated embedded SR generation");
+      std::cout << "SR embedded private_output=NATIVE_NGX+NATIVE_GPU post_evaluate_failure=MOCK"
+                   " sentinel=unchanged reset=1,0,1 recovery=new_generation fence=" << gpu.serial << '\n';
+    }
+
     // Optional signed provider DLLs are loaded from the supplied test depot.
     // Enter their public exports after the normal production module scan.
     const auto load_provider = [](const wchar_t* path, const auto& hooks) {
@@ -749,7 +1114,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
         const bool translated = step == 1 || step == 3;
         const bool rejected = step == 4;
         sr::enabled = (step != 0 && step != 2);
-        clear_output();
+        restore_source(empty);
         for (auto* input : {color.Get(), motion.Get(), depth.Get()}) {
           gpu.Transition(input, INPUT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
@@ -989,7 +1354,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       waiting->device = native_device;
       native::create_contracts.at(feature->feature).waiting_dlaa_output = waiting;
       native::temporal_guide_estimation_enabled = true;
-      native::native_dlaa_enabled = 1;
+      sr::enabled = true;
     }
     int caller_quality = -1;
     uint32_t caller_preset = 0;
@@ -997,7 +1362,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
               && NVSDK_NGX_SUCCEED(feature->parameters->Get(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, &caller_preset))
               && caller_quality == NVSDK_NGX_PerfQuality_Value_MaxPerf && caller_preset == 10,
           "keep the game's Performance mode and restore its original preset");
-    clear_output();
+    restore_source(empty);
     for (auto* resource : {color.Get(), motion.Get(), depth.Get()}) {
       gpu.Transition(resource, INPUT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
@@ -1012,7 +1377,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
                 && contract.waiting_dlaa_output.expired() && waiting->recording_device.Get() == gpu.device.Get(),
             "a real game SR evaluation hands its precise device face to the waiting output");
       waiting.reset();
-      native::native_dlaa_enabled = 0;
+      sr::enabled = false;
       native::temporal_guide_estimation_enabled = false;
     }
     gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, OUTPUT);
@@ -1037,6 +1402,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     Check(native::Shutdown(false), "successful add-on teardown");
     Check(query(NVSDK_NGX_PerfQuality_Value_MaxPerf) == performance,
           "the same game capability map remains usable after detour removal");
+    ProbeNativeDefault(optimal, OUTPUT_WIDTH, OUTPUT_HEIGHT);
     Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_DestroyParameters(game_parameters.release())),
           "the application destroys its original capability map once");
     NVSDK_NGX_Parameter* capability = nullptr;

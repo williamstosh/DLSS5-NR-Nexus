@@ -23,6 +23,7 @@
 
 #define NR_NEXUS_CARRIER_HOST 1
 #include "../temporal/presentmon_writer.hpp"
+#include "../temporal/scene_rule.hpp"
 #include "carrier_latency.hpp"
 #include "color.hpp"
 #include "depth_delivery.hpp"
@@ -32,11 +33,20 @@
 #include "output_ready.hpp"
 #include "output_request.hpp"
 #include "protocol.hpp"
+#include "scene_audit_dx12.hpp"
+#include "scene_reprojection.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "diagnostics.hpp"
 #endif
 
 #pragma comment(lib, "advapi32.lib")
+
+// The add-on publishes only after it has loaded the source game's catalog.
+// The executable holds the add-on reference for the lifetime of the session.
+extern "C" __declspec(dllexport) void WINAPI NexusBindCarrierSceneRulesV1(
+    renodx::addons::dlss5::scene_feed::database::Exchange method) noexcept {
+  renodx::addons::dlss5::scene_feed::database::BindHost(method);
+}
 
 namespace {
 using namespace renodx::addons::dlss5::bridge;
@@ -78,37 +88,13 @@ class DirectWriter {
   bool queried_ = false;
 };
 
-struct DepthImport {
-  ComPtr<ID3D12Resource> image;
+struct SlotRead {
   ComPtr<ID3D12Fence> reader;
   uint64_t point = 0;
   bool armed = false;
 
-  void Offer(ID3D12Device* device, const Route& route, const DepthFrame& frame, DepthDelivery& view,
-             DepthImportPlan& plan, uint32_t index, uint64_t now, const auto& probe, const auto& report) noexcept {
-    if (!ValidDepth(route, frame)) return;
-    const auto open = [&]() -> DepthImportResult {
-      ComPtr<ID3D12Resource> opened;
-      const auto hr = device->OpenSharedHandle(Inherited(frame.texture), IID_PPV_ARGS(&opened));
-      if (FAILED(hr)) return {hr, "open"};
-      const auto desc = opened->GetDesc();
-      constexpr auto forbidden = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE
-          | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != frame.format
-          || desc.Width != route.width || desc.Height != route.height || desc.MipLevels != 1
-          || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality
-          || (desc.Flags & forbidden)) return {E_INVALIDARG, "description"};
-      image = std::move(opened);
-      return {};
-    };
-    if (!plan.Offer(index, frame, point != 0, now, probe, open, report)) return;
-    view.image = image.Get();
-    view.history = {frame.resource_generation, frame.format, frame.reversed, frame.before_clear};
-  }
-
-  // A discarded list has no reader. The normal path reuses VideoOutput's
-  // submission fence. Only a missing/failed receipt needs another queue point.
-  void Submitted(DepthDelivery& view) noexcept {
+  // Only a missing or failed submission receipt needs a separate queue point.
+  void Submitted(auto& view) noexcept {
     if (!view.value) return;
     point = view.value;
     reader.Attach(std::exchange(view.completion, nullptr));
@@ -139,6 +125,45 @@ struct DepthImport {
   }
 };
 
+struct DepthImport {
+  ComPtr<ID3D12Resource> image, other_image;
+  std::array<ComPtr<ID3D12Resource>, MOTION_FORMATS.size()> motion, other_motion;
+  ComPtr<ID3D12Resource> decoded, coverage, hudless;
+  SlotRead guides, layer;
+
+  bool Open(ID3D12Device* device, const Route& route, const auto& frame, ComPtr<ID3D12Resource>& texture,
+            DepthImportPlan& plan, uint32_t index, uint64_t now, const auto& probe, const auto& report) noexcept {
+    const auto open = [&]() -> DepthImportResult {
+      ComPtr<ID3D12Resource> opened;
+      const auto hr = device->OpenSharedHandle(Inherited(frame.texture), IID_PPV_ARGS(&opened));
+      if (FAILED(hr)) return {hr, "open"};
+      const auto desc = opened->GetDesc();
+      constexpr auto forbidden = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE
+          | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != frame.format
+          || desc.Width != route.width || desc.Height != route.height || desc.MipLevels != 1
+          || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality
+          || (desc.Flags & forbidden)) return {E_INVALIDARG, "description"};
+      texture = std::move(opened);
+      return {};
+    };
+    return plan.Offer(index, frame, guides.point || layer.point, now, probe, open, report);
+  }
+
+  void Offer(ID3D12Device* device, const Route& route, const DepthFrame& frame, SceneDelivery& scene,
+             DepthImportPlan& plan, uint32_t index, uint64_t now, const auto& probe, const auto& report) noexcept {
+    if (!ValidDepth(route, frame, scene.fields.has_depth)) return;
+    auto& view = scene.depth;
+    if (!Open(device, route, frame, image, plan, index, now, probe, report)) return;
+    view.image = image.Get();
+    view.history = {frame.resource_generation, frame.format, frame.reversed, frame.before_clear};
+  }
+
+  bool Collect(ID3D12Device* device, ID3D12CommandQueue* queue, HANDLE progress) noexcept {
+    return guides.Collect(device, queue, progress) && layer.Collect(device, queue, progress);
+  }
+};
+
 struct Import {
   ComPtr<ID3D12Resource> texture;
   ComPtr<ID3D12Fence> ready;
@@ -147,6 +172,8 @@ struct Import {
   uint64_t armed = 0;
   uint64_t retired = 0;
   uint64_t last_value = 0;
+  MotionFeedback feedback;
+  uint64_t direct_motion = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   FenceObservation fence_observation;
 #endif
@@ -172,6 +199,7 @@ struct Copy {
   bool redraw = false;
   int64_t reusable_qpc = 0;
   AcquisitionTimes timing;
+  SceneDiagnostics scene_sample;
 #endif
 };
 
@@ -219,7 +247,7 @@ struct OutputLifetime {
   ~OutputLifetime() { Close(); }
 };
 
-int Run(Session* session) {
+int Run(Session* session, SceneSlot* extension, SceneLayout* layouts) {
   const auto route = session->route;
   auto fail = [&](Status status, HRESULT hr) {
     session->Report(status, hr);
@@ -275,8 +303,9 @@ int Run(Session* session) {
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != route.width
         || desc.Height != route.height || desc.Format != route.format || desc.SampleDesc.Count != 1
         || desc.MipLevels != 1 || desc.DepthOrArraySize != 1) return fail(Status::IMPORT_FAILED, E_INVALIDARG);
-    if (route.depth_enabled) {
-      // A later directed duplicate must not reuse a reserved Route number.
+    if (SceneChannel(route)) {
+      // Keep the inherited numbers reserved for every source that can send
+      // later duplicates, including DX11 temporal inputs without a DSV opt-in.
       slot.initial_texture = std::move(texture);
       slot.initial_fence = std::move(fence);
     }
@@ -331,11 +360,13 @@ int Run(Session* session) {
   const auto addon = GetModuleHandleW(L"renodx-dlss5.addon64");
   const auto host = GetModuleHandleW(L"dxgi.dll");
   if (!addon || !host || !GetProcAddress(host, "ReShadeRegisterAddon")) return fail(Status::HOST_MISSING, E_NOINTERFACE);
-  DepthImportPlan depth_plan;
+  SceneRequestWindow scene_requests;
+  DepthImportPlan depth_plan, other_depth_plan, decoded_plan, coverage_plan, hudless_plan;
+  std::array<DepthImportPlan, MOTION_FORMATS.size()> motion_plans, other_motion_plans;
   const auto depth_support = [&](DXGI_FORMAT format) -> HRESULT {
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{.Format = format};
-    constexpr auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
-        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+    if (format != DXGI_FORMAT_R8_UINT) required |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
     const auto checked = device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support));
     if (FAILED(checked)) return checked;
     return (support.Support1 & required) == required ? S_OK : DXGI_ERROR_UNSUPPORTED;
@@ -343,8 +374,10 @@ int Run(Session* session) {
   const auto depth_report = [&](uint32_t index, DXGI_FORMAT format, DepthImportResult failure,
                                 DepthDemand next, uint32_t delay) {
     char text[224]{};
-    std::snprintf(text, sizeof(text), "NR-BRIDGE depth_import generation=%llu sequence=%llu slot=%d "
-        "format=%u stage=%s hr=%08lx demand=%ld retry_ms=%u", route.generation, identity.sequence,
+    std::snprintf(text, sizeof(text), "NR-BRIDGE %s_import generation=%llu sequence=%llu slot=%d "
+        "format=%u stage=%s hr=%08lx demand=%ld retry_ms=%u",
+        format == DXGI_FORMAT_R8_UINT ? "coverage" : MotionFormat(format) ? "motion" : format == route.format ? "hudless" : "depth",
+        route.generation, identity.sequence,
         index == SLOT_COUNT ? -1 : static_cast<int>(index), static_cast<UINT>(format), failure.stage,
         static_cast<unsigned long>(failure.hr), static_cast<LONG>(next), delay);
     using Log = void (*)(void*, int, const char*);
@@ -369,9 +402,19 @@ int Run(Session* session) {
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(addon), &retained_addon)) {
     return fail(Status::HOST_MISSING, HRESULT_FROM_WIN32(GetLastError()));
   }
-  std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> addon_hold(retained_addon, &FreeLibrary);
+  namespace feed = renodx::addons::dlss5::scene_feed;
+  const auto release_addon = [](HMODULE module) noexcept {
+    NexusBindCarrierSceneRulesV1(nullptr);
+    feed::exchange_motion_reading = nullptr;
+    FreeLibrary(module);
+  };
+  std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(release_addon)> addon_hold(retained_addon, release_addon);
+  feed::exchange_motion_reading = std::bit_cast<feed::ExchangeMotionReading>(
+      GetProcAddress(addon_hold.get(), "NexusCarrierMotionReadingV1"));
   const auto query_output = std::bit_cast<QueryOutput>(GetProcAddress(addon_hold.get(), "NexusQueryCarrierOutputV1"));
   const auto query_limit = std::bit_cast<QueryQueueLimit>(GetProcAddress(addon_hold.get(), "NexusQueryCarrierQueueLimitV1"));
+  const auto exchange_menu = std::bit_cast<ExchangeCarrierMenu>(
+      GetProcAddress(addon_hold.get(), "NexusExchangeCarrierMenuV1"));
   const auto update_limit = [&]() {
     if (!query_limit) return;
     const auto value = query_limit();
@@ -424,6 +467,8 @@ int Run(Session* session) {
                                                   nullptr, IID_PPV_ARGS(&timestamps)))) queries.Reset();
   }
 #endif
+  MotionAudit12 audit;
+  CameraHistory audit_cameras;
   OutputLifetime output{display, device.Get(), queue.Get(), copied.Get(), progress.get(), imports};
   auto bound_target = display.CurrentTarget();
   auto pending_target = bound_target;
@@ -437,7 +482,16 @@ int Run(Session* session) {
     auto& slot = imports[index];
     if (!slot.retired || slot.retired > completed || !slot.depth.Collect(device.Get(), queue.Get(), progress.get())) return;
     slot.retired = 0;
-    session->slots[index].Publish(Owner::FREE);
+    auto& box = session->slots[index];
+    if (extension) {
+      const auto feedback = std::exchange(slot.feedback, MotionFeedback{});
+      const auto direct_motion = std::exchange(slot.direct_motion, 0);
+      if (feedback.sequence > scene_requests.retired_through && session->RequestedScene()) {
+        extension[index].feedback = feedback;
+        if (layouts) layouts[index].direct_motion = direct_motion;
+      }
+    }
+    box.Publish(Owner::FREE);
   };
 
   auto collect = [&](uint64_t completed) {
@@ -464,7 +518,7 @@ int Run(Session* session) {
       }
       diagnostics.Record(copy.frame, copy.acquired_qpc, copy.submitted_qpc, copy.presented_qpc, copy.visible, copy.editing,
                          copy.redraw, microseconds, copy.display_epoch, copy.present_result, copy.metadata_result,
-                         copy.metadata_temporal, copy.target.width, copy.target.height, copy.timing);
+                         copy.metadata_temporal, copy.target.width, copy.target.height, copy.timing, copy.scene_sample);
 #endif
       copy.submitted = 0;
     }
@@ -497,7 +551,19 @@ int Run(Session* session) {
     // Observe the idle interval before expiry. A new source frame may wake
     // this loop just as the ordinary freshness threshold is crossed.
     const bool hold = identity.visible && last_present.Hold(now, static_cast<uint64_t>(session->source_sequence));
+    const bool was_editing = display.Editing();
     if (!display.Update(fresh, hold)) break;
+    if (exchange_menu) {
+      if (display.TakeLegacyToggle()) {
+        exchange_menu(display.Editing() ? CarrierMenuCommand::OPEN_FLOATING : CarrierMenuCommand::CLOSE);
+      } else if (was_editing && !display.Editing()) {
+        exchange_menu(CarrierMenuCommand::CLOSE);
+      }
+      const bool requested = exchange_menu(CarrierMenuCommand::QUERY) != CarrierMenuState::CLOSED;
+      if (requested != display.Editing() && !display.RequestEditing(requested) && requested) {
+        exchange_menu(CarrierMenuCommand::CLOSE);
+      }
+    }
     bool visible = display.Visible();
     const bool editing = display.Editing();
     if ((identity.visible != 0) != visible || (identity.editing != 0) != editing) {
@@ -679,6 +745,7 @@ int Run(Session* session) {
 
 #if defined(NR_NEXUS_DEV_CONTROL)
     copy.frame = frame;
+    copy.scene_sample = {};
     copy.acquired_qpc = Counter();
     copy.visible = visible;
     copy.editing = editing;
@@ -721,6 +788,151 @@ int Run(Session* session) {
       std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     }
     copy.list->ResourceBarrier(2, barriers);
+
+    // Keep the submitted color, input timing and HDR metadata, including
+    // during reactivation. Only filter our local copy of the optional fields.
+#if defined(NR_NEXUS_DEV_CONTROL)
+    SceneRuleDelivery traced{};
+    auto& delivery = traced.layers;
+#else
+    SceneLayerDelivery delivery{};
+#endif
+    auto& packet = delivery.sample;
+    auto& extra = packet.delivery;
+    auto& scene = extra.scene;
+    auto& view = scene.depth;
+    const bool transfer = SceneChannel(route);
+    const bool source_scene = transfer && !redraw && !editing && session->RequestedScene();
+    const auto other = source_scene && extension && frame.sequence > scene_requests.retired_through
+        ? extension[selected].other : SceneSample{};
+    const auto layout = (source_scene && layouts && frame.sequence > scene_requests.retired_through
+        ? layouts[selected] : SceneLayout{});
+    auto& facts = packet.facts;
+    facts = other.facts;
+    facts.depth_flipped = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    copy.scene_sample.source_game_reset = facts.reset;
+    copy.scene_sample.source_jitter_known = facts.jitter_known;
+    copy.scene_sample.source_other_motion = other.motion.texture != 0;
+    copy.scene_sample.source_other_depth = other.depth.texture != 0;
+    copy.scene_sample.source_coverage = other.coverage != 0;
+#endif
+    scene_requests.Filter(frame);
+    view = {.key = {identity.generation, identity.sequence, identity.display_epoch},
+            .application = chain.Get(), .application_color = copy.back_buffer.Get(),
+            .queue = queue.Get(), .device = device.Get(), .width = route.width, .height = route.height};
+    if (source_scene) scene.Source(route, frame);
+    if (facts.reset) {
+      audit.Discontinuity();
+      audit_cameras = {};
+    }
+    MotionAlternates12 choices;
+    if (source_scene && session->RequestedDepth() != DepthDemand::NONE) {
+      if (frame.depth.texture && (!frame.scene.has_depth || scene.fields.has_depth)) {
+        input.depth.Offer(device.Get(), route, frame.depth, scene, depth_plan, selected, now, depth_support, depth_report);
+      }
+      if (ValidDepth(route, other.depth)
+          && input.depth.Open(device.Get(), route, other.depth, input.depth.other_image, other_depth_plan, selected,
+                              now, depth_support, depth_report)) {
+        const auto width = facts.other_depth_width ? facts.other_depth_width : route.width;
+        const auto height = facts.other_depth_height ? facts.other_depth_height : route.height;
+        choices.other_depth = {.resource = input.depth.other_image.Get(), .key = facts.other_depth_key,
+                               .format = other.depth.format, .width = width, .height = height, .reversed = true};
+#if defined(NR_NEXUS_DEV_CONTROL)
+        copy.scene_sample.other_depth_loaded = true;
+#endif
+      }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      copy.scene_sample.depth_loaded = view.image != nullptr;
+#endif
+      if (view.image) {
+        choices.depth = {.resource = view.image, .key = facts.depth_key ? facts.depth_key : frame.depth.resource_generation,
+                         .format = frame.depth.format, .width = scene.fields.has_depth ? scene.fields.width : route.width,
+                         .height = scene.fields.has_depth ? scene.fields.height : route.height, .reversed = true};
+      } else if (choices.other_depth.Readable()) {
+        choices.depth = std::exchange(choices.other_depth, {});
+        view.image = choices.depth.resource;
+        view.history = {other.depth.resource_generation, other.depth.format, other.depth.reversed, other.depth.before_clear};
+        facts.depth_key = choices.depth.key;
+        facts.reversed_known = facts.other_reversed_known;
+        facts.bottom_up = facts.other_bottom_up;
+        if (other.depth.camera) scene.camera = other.depth.camera;
+        scene.fields.has_depth = SceneFrame::SEPARATE_DEPTH;
+        scene.fields.depth_width = static_cast<uint16_t>(choices.depth.width);
+        scene.fields.depth_height = static_cast<uint16_t>(choices.depth.height);
+      }
+    }
+    // Compare the actual source color, before any output processing. The
+    // audit, color copy and decoded plane share this slot's GPU timeline.
+    ID3D12Resource* decoded = nullptr;
+    renodx::addons::dlss5::temporal_backend::SparseMotionDx12 sparse;
+    const bool wants_motion = source_scene && session->RequestedMotion();
+    struct MotionPlane {
+      uint64_t texture;
+      DXGI_FORMAT format = DXGI_FORMAT_R16G16_FLOAT;
+    };
+    const auto imported = [&]() -> ID3D12Resource* {
+      if (!wants_motion || !ValidMotion(route, frame.scene)) return nullptr;
+      return input.depth.Open(device.Get(), route, MotionPlane{frame.scene.motion}, input.depth.decoded,
+                              decoded_plan, selected, now, depth_support, depth_report)
+          ? input.depth.decoded.Get() : nullptr;
+    }();
+    auto raw = frame.candidate;
+    if (SceneCandidates(route) && source_scene) {
+      const bool need_raw = wants_motion && (!imported || frame.scene.kind != MotionKind::DISCOVERED);
+      const auto open_motion = [&](const MotionCandidate& candidate, auto& planes, auto& plans) -> ID3D12Resource* {
+        if (!need_raw || !ValidCandidate(route, candidate)) return nullptr;
+        const auto plane = MotionFormatIndex(candidate.format);
+        return input.depth.Open(device.Get(), route, candidate, planes[plane], plans[plane],
+                                selected, now, depth_support, depth_report) ? planes[plane].Get() : nullptr;
+      };
+      auto* vectors = open_motion(raw, input.depth.motion, motion_plans);
+      auto* alternate = open_motion(other.motion, input.depth.other_motion, other_motion_plans);
+      auto motion_layout = layout.motion_layout;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      copy.scene_sample.motion_loaded = vectors != nullptr;
+      copy.scene_sample.other_motion_loaded = alternate != nullptr;
+#endif
+      if (!vectors && alternate) {
+        raw = other.motion;
+        vectors = alternate;
+        motion_layout = layout.other_motion_layout;
+      } else if (alternate) {
+        if (motion_layout == layout.other_motion_layout) {
+          motion_layout = 0;
+        }
+        choices.motion = {.resource = alternate, .key = other.motion.key, .format = other.motion.format,
+                          .width = other.motion.width, .height = other.motion.height};
+      }
+      const auto reference = vectors ? raw.reference : facts.reference;
+      renodx::addons::dlss5::temporal_backend::SceneMotionDx12 camera{};
+      const bool near_one = facts.camera_direction_known ? facts.camera_reversed : view.history.reversed != 0;
+      const bool absolute = audit_cameras.Advance(scene.camera, near_one,
+                                                  frame.sequence, reference, camera.camera);
+      if (absolute || (scene.fields.camera_known && scene.fields.reference == reference
+                       && ::scene_feed::live_policy::UnrealCamera(scene.fields.clip_to_previous.data(), camera.camera))) {
+        choices.camera = &camera;
+      }
+      // A depth comparison can finish after the producer stops sampling its
+      // secondary texture. Collect that result even on a base without motion.
+      audit.SetReadingLayout({.route = renodx::addons::dlss5::scene_feed::ReadingLayout::Route::CARRIER,
+                              .depth = choices.depth.format,
+                              .same_grid = choices.depth.resource && choices.depth.width == raw.width
+                                        && choices.depth.height == raw.height,
+                              .source_layout = motion_layout});
+      decoded = audit.Record(device.Get(), copy.list.Get(), input.texture.Get(), vectors, vectors ? raw.key : 0,
+                             frame.sequence, reference, selected, completed, output.submitted + 1,
+                             vectors ? raw.width : route.width, vectors ? raw.height : route.height,
+                             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, raw.format,
+                             static_cast<::scene_feed::engine_motion::Family>(frame.motion_family), &sparse, &choices);
+      facts.depth_flipped = choices.depth.resource && audit.DepthRows(choices.depth.key).flipped;
+      // Only a phase measured on the depth camera follows D. Explicit
+      // SDK phases and our screen-space viewport shift already follow C.
+      if (facts.depth_flipped && scene.fields.jitter_known == 1 && !facts.jitter_declared) {
+        scene.fields.jitter_v = -scene.fields.jitter_v;
+      }
+      if (extension) audit.TakeFeedback(input.feedback, &input.direct_motion);
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (queries) {
       copy.list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * index + 1);
@@ -765,22 +977,96 @@ int Run(Session* session) {
 #endif
       return result;
     };
-    if (route.depth_enabled && !redraw) {
-      DepthDelivery view{
-          .key = {identity.generation, identity.sequence, identity.display_epoch},
-          .application = chain.Get(), .application_color = copy.back_buffer.Get(),
-          .queue = queue.Get(), .device = device.Get(), .width = route.width, .height = route.height};
-      // A queued image may predate a hot disable or a failed import.
-      if (!editing && frame.depth.texture && session->depth_requested != static_cast<LONG>(DepthDemand::NONE)) {
-        input.depth.Offer(device.Get(), route, frame.depth, view, depth_plan, selected, now, depth_support, depth_report);
+    if (!redraw) {
+      // A color-only source may still control its own resolution. Share
+      // the same frame-local request without asking it for GPU handles.
+      const auto lens = scene_requests.Lens(*session, selected);
+      extra.projection = lens.kind;
+      extra.vertical_focal = lens.vertical_focal;
+      if (decoded) {
+        extra.sparse = sparse;
+        scene.Decoded(decoded, raw);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        traced.decoder = audit.Decoder();
+#endif
+        facts.reference = raw.reference;
+      } else {
+        scene.motion = imported;
+        if (imported && ValidSceneHandle(route, other.coverage)
+            && input.depth.Open(device.Get(), route, MotionPlane{other.coverage, DXGI_FORMAT_R8_UINT},
+                                input.depth.coverage, coverage_plan, selected, now, depth_support, depth_report)) {
+          packet.coverage = input.depth.coverage.Get();
+        }
       }
+      if (!editing && SceneLayers(route)) {
+        if (scene_requests.NothingOver(*session, selected)) extra.layer = SceneDeliveryEx::NOTHING_OVER;
+        const auto handle = scene_requests.Hudless(*session, selected);
+        struct ColorPlane {
+          uint64_t texture;
+          DXGI_FORMAT format;
+        };
+        if (ValidSceneHandle(route, handle)
+            && input.depth.Open(device.Get(), route, ColorPlane{handle, route.format}, input.depth.hudless,
+                                hudless_plan, selected, now, depth_support, depth_report)) {
+          extra.hudless = input.depth.hudless.Get();
+          delivery.layer = layout.layer;
+        }
+      }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      copy.scene_sample.imported = !decoded && imported;
+      copy.scene_sample.coverage_loaded = packet.coverage != nullptr;
+      copy.scene_sample.decoded = decoded != nullptr;
+      copy.scene_sample.depth = view.image != nullptr;
+      copy.scene_sample.depth_reversed = view.history.reversed != 0;
+      copy.scene_sample.depth_reversed_known = facts.reversed_known;
+      copy.scene_sample.depth_bottom_up = facts.bottom_up;
+      copy.scene_sample.depth_flipped = facts.depth_flipped;
+      copy.scene_sample.source_jitter_declared = facts.jitter_declared;
+      copy.scene_sample.source_jitter_mixed = facts.jitter_mixed;
+      copy.scene_sample.hudless = extra.hudless != nullptr;
+#endif
       hr = direct_writer.Submit(addon, chain.Get(), identity, [&] {
-        const DepthScope scope(view);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const DepthScope scope(traced);
+#else
+        const DepthScope scope(delivery);
+#endif
         return present();
       });
-      input.depth.Submitted(view);
-      const auto demand = depth_plan.Demand(view.requested, now, depth_support, depth_report);
-      InterlockedExchange(&session->depth_requested, static_cast<LONG>(demand));
+      input.depth.guides.Submitted(view);
+      input.depth.layer.Submitted(extra);
+      const bool can_depth = route.depth_enabled || route.api == Api::D3D11;
+      const auto demand = depth_plan.Demand(can_depth && view.requested && scene.need_depth, now, depth_support, depth_report);
+      const bool shared_planes = route.api != Api::D3D9 || route.depth_enabled;
+      const bool motion = transfer && shared_planes && scene.motion_requested && (route.api == Api::D3D11
+          ? decoded_plan.PlaneDemand(now, depth_support, depth_report)
+          : SceneCandidates(route) && std::ranges::any_of(MOTION_FORMATS, [&](DXGI_FORMAT format) {
+              return motion_plans[MotionFormatIndex(format)].PlaneDemand(now, depth_support, depth_report, format);
+            }));
+      const bool camera = transfer && scene.camera_requested;
+      // The source reads the common request before its field requests. Stop
+      // publishing first on exit, and expose a new request only when complete.
+      const bool screen = scene.screen.Ratio() != 0;
+      const bool hudless = shared_planes && extra.hudless_requested && SceneLayers(route)
+          && hudless_plan.PlaneDemand(now, depth_support, depth_report, route.format);
+      const bool redraw_layer = hudless && route.api == Api::D3D12 && extra.layer == SceneDeliveryEx::REDRAW;
+      const bool discover = motion || demand != DepthDemand::NONE || camera || screen || hudless;
+      if (!discover && session->RequestedScene() && scene_requests.Withdraw(*session)) {
+        audit.Discontinuity();
+        audit_cameras = {};
+      }
+      if (transfer) {
+        InterlockedExchange(&session->motion_requested, motion);
+        InterlockedExchange(&session->camera_requested, camera);
+        InterlockedExchange(&session->depth_requested, static_cast<LONG>(demand));
+      }
+      if (discover) {
+        const bool move = route.api == Api::VULKAN && demand != DepthDemand::NONE && scene.raster_requested;
+        if (screen) InterlockedExchange64(&session->screen_request, scene.screen.Pack());
+        InterlockedExchange(&session->discover_requested, TRUE | (move ? Session::MOVE_VIEWPORT : 0)
+                            | (screen ? Session::SCREEN : 0) | (hudless ? Session::HUDLESS : 0)
+                            | (redraw_layer ? Session::HUDLESS_REDRAW : 0));
+      }
     } else {
       hr = direct_writer.Submit(addon, chain.Get(), identity, present);
     }
@@ -809,10 +1095,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
   const auto value = std::wcstoull(command + std::size(prefix) - 1, &end, 10);
   if (!value || value > UINT32_MAX || !end || *end) return ERROR_BAD_ARGUMENTS;
   OwnedHandle mapping(Inherited(value));
-  MappedSession session(static_cast<Session*>(MapViewOfFile(mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(Session))));
+  constexpr DWORD access = FILE_MAP_READ | FILE_MAP_WRITE;
+  auto* extended = static_cast<LayoutSession*>(MapViewOfFile(mapping.get(), access, 0, 0, sizeof(LayoutSession)));
+  auto* mapped = (extended ? &extended->shared
+      : static_cast<SharedSession*>(MapViewOfFile(mapping.get(), access, 0, 0, sizeof(SharedSession))));
+  MappedSession session(mapped ? &mapped->base
+      : static_cast<Session*>(MapViewOfFile(mapping.get(), access, 0, 0, sizeof(Session))));
   if (!session) return ERROR_INVALID_HANDLE;
   try {
-    return Run(session.get());
+    return Run(session.get(), mapped && mapped->Extended() ? mapped->extra.data() : nullptr,
+               extended && extended->Extended() ? extended->layouts.data() : nullptr);
   } catch (...) {
     session->Report(Status::OUTPUT_FAILED, E_FAIL);
     return ERROR_UNHANDLED_EXCEPTION;

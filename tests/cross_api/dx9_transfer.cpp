@@ -2,6 +2,7 @@
 
 // Native GPU transport only. The sibling x64 dx9_receiver test executable
 // must be installed as NR-Nexus-Carrier/nexus-carrier.exe in the test tree.
+#include "../../bridge/depth_send_dx12.hpp"
 #include "../../bridge/dx9.hpp"
 #include "../../bridge/producer.hpp"
 
@@ -51,7 +52,7 @@ int main(int argc, char** argv) {
   constexpr UINT WARMUP = 25;
   if (argc != 2 && argc < 5) {
     std::fprintf(stderr, "usage: dx9-transfer 9|9ex|9on12 [width frames hz [--hold-present] "
-                         "[--baseline] [--before-present-us N]]\n");
+                         "[--baseline] [--before-present-us N] [--scene]]\n");
     return 2;
   }
   const std::string_view route = argv[1];
@@ -62,14 +63,16 @@ int main(int argc, char** argv) {
   UINT hz = 120;
   UINT before_present_us = 0;
   bool held = false;
-  bool baseline = false;
+  bool baseline = false, scene = false;
   if (argc >= 5) {
     CHECK(Number(argv[2], &width) && width >= 64 && width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
     CHECK(Number(argv[3], &frames) && frames >= 4 && frames <= UINT16_MAX - WARMUP);
     CHECK(Number(argv[4], &hz) && hz && hz <= 1000);
     for (int i = 5; i < argc; ++i) {
       const std::string_view option = argv[i];
-      if (option == "--hold-present" && !held) {
+      if (option == "--scene" && expected == Path::ON12 && !scene) {
+        scene = true;
+      } else if (option == "--hold-present" && !held) {
         held = true;
       } else if (option == "--baseline" && expected == Path::SHARED && !baseline) {
         baseline = true;
@@ -133,10 +136,57 @@ int main(int argc, char** argv) {
   auto sample = [&]() {
     return Sample{SampleProcessMemory(GetCurrentProcess(), space), SampleGpuMemory(adapter.Get())};
   };
+  legacy::Frame fields;
+  ComPtr<IDirect3DTexture9> vectors;
+  ComPtr<IDirect3DSurface9> motion, other_motion, depth, other_depth, layer;
+  if (scene) {
+    HR(device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_G16R16F,
+                             D3DPOOL_DEFAULT, &vectors, nullptr));
+    HR(vectors->GetSurfaceLevel(0, &motion));
+    HR(device->CreateRenderTarget(width, height, D3DFMT_G32R32F, D3DMULTISAMPLE_NONE, 0, FALSE, &other_motion, nullptr));
+    HR(device->CreateDepthStencilSurface(width, height, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &depth, nullptr));
+    HR(device->CreateRenderTarget(width, height, D3DFMT_R32F, D3DMULTISAMPLE_NONE, 0, FALSE, &other_depth, nullptr));
+    HR(device->CreateRenderTarget(width, height, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &layer, nullptr));
+    fields.motion = {.handle = reinterpret_cast<uintptr_t>(vectors.Get()), .key = 101, .width = width - 4,
+                     .height = height - 3, .x = 3, .y = 2};
+    fields.depth = {.handle = reinterpret_cast<uintptr_t>(depth.Get()), .key = 102, .width = width - 2,
+                    .height = height - 1, .reversed_known = true, .x = 1, .y = 1};
+    fields.alternate_motion = {.handle = reinterpret_cast<uintptr_t>(other_motion.Get()), .key = 201,
+                               .width = width, .height = height};
+    fields.alternate_depth = {.handle = reinterpret_cast<uintptr_t>(other_depth.Get()), .key = 202, .width = width,
+                              .height = height, .reversed = true, .reversed_known = true};
+    fields.before_ui = {.handle = reinterpret_cast<uintptr_t>(layer.Get()), .width = width, .height = height};
+    fields.jitter_known = true;
+    fields.width = width;
+    fields.height = height;
+  }
   auto render = [&](UINT sequence) -> HRESULT {
     const D3DRECT stripe{0, 0, static_cast<LONG>(width), static_cast<LONG>(height / 3)};
     const auto upper = 0xff400000u | sequence;
     if (const auto hr = device->BeginScene(); FAILED(hr)) return hr;
+    if (scene && sequence) {
+      const bool odd = sequence % 2 != 0;
+      const DWORD red = 0xffff0000u, green = 0xff00ff00u;
+      const auto fill = [&](IDirect3DSurface9* surface, DWORD value) {
+        const auto hr = device->SetRenderTarget(0, surface);
+        return FAILED(hr) ? hr : device->Clear(0, nullptr, D3DCLEAR_TARGET, value, 1.f, 0);
+      };
+      const D3DRECT inside{1, 1, static_cast<LONG>(width), static_cast<LONG>(height)};
+      HRESULT hr;
+      if (FAILED(hr = fill(layer.Get(), 0xff920000u | sequence))
+          || FAILED(hr = fill(other_motion.Get(), odd ? green : red))
+          || FAILED(hr = fill(other_depth.Get(), odd ? red : green))
+          || FAILED(hr = fill(motion.Get(), 0))
+          || FAILED(hr = device->Clear(1, &inside, D3DCLEAR_TARGET, odd ? red : green, 1, 0))
+          || FAILED(hr = device->SetRenderTarget(0, back.Get()))
+          || FAILED(hr = device->SetDepthStencilSurface(depth.Get()))
+          || FAILED(hr = device->Clear(0, nullptr, D3DCLEAR_ZBUFFER, 0, 1, 0))
+          || FAILED(hr = device->Clear(1, &inside, D3DCLEAR_ZBUFFER, 0, odd ? .25f : .5f, 0))
+          || FAILED(hr = device->SetDepthStencilSurface(nullptr))) return hr;
+      fields.camera.world_to_clip[15] = sequence;
+      fields.reference = sequence - 1;
+      fields.jitter[1] = odd ? .25f / height : 0.f;
+    }
     const auto clear = device->Clear(0, nullptr, D3DCLEAR_TARGET, upper ^ 0x00ffffffu, 1, 0);
     if (FAILED(clear)) return clear;
     return device->Clear(1, &stripe, D3DCLEAR_TARGET, upper, 1, 0);
@@ -171,10 +221,13 @@ int main(int argc, char** argv) {
     HR(render(i));
     const auto delayed = capture.GetStatus().delayed;
     const auto begin = Counter();
-    producer.BeginFrame(hwnd, Api::D3D9, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    if (!scene) producer.BeginFrame(hwnd, Api::D3D9, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    const auto begin_scene = [&](Path, int64_t stamp) {
+      producer.BeginFrame(hwnd, Api::D3D9, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, {}, true, stamp, true);
+    };
     // The control and production path share the device setup, pacing and receiver.
-    const auto before = (baseline ? capture.Present<Producer, false>(back.Get(), &producer)
-                                  : capture.Present(back.Get(), &producer));
+    const auto before = scene ? capture.Present(back.Get(), &producer, begin_scene, nullptr, fields)
+        : baseline ? capture.Present<Producer, false>(back.Get(), &producer) : capture.Present(back.Get(), &producer);
     const auto returned = Counter();
     auto ticks = returned - begin;
     // Model host work between the add-on callback and native submission.

@@ -3865,6 +3865,28 @@ class CarrierTests(unittest.TestCase):
         with patch.object(steam_game, "portal_region_ocr", return_value=spurious):
             self.assertIsNone(steam_game.portal_menu_target(path, screen, (1920, 1080), self.out, self.ocr))
 
+    def test_portal_pause_rechecks_deskewed_hover_against_the_same_complete_menu(self):
+        session, screen = self.portal_menu_fixture()
+        skewed = json.loads(json.dumps(screen))
+        local = json.loads(json.dumps(screen))
+        for line in skewed["lines"][1:]:
+            for word in line["words"]:
+                word["y"] += 26
+        for line in local["lines"]:
+            for word in line["words"]:
+                word["x"] -= round(.106 * 1920)
+                word["y"] -= round(.08 * 1080)
+        self.ocr.side_effect = [SimpleNamespace(stdout=json.dumps(row).encode("utf-8"))
+                                for row in (screen, skewed, local, screen)]
+        session.shutdown_game()
+        session.event.assert_any_call("portal_pause_observed", label="portal-pause-hover", selected="退出到主菜单")
+        desktop.click.assert_called_once_with(self.source, 602, 768, activate=False)
+        path = self.out / runner.output_lifecycle.CAPTURE_REVIEW / "portal-pause-hover.png"
+        local["lines"].pop()
+        local["text"] = " ".join(line["text"] for line in local["lines"])
+        with patch.object(steam_game, "portal_region_ocr", return_value=local):
+            self.assertIsNone(steam_game.portal_menu_target(path, skewed, (1920, 1080), self.out, self.ocr))
+
     def test_portal_pause_requests_return_only_after_exact_hover_and_skips_unknown_dialog(self):
         session, _ = self.portal_menu_fixture()
         session.shutdown_game()
@@ -3879,7 +3901,7 @@ class CarrierTests(unittest.TestCase):
 
     def portal_leave_fixture(self, buttons=("退出", "取消"), *, main_hover=None, hover_dy=0, short_band=False,
                              exit_buttons=None, exit_question="是否确定要离开？", icon_text="飞", draw_icon=True,
-                             hover_label="退出", changed_row=None):
+                             hover_label="退出", changed_row=None, exit_rim=None, full_exit_buttons=None):
         session, pause = self.portal_menu_fixture()
         level = self.root / "portal2/maps/sp_a2_laser_intro.bsp"
         level.parent.mkdir(parents=True)
@@ -3910,9 +3932,12 @@ class CarrierTests(unittest.TestCase):
             responses.extend([ocr(pause["lines"][0], *rows, line("机器人自定义", 253, 858, 32)),
                               ocr(line(hover_label, 27, 24 + hover_dy, 40))])
             if exit_buttons:
+                full = ([line(full_exit_buttons[0], 264, 965, 26), line(full_exit_buttons[1], 398, 961, 26)]
+                        if full_exit_buttons else [])
                 responses.extend([
                     ocr(line("PORTAL", 225, 110, 50), line("PORTAL2", 250, 605, 35),
-                        line("丿", 303, 784, 12), line(exit_question, 350, 784, 36), line(icon_text, 277, 795, 12)),
+                        exit_rim or line("丿", 303, 784, 12), line(exit_question, 350, 784, 36),
+                        line(icon_text, 277, 795, 12), *full),
                     ocr(line("是否确定要离开？", 17, 26, 36)),
                     ocr(line(exit_buttons[0], 36, 15, 26), line(exit_buttons[1], 170, 15, 26)),
                 ])
@@ -3984,6 +4009,20 @@ class CarrierTests(unittest.TestCase):
         self.assertEqual(session.status["safe_exit"], "owned_process_terminated")
         desktop.key.assert_called_once_with(self.source, "ESC", seconds=.12, activate=False)
 
+    def test_portal_exit_rechecks_full_frame_buttons_in_the_original_crop(self):
+        session = self.portal_leave_fixture(main_hover=(5,), exit_buttons=("退出", "取消"),
+                                            full_exit_buttons=("退出", "取消"))
+        session.shutdown_game()
+        session.event.assert_any_call("portal_exit_observed", verified=True)
+        desktop.click.assert_called_with(self.source, 276, 956, activate=False)
+
+    def test_portal_exit_rejects_conflicting_full_frame_buttons(self):
+        session = self.portal_leave_fixture(main_hover=(5,), exit_buttons=("退出", "取消"),
+                                            full_exit_buttons=("取消", "退出"))
+        session.shutdown_game()
+        session.event.assert_any_call("portal_exit_observed", verified=False)
+        self.assertEqual(desktop.click.call_count, 3)
+
     def test_portal_exit_rejects_reversed_buttons(self):
         session = self.portal_leave_fixture(main_hover=(5,), exit_buttons=("取消", "退出"))
         session.shutdown_game()
@@ -3999,6 +4038,13 @@ class CarrierTests(unittest.TestCase):
         self.assertEqual(desktop.click.call_count, 4)
         with Image.open(self.out / runner.output_lifecycle.CAPTURE_WORK / "portal2/portal-exit-choices.png") as region:
             self.assertEqual(region.getextrema(), (0, 255))
+
+    def test_portal_exit_recognizes_the_tall_bracket_on_the_information_icon(self):
+        rim = dict(text="〕", words=[dict(text="〕", x=302, y=775.5, width=11.5, height=38)])
+        session = self.portal_leave_fixture(main_hover=(5,), exit_buttons=("退出", "取消"), exit_rim=rim)
+        session.shutdown_game()
+        session.event.assert_any_call("portal_exit_observed", verified=True)
+        self.assertEqual(desktop.click.call_count, 4)
 
     def test_portal_exit_rejects_spurious_word_without_matching_info_symbol(self):
         session = self.portal_leave_fixture(main_hover=(5,), exit_buttons=("退出", "取消"),
@@ -4060,6 +4106,28 @@ class CarrierTests(unittest.TestCase):
         desktop.click.assert_called_once_with(self.source, 602, 768, activate=False)
         session.event.assert_any_call("portal_return_observed", verified=False)
         self.assertEqual(self.dda.call_count, 3)
+
+    def test_portal_leave_accepts_only_the_dx9_no_msaa_prefix_on_the_protected_map(self):
+        session = self.portal_leave_fixture()
+        args = session.cfg["steam_args"]
+        split = args.index("+save_disable")
+        no_msaa = ["+mat_antialias", "1", "+mat_aaquality", "0"]
+
+        def launch(prefix, game="portal2"):
+            command = args[:split] + prefix + args[split:]
+            runner.dump(self.out / "startup-pending.json", dict(direct_child=True, command=[str(self.exe), *command]))
+            return dict(session.cfg, game=game, steam_args=command)
+
+        for variant in (no_msaa[:-1] + ["1"], no_msaa[2:] + no_msaa[:2], no_msaa * 2, ["+load", "quick"] + no_msaa):
+            with self.assertRaisesRegex(RuntimeError, "protected map launch"):
+                steam_game.verify_portal_leave_scope(launch(variant), self.out)
+        with self.assertRaisesRegex(RuntimeError, "protected map launch"):
+            steam_game.verify_portal_leave_scope(launch(no_msaa, "portal2-vulkan"), self.out)
+
+        session.cfg = launch(no_msaa)
+        session.shutdown_game()
+        session.event.assert_any_call("portal_leave_requested", pid=self.source["pid"], hwnd=self.source["hwnd"])
+        steam_game.verify_portal_configs.assert_called_with(session.cfg, self.out, for_pause=True)
 
     def test_portal_leave_refuses_changed_save_policy_even_for_matching_launch_command(self):
         session = self.portal_leave_fixture()
@@ -4661,6 +4729,25 @@ class CarrierTests(unittest.TestCase):
         self.assertEqual(scene["api"], "d3d11")
         self.assertEqual(scene["api"], scene["expected_api"])
         self.assertEqual(session.status["carrier"]["pid"], self.row["ProcessId"])
+
+    def test_carrier_startup_retries_one_invalid_module_handle_without_skipping_verification(self):
+        for errors in ([ctypes.WinError(6), ctypes.WinError(6)], [ctypes.WinError(5)]):
+            with (patch.object(desktop, "modules", side_effect=[self.source_paths, *errors]),
+                  ExitStack() as lifetime, self.assertRaises(OSError) as failure):
+                self.watch._bind_announced((308, 9), lifetime)
+            self.assertIs(failure.exception, errors[-1])
+
+        with (patch.object(desktop, "modules", side_effect=[self.source_paths, ctypes.WinError(6),
+                                                           [*self.child_paths, self.front]]),
+              ExitStack() as lifetime, self.assertRaisesRegex(RuntimeError, "wrong process")):
+            self.watch._bind_announced((308, 9), lifetime)
+
+        with patch.object(desktop, "modules", side_effect=[self.source_paths, ctypes.WinError(6),
+                                                          self.child_paths]) as modules:
+            self.watch.bind()
+        self.assertEqual(modules.call_args_list[1], modules.call_args_list[2])
+        self.assertEqual(self.watch.identity["pid"], 308)
+        self.assertTrue((self.out / "carrier-process.json").is_file())
 
     def test_startup_retires_original_child_only_when_its_handle_signals_exit(self):
         self.times.side_effect = [(101 + self.source["created"], 0), (101 + self.source["created"], 123)]

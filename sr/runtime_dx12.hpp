@@ -17,9 +17,13 @@
 #include <string>
 #include <utility>
 
+#include <embed/scene_taa_copy.h>
+
+#include "../bridge/scene_audit_dx12.hpp"
 #include "../direct_call.hpp"
 #include "../fg_frame.hpp"
 #include "../submission_tracker.hpp"
+#include "../ui/layer_view_capture_submission.hpp"
 #include "../temporal/native_dlaa_session.hpp"
 #include "frame_dx12.hpp"
 #include "ngx_report.hpp"
@@ -42,7 +46,9 @@ struct FeatureKeyDx12 {
   uint32_t fixed_width = 0, fixed_height = 0;
   uint32_t output_width = 0, output_height = 0;
   GameMode game_mode = GameMode::UNKNOWN;
+  DXGI_FORMAT scene_output = DXGI_FORMAT_UNKNOWN;
   bool hdr = false, auto_exposure = false, motion_low_res = false, motion_jittered = false, depth_inverted = false;
+  bool scene_taa = false;
   Settings settings;
   bool operator==(const FeatureKeyDx12&) const = default;
 };
@@ -53,6 +59,12 @@ struct StreamDx12 {
   FeatureKeyDx12 key;
   std::shared_ptr<native_dlaa::SessionDx12> session;
   native_dlaa::ContextDx12* dlss = nullptr;
+  // Same fence and replay lifetime as this stream's feature. The game's
+  // sharpening output remains untouched until the private evaluation succeeds.
+  Microsoft::WRL::ComPtr<ID3D12Resource> scene_result;
+  // Only allocated for a typeless FSR motion image read as RG/RGBA SNORM.
+  std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> scene_motion;
+  ui::layer_view::CaptureDx12 layer_view;
   uint64_t binding = 0;
   std::shared_ptr<submission::RecordingStatus> creation;
   std::shared_ptr<submission::RecordingStatus> last_recording;
@@ -74,17 +86,226 @@ struct StreamDx12 {
     return found->second.sr_binding.token;
   }
 
+  const char* Name() const {
+    if (source == Source::TEMPORAL) return key.scene_taa ? "Scene Feed TAA" : "Scene Feed FSR2";
+    return source == Source::FFX ? "FFX" : "XeSS";
+  }
+
   DispatchResult Report(const char* message, std::optional<NVSDK_NGX_Result> result = {},
                         DispatchResult action = DispatchResult::BYPASS, HRESULT hresult = S_OK) {
     if (reason != message) {
       reason = message;
       const bool error = FAILED(hresult) || (result && NVSDK_NGX_FAILED(*result));
       nexus::Log(error ? reshade::log::level::warning : reshade::log::level::info,
-          std::string("DLSS SR ") + (source == Source::FFX ? "FFX" : "XeSS") + ": " + message
+          std::string("DLSS SR ") + Name() + ": " + message
               + (FAILED(hresult) ? " HRESULT=" + std::to_string(static_cast<uint32_t>(hresult))
                                  : result ? " SDK=" + std::to_string(static_cast<uint32_t>(*result)) : ""));
     }
     return action;
+  }
+};
+
+// MFG Unlocker live_d3d12.cpp (EnsureCopierLocked, RecordConstantsLocked,
+// PushConstantsLocked). Copyright (c) 2026 Michael Robles. MIT.
+// Borrow the motion slot's existing recording and completion point. Never
+// map a game's DEFAULT buffer or wait for a readback at its dispatch.
+class TaaConstants12 {
+  using Offer = scene_feed::taa_dx12::Offer;
+  using Buffer = Microsoft::WRL::ComPtr<ID3D12Resource>;
+  static constexpr UINT BLOCK = 4096;
+  static constexpr UINT BYTES = BLOCK * std::tuple_size_v<decltype(Offer::unreadable)>;
+  Microsoft::WRL::ComPtr<ID3D12RootSignature> signature_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> program_;
+  scene_feed::taa_dx12::Sampling history_;
+
+  bool Prepare(ID3D12Device* device) {
+    if (!signature_) {
+      const D3D12_ROOT_PARAMETER inputs[]{
+          {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {0, 0}},
+          {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {1, 0, 2}},
+          {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, .Descriptor = {0, 0}}};
+      const D3D12_ROOT_SIGNATURE_DESC desc{.NumParameters = 3, .pParameters = inputs};
+      Microsoft::WRL::ComPtr<ID3DBlob> blob;
+      if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr))
+          || FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                IID_PPV_ARGS(&signature_)))) return false;
+    }
+    if (program_) return true;
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC desc{.pRootSignature = signature_.Get(),
+        .CS = {__scene_taa_copy.data(), __scene_taa_copy.size()}};
+    return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&program_)));
+  }
+
+ public:
+  struct Pending {
+    Buffer storage, readback;
+    Offer sample;
+  };
+
+  void Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, Pending& result, const Offer& current) {
+    if (!Prepare(device)) return;
+    const auto allocate = [&](Buffer& target, D3D12_HEAP_TYPE type) {
+      if (target) return true;
+      const bool write = type == D3D12_HEAP_TYPE_DEFAULT;
+      const D3D12_HEAP_PROPERTIES heap{.Type = type};
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = BYTES, .Height = 1,
+          .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+          .Flags = write ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
+      return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+          write ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&target)));
+    };
+    if (!allocate(result.storage, D3D12_HEAP_TYPE_DEFAULT) || !allocate(result.readback, D3D12_HEAP_TYPE_READBACK)) return;
+    list->SetComputeRootSignature(signature_.Get());
+    list->SetPipelineState(program_.Get());
+    list->SetComputeRootUnorderedAccessView(2, result.storage->GetGPUVirtualAddress());
+    // Only retain layout and clocks. The application buffers and VAs are
+    // borrowed for the command above, never dereferenced after this recording.
+    result.sample = {.color = {.format = current.color.format}, .region = current.region,
+                     .frame = current.frame, .generation = current.generation,
+                     .shape = current.shape, .pipeline = current.pipeline, .shader_layout = current.shader_layout};
+    const auto selected = history_.DeferredSource(current);
+    for (UINT i = 0; i < current.unreadable.size(); ++i) {
+      const auto& source = current.unreadable[i];
+      if (!source.bytes || (selected && i != *selected)) continue;
+      const UINT copy[]{source.bytes / 16, i * (BLOCK / 16)};
+      list->SetComputeRootConstantBufferView(0, source.address);
+      list->SetComputeRoot32BitConstants(1, 2, copy, 0);
+      list->Dispatch((copy[0] + 63) / 64, 1, 1);
+      result.sample.unreadable[i].bytes = source.bytes;
+    }
+    // Buffers promote from COMMON and decay after ExecuteCommandLists.
+    const D3D12_RESOURCE_BARRIER leaving{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {result.storage.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+    list->ResourceBarrier(1, &leaving);
+    const UINT offset = (selected ? *selected * BLOCK : 0);
+    const UINT bytes = (selected ? current.unreadable[*selected].bytes : BYTES);
+    list->CopyBufferRegion(result.readback.Get(), offset, result.storage.Get(), offset, bytes);
+  }
+
+  void Complete(Pending& pending) {
+    const D3D12_RANGE read{0, BYTES};
+    void* data = nullptr;
+    if (FAILED(pending.readback->Map(0, &read, &data))) return;
+    struct Unmap {
+      ID3D12Resource* buffer;
+      ~Unmap() {
+        const D3D12_RANGE written{};
+        buffer->Unmap(0, &written);
+      }
+    } unmap{pending.readback.Get()};
+    if (!data) return;
+    auto& sample = pending.sample;
+    history_.Observe(sample, sample.unreadable.size(), [&](size_t i, std::span<float> row) {
+      const auto bytes = sample.unreadable[i].bytes;
+      std::memcpy(row.data(), static_cast<const std::byte*>(data) + i * BLOCK, bytes);
+      return bytes / sizeof(float);
+    }, true);
+  }
+
+  auto Predict(const Offer& current) const noexcept { return history_.Predict(current); }
+};
+
+// The same upstream GPU verification and decoder as Carrier and DX12
+// presentation. Here its descriptors and readback retire with the exact
+// game recording instead of the Carrier queue's copy point.
+struct TaaMotion12 {
+  struct Slot {
+    std::shared_ptr<submission::RecordingStatus> recording;
+    uint64_t signal = 0;
+    TaaConstants12::Pending constants;
+  };
+  static constexpr UINT SLOTS = 8;
+  std::mutex mutex;
+  std::array<Slot, SLOTS> slots;
+  bridge::MotionAuditRing12<SLOTS> audit;
+  TaaConstants12 constants;
+  uintptr_t context = 0;
+  uint64_t generation = 0, signal = 0;
+  UINT width = 0, height = 0;
+  bool retired = false;
+
+  bool Idle() const {
+    return std::ranges::all_of(slots, [](const Slot& slot) { return submission::ResourceReleasable(&slot); });
+  }
+
+  ID3D12Resource* Decode(ID3D12GraphicsCommandList* list, const scene_feed::taa_dx12::Offer& offer,
+                          std::optional<::scene_feed::live_policy::JitterOffset>* prediction) {
+    if (!nexus::queue_tracking_active.load(std::memory_order_relaxed)) return nullptr;
+    nexus::ComputeStateEnvelope state(list);
+    state.StopCapture();
+    if (!state.CanInject()) return nullptr;
+    renodx::utils::directx::NativeFromReShadeProxy(&list);
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return nullptr;
+    const std::lock_guard lock(mutex);
+    uint64_t completed = signal;
+    for (auto& slot : slots) {
+      if (!slot.signal) continue;
+      if (!submission::ResourceReleasable(&slot)) {
+        completed = (std::min)(completed, slot.signal - 1);
+      } else if (slot.recording && !slot.recording->submitted.load(std::memory_order_acquire)) {
+        // Its GPU costs and previous picture never existed.
+        audit.Discontinuity();
+        slot.recording.reset();
+      }
+    }
+    UINT index = 0;
+    while (index < SLOTS && slots[index].signal > completed) ++index;
+    if (index == SLOTS) return nullptr;
+    const bool learn = prediction && std::ranges::any_of(offer.unreadable,
+        [](const auto& source) { return source.bytes != 0; });
+    if (learn) {
+      // The native tracker supplies completion. Retire only submitted
+      // samples, in recording order, before recycling a slot.
+      std::array<Slot*, SLOTS> ready{};
+      UINT count = 0;
+      for (auto& prior : slots) {
+        if (prior.signal <= completed && prior.constants.sample.frame) ready[count++] = &prior;
+      }
+      auto pending = std::span(ready).first(count);
+      std::ranges::sort(pending, {}, &Slot::signal);
+      for (auto* prior : pending) {
+        if (prior->recording && prior->recording->submitted.load(std::memory_order_acquire)) {
+          nexus::GuardHook([&] { constants.Complete(prior->constants); });
+        }
+        prior->constants.sample.frame = 0;
+      }
+      *prediction = constants.Predict(offer);
+    }
+    auto& slot = slots[index];
+    slot.constants.sample.frame = 0;
+    submission::TrackUse(list, &slot, submission::UseKind::kProvider);
+    slot.recording = submission::ObserveRecording(list);
+    slot.signal = ++signal;
+    const auto& view = offer.region;
+    const auto pass = scene_feed::taa_dx12::graph::Mix(offer.pipeline, offer.shape);
+    const auto key = offer.motion.allocation ? offer.motion.allocation : scene_feed::taa_dx12::Identity(offer.motion.resource);
+    state.MarkInjectionCommandsRecorded();
+    const nexus::InjectedCommandScope inside;
+    if (learn) nexus::GuardHook([&] { constants.Record(device.Get(), list, slot.constants, offer); });
+    audit.SetReadingLayout({.route = scene_feed::ReadingLayout::Route::TAA_DX12,
+        .pass = offer.shape, .local_pass = pass,
+        .depth = offer.depth.format,
+        .same_grid = offer.depth.width == offer.motion.width && offer.depth.height == offer.motion.height,
+        .offset = view.x || view.y, .source_layout = offer.shader_layout});
+    audit.SetSourceView(offer.color.format, view.x, view.y, view.width, view.height);
+    bridge::MotionAlternates12 inputs{.encoding = offer.motion_encoding};
+    if (offer.phase) {
+      inputs.phase = ::scene_feed::live_policy::JitterOffset{offer.jitter_x, offer.jitter_y};
+    } else if (prediction) {
+      inputs.phase = *prediction;
+    }
+    temporal_backend::SceneMotionDx12 camera;
+    if (offer.motion_encoding.ObjectVelocity() && offer.clip_to_previous && offer.depth.resource
+        && offer.depth.resource != offer.motion.resource && offer.depth.state != UINT_MAX) {
+      std::ranges::copy(*offer.clip_to_previous, camera.camera);
+      inputs.camera = &camera;
+      inputs.depth = {.resource = offer.depth.resource, .format = offer.depth.format,
+                      .width = view.width, .height = view.height, .state = offer.depth.state, .x = view.x, .y = view.y};
+    }
+    return audit.Record(device.Get(), list, offer.color.resource, offer.motion.resource, key,
+                        offer.frame, offer.frame - 1, index, completed, slot.signal, view.width, view.height,
+                        offer.color.state, offer.motion.state, offer.motion.format, offer.family, nullptr, &inputs);
   }
 };
 
@@ -98,6 +319,7 @@ struct DevicesDx12 {
   };
   std::list<Device> sessions;
   std::list<StreamDx12> streams;
+  std::list<std::shared_ptr<TaaMotion12>> taa_motion;
 };
 struct RegistryDx12 {
   std::shared_mutex mutex;
@@ -109,13 +331,25 @@ struct RegistryDx12 {
     // MSVC allocates a sentinel for even an empty std::list. The ordinary
     // Present path should not pay for one when no stream is being retired.
     std::optional<std::list<StreamDx12>> pending;
+    std::optional<std::list<std::shared_ptr<TaaMotion12>>> finished;
     {
       std::unique_lock lock(mutex);
       if (devices == nullptr) return;
+      auto& pools = devices->taa_motion;
+      for (auto it = pools.begin(); it != pools.end();) {
+        auto current = it++;
+        auto& pool = **current;
+        if (shutdown || !scene_feed::Enabled() || pool.generation != scene_feed::Generation()) pool.retired = true;
+        if (pool.retired && current->use_count() == 1 && (shutdown || pool.Idle())) {
+          if (!finished) finished.emplace();
+          finished->splice(finished->end(), pools, current);
+        }
+      }
       auto& streams = devices->streams;
       for (auto it = streams.begin(); it != streams.end();) {
         auto current = it++;
-        if (shutdown || !enabled.load(std::memory_order_relaxed)) current->retired = true;
+        if (shutdown || !enabled.load(std::memory_order_relaxed)
+            || (current->source == Source::TEMPORAL && !scene_feed::Enabled())) current->retired = true;
         if (current->retired && !current->recording
             && (shutdown || submission::ResourceReleasable(current->dlss))) {
           if (!pending) pending.emplace();
@@ -182,6 +416,11 @@ inline void RetireDx12(Source source, uintptr_t context) noexcept {
   {
     std::unique_lock lock(registry.mutex);
     if (registry.devices == nullptr) return;
+    if (source == Source::TEMPORAL) {
+      for (auto& pool : registry.devices->taa_motion) {
+        if (pool->context == context) pool->retired = true;
+      }
+    }
     for (auto& stream : registry.devices->streams) {
       if (stream.source == source && stream.context == context) stream.retired = true;
     }
@@ -228,9 +467,10 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
         .device = device.Get(), .fixed_width = (frame.dynamic_resolution ? 0 : frame.render_width),
         .fixed_height = (frame.dynamic_resolution ? 0 : frame.render_height),
         .output_width = frame.output_width, .output_height = frame.output_height,
-        .game_mode = frame.game_mode, .hdr = frame.hdr, .auto_exposure = frame.auto_exposure,
+        .game_mode = frame.game_mode, .scene_output = frame.output_view,
+        .hdr = frame.hdr, .auto_exposure = frame.auto_exposure,
         .motion_low_res = frame.motion_low_res, .motion_jittered = frame.motion_jittered,
-        .depth_inverted = frame.depth_inverted, .settings = settings};
+        .depth_inverted = frame.depth_inverted, .scene_taa = frame.scene_taa, .settings = settings};
     auto& registry = internal::registry;
     internal::StreamDx12* stream = nullptr;
     {
@@ -345,6 +585,8 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
     UINT count = 0;
     std::array<ID3D12Resource*, 6> resources{};
     size_t resource_count = 0;
+    ID3D12Resource* typed_motion = nullptr;
+    D3D12_BOX motion_box{};
     const auto bind = [&](ResourceDx12* input, uint32_t width, uint32_t height, bool output = false) {
       auto* resource = input->resource;
       if (resource == nullptr) return false;
@@ -359,13 +601,33 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
           || description.Width < uint64_t(input->x) + width || description.Height < uint64_t(input->y) + height
           || (output ? (description.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0
                      : (description.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0)) return false;
-      const auto target = (output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      auto target = output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      // NGX gets the resource, not FSR's SRV. Preserve its signed interpretation
+      // with a bit-exact copy within the same DXGI format family. One allocation
+      // per used format covers dynamic subrects for the lifetime of the feature.
+      if (frame.source == Source::TEMPORAL && input == &frame.motion
+          && ((description.Format == DXGI_FORMAT_R16G16_TYPELESS && frame.motion_view == DXGI_FORMAT_R16G16_SNORM)
+              || (description.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS
+                  && frame.motion_view == DXGI_FORMAT_R16G16B16A16_SNORM))) {
+        auto& scratch = stream->scene_motion[frame.motion_view == DXGI_FORMAT_R16G16_SNORM ? 0 : 1];
+        if (!scratch && !nexus::CreateScratchTexture(runtime->device.Get(), frame.output_width, frame.output_height,
+                frame.motion_view, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                scratch.GetAddressOf(), L"" NR_NEXUS_NAME " FSR2 signed motion")) return false;
+        typed_motion = scratch.Get();
+        motion_box = {input->x, input->y, 0, input->x + width, input->y + height, 1};
+        target = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      }
       constexpr auto COMPUTE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_UNORDERED_ACCESS
                                     | D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_COPY_DEST;
-      if (input->state == UINT_MAX || (compute && (input->state & ~COMPUTE_STATES) != 0)) return false;
+      if (input->state == UINT_MAX) return false;
+      // A compute-readable texture can be shared with another reader.
+      // Keep the full read mask instead of serializing a redundant transition.
+      if (!output && frame.source == Source::TEMPORAL && (input->state & target)) return true;
       if (input->state != target) {
+        if (compute && (input->state & ~COMPUTE_STATES) != 0) return false;
+        const UINT subresource = frame.source == Source::TEMPORAL ? 0u : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         barriers[count++] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                             .Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, input->state, target}};
+                             .Transition = {resource, subresource, input->state, target}};
       }
       return true;
     };
@@ -380,7 +642,15 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
       return stream->Report("resource_or_region_mismatch");
     }
 
-    const SourceScope scope(frame.source, settings, frame.output.state, runtime->runtime_identity, frame.game_mode);
+    const bool embedded = frame.source == Source::TEMPORAL;
+    if (embedded && !stream->scene_result
+        && !nexus::CreateScratchTexture(runtime->device.Get(), frame.output_width, frame.output_height,
+                frame.output_view, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                stream->scene_result.GetAddressOf(), L"" NR_NEXUS_NAME " Scene Feed replacement")) {
+      return stream->Report("scene_output_unavailable");
+    }
+
+    const SourceScope scope(frame.source, settings, frame.output.state, runtime->runtime_identity, frame.game_mode, nullptr, frame.size_owner);
     nexus::ComputeStateEnvelope state(frame.command_list);
     state.StopCapture();
     if (!state.CanInject()) return stream->Report("awaiting_command_list_reset");
@@ -436,7 +706,7 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
       const bool proxy_commands = NativeFromReShadeProxy(&native_commands);
       const bool proxy_device = NativeFromReShadeProxy(&native_device);
       std::ostringstream diagnostics;
-      diagnostics << "DLSS SR Create source=" << (frame.source == Source::FFX ? "FFX" : "XeSS")
+      diagnostics << "DLSS SR Create source=" << stream->Name()
                   << " session=" << (runtime->initialized_here ? "owned" : "borrowed")
                   << " input_list=" << frame.command_list << " list_proxy=" << proxy_commands
                   << " recording_list=" << commands
@@ -456,7 +726,7 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
             params->Set(NVSDK_NGX_Parameter_OutHeight, frame.output_height);
             params->Set(NVSDK_NGX_Parameter_PerfQualityValue,
                         QualityFromDimensions(frame.render_width, frame.render_height, frame.output_width, frame.output_height));
-            ApplySettings(params, settings);
+            ApplySettings(params, ResolveFrameSettings(settings, frame));
           });
       if (status.result != native_dlaa::Result::READY) {
         check_borrow(status.sdk);
@@ -509,9 +779,10 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
     stream->last_recording = current;
     state.MarkInjectionCommandsRecorded();
     if (count != 0) commands->ResourceBarrier(count, barriers.data());
+    auto* const evaluated = embedded ? stream->scene_result.Get() : frame.output.resource;
     if (frame.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
       // There was no transition to order an earlier UAV clear or write.
-      nexus::UavBarrier(commands, frame.output.resource);
+      nexus::UavBarrier(commands, evaluated);
     }
     struct Restore {
       ID3D12GraphicsCommandList* commands;
@@ -526,11 +797,20 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
         }
         if (count != 0) commands->ResourceBarrier(count, barriers);
       }
-    } restore{commands, frame.output.resource, barriers.data(), count};
+    } restore{commands, evaluated, barriers.data(), count};
+    if (typed_motion) {
+      const nexus::InjectedCommandScope injected;
+      constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      constexpr auto write = D3D12_RESOURCE_STATE_COPY_DEST;
+      nexus::Transition(commands, typed_motion, read, write, 0);
+      nexus::CopyMip0(commands, typed_motion, frame.motion.resource, &motion_box);
+      nexus::Transition(commands, typed_motion, write, read, 0);
+      frame.motion = {typed_motion, read};
+    }
     evaluating = true;
     const auto result = dlss->EvaluateFeature({
         .commands = commands, .color = frame.color.resource, .motion = frame.motion.resource,
-        .depth = frame.depth.resource, .output = frame.output.resource, .exposure = frame.exposure.resource,
+        .depth = frame.depth.resource, .output = evaluated, .exposure = frame.exposure.resource,
         .bias_current_color = frame.bias.resource, .color_x = frame.color.x, .color_y = frame.color.y,
         .motion_x = frame.motion.x, .motion_y = frame.motion.y, .depth_x = frame.depth.x, .depth_y = frame.depth.y,
         .output_x = frame.output.x, .output_y = frame.output.y, .bias_x = frame.bias.x, .bias_y = frame.bias.y,
@@ -543,8 +823,68 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
       stream->failed = true;
       return stream->Report("evaluate_failed", result, DispatchResult::FAILED);
     }
+    const auto accepted = stream->Report("evaluate_accepted", result, DispatchResult::SUCCESS);
+    if (embedded) {
+      // No call that can fail remains after committing the image. A failed
+      // evaluation may have written to evaluated; the original still runs.
+      const nexus::InjectedCommandScope injected;
+      constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      nexus::Transition(commands, evaluated, uav, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+      nexus::Transition(commands, frame.output.resource, uav, D3D12_RESOURCE_STATE_COPY_DEST, 0);
+      nexus::CopyMip0(commands, frame.output.resource, evaluated);
+      nexus::Transition(commands, frame.output.resource, D3D12_RESOURCE_STATE_COPY_DEST, uav, 0);
+      nexus::Transition(commands, evaluated, D3D12_RESOURCE_STATE_COPY_SOURCE, uav, 0);
+    }
     recording.success = true;
-    return stream->Report("evaluate_accepted", result, DispatchResult::SUCCESS);
+    namespace lv = ui::layer_view;
+    if (lv::ObserveWanted(lv::Reader::SR)) {
+      try {
+        const uint32_t mw = frame.motion_low_res ? frame.render_width : frame.output_width;
+        const uint32_t mh = frame.motion_low_res ? frame.render_height : frame.output_height;
+        const auto plane = [](const ResourceDx12& resource, uint32_t w, uint32_t h, lv::Origin origin) {
+          return lv::PlaneDetails{reinterpret_cast<uintptr_t>(resource.resource),
+              resource.resource ? static_cast<uint32_t>(resource.resource->GetDesc().Format) : 0u,
+              {.x = resource.x, .y = resource.y, .width = w, .height = h}, origin};
+        };
+        lv::Details details{.api = lv::Api::DX12, .consumer = lv::Reader::SR,
+            .device = reinterpret_cast<uintptr_t>(runtime->device.Get()), .context = frame.context,
+            .color = reinterpret_cast<uintptr_t>(frame.color.resource),
+            .motion = plane(frame.motion, mw, mh, frame.source == Source::TEMPORAL ? lv::Origin::UNKNOWN : lv::Origin::GAME),
+            .depth = plane(frame.depth, frame.render_width, frame.render_height,
+                           frame.source == Source::TEMPORAL ? lv::Origin::DISCOVERED : lv::Origin::GAME),
+            .motion_scale_x = frame.mv_scale_x, .motion_scale_y = frame.mv_scale_y,
+            .jitter_x = frame.jitter_x, .jitter_y = frame.jitter_y, .jitter_known = true,
+            .reset = reset, .depth_direction_known = true, .depth_near_one = frame.depth_inverted,
+            .render_width = frame.render_width, .render_height = frame.render_height,
+            .output_width = frame.output_width, .output_height = frame.output_height};
+        lv::StampDetails(details);
+        lv::PublishDetails(details);
+        if (lv::Wanted(lv::Reader::SR)) {
+          const nexus::InjectedCommandScope injected;
+          // Capture the actual typed/rebased inputs (including typed_motion
+          // above) while their successful SDK read state is still live.
+          constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+          const auto actual_state = [read](const ResourceDx12& r) { return (r.state & read) ? r.state : read; };
+          lv::Inputs view{.depth = details.depth.region, .motion = details.motion.region,
+              .current = {.x = frame.color.x, .y = frame.color.y,
+                          .width = frame.render_width, .height = frame.render_height},
+              .motion_to_uv_x = frame.mv_scale_x / mw, .motion_to_uv_y = frame.mv_scale_y / mh,
+              .depth_direction_known = true, .depth_near_one = frame.depth_inverted,
+              .picture_encoding = frame.hdr ? lv::Encoding::SCRGB : lv::Encoding::SDR};
+          lv::NativeBindingsDx12 actual{
+              .depth = {frame.depth.resource, lv::FloatView(frame.depth.resource->GetDesc().Format, true)},
+              .motion = {frame.motion.resource, lv::FloatView(frame.motion.resource->GetDesc().Format)},
+              .current = {frame.color.resource, lv::FloatView(frame.color.resource->GetDesc().Format)}};
+          auto [ready, retired] = lv::RecordingProof(current);
+          stream->layer_view.Record(commands, details, view, actual,
+              {actual_state(frame.depth), actual_state(frame.motion), actual_state(frame.color)},
+              std::move(ready), std::move(retired));
+        }
+      } catch (...) {
+        // The accepted output and original restoration remain authoritative.
+      }
+    }
+    return accepted;
   } catch (...) {
     return (evaluating ? DispatchResult::FAILED : DispatchResult::BYPASS);
   }

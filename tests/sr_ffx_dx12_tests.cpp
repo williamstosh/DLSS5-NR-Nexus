@@ -102,6 +102,12 @@ __declspec(noinline) ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxD
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FFX test failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
 
 int main() {
+  static sr::FrameDx12 upstream;
+  static int observations = 0;
+  sr::provider_activity::fallback<sr::FrameDx12> = [](const sr::FrameDx12& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   ComPtr<IDXGIFactory4> factory;
   ComPtr<IDXGIAdapter> warp;
   ComPtr<ID3D12Device> device;
@@ -160,12 +166,48 @@ int main() {
   create_result = FFX_API_RETURN_ERROR_PARAMETER;
   CHECK(create(&context, &init.header, nullptr) == create_result);
   CHECK(dispatch(&context, &frame.header) == 0 && native == 1 && replaced == 0);
+  CHECK(observations == 0);
   create_result = 0;
   enabled = false;
   CHECK(create(&context, &init.header, nullptr) == 0 && created == 2);
+  static sr::provider_activity::OriginalCall12 ticket12;
+  static const sr::provider_activity::OriginalReader12 reader12{
+      .requested = []() noexcept -> uint64_t { return 45; },
+      .observe = [](const sr::FrameDx12& frame, const sr::provider_activity::OriginalCall12& ticket) noexcept {
+        ticket12 = ticket;
+        sr::provider_activity::Observe(frame);
+      }};
+  sr::provider_activity::original_reader12 = &reader12;
   CHECK(dispatch(&context, &frame.header) == 0 && native == 2 && game_input == &frame.header);
+  CHECK(ticket12.configuration == 45 && ticket12.Current() && !upstream.reset
+        && upstream.motion.resource == motion.Get() && upstream.depth.resource == depth.Get()
+        && upstream.motion.state == D3D12_RESOURCE_STATE_COPY_SOURCE && upstream.depth_inverted
+        && upstream.motion_jittered && upstream.mv_scale_x == -480.f && upstream.mv_scale_y == 270.f);
+  CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.command_list == list.Get()
+        && upstream.output.resource == output.Get() && upstream.output_width == 960 && upstream.output_height == 540);
+  {
+    abi::DispatchInfo partial{};
+    static_assert(sizeof(partial) == sizeof(frame));
+    std::memcpy(&partial, &frame, sizeof(partial));
+    const abi::Context shape{.max_render = {640, 360}, .max_output = {960, 540}};
+    sr::FrameDx12 observed;
+    partial.motion_scale.x = 0.f;
+    partial.output.state = FFX_API_RESOURCE_STATE_COMPUTE_READ;
+    CHECK(abi::Describe(shape, partial, &observed, true));
+    abi::ValidateOriginalGuides(partial, &observed);
+    CHECK(!observed.motion.resource && observed.depth.resource == depth.Get()
+          && observed.output.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    CHECK(!abi::Describe(shape, partial, &observed));
+    partial.motion_scale.x = -480.f;
+    partial.depth = {};
+    CHECK(abi::Describe(shape, partial, &observed, true));
+    abi::ValidateOriginalGuides(partial, &observed);
+    CHECK(observed.motion.resource == motion.Get() && !observed.depth.resource);
+  }
   enabled = true;
   CHECK(dispatch(&context, &frame.header) == 0 && replaced == 1 && native == 2);
+  CHECK(!ticket12.Current());
+  sr::provider_activity::original_reader12 = nullptr;
   const auto lifetime = received.context;
   CHECK(received.source == sr::Source::FFX && lifetime != 0 && received.command_list == list.Get());
   CHECK(received.hdr && received.depth_inverted && received.motion_low_res && received.motion_jittered
@@ -191,19 +233,26 @@ int main() {
   // by a second upscaler on the same output.
   outcome = sr::DispatchResult::FAILED;
   CHECK(dispatch(&context, &frame.header) == FFX_API_RETURN_ERROR_RUNTIME_ERROR && failed_count == 1 && native == 2);
+  CHECK(observations == 1 && upstream.context == lifetime);
   outcome = sr::DispatchResult::SUCCESS;
   CHECK(dispatch(&context, &frame.header) == 0 && replaced == 3 && received.reset && native == 2);
   outcome = sr::DispatchResult::BYPASS;
   forward_dispatch = dispatch;
   CHECK(dispatch(&context, &frame.header) == 0 && bypassed == 1 && native == 3);
+  CHECK(observations == 2);  // The forwarding DLL calls the same export again.
+  CHECK(upstream.render_width == 480 && upstream.render_height == 270);
   CHECK(game_reset && !frame.reset && game_input != &frame.header && retired_count == 1 && last_retired == lifetime);
   CHECK(dispatch(&context, &frame.header) == 0 && bypassed == 2 && native == 4 && !game_reset && retired_count == 1);
   outcome = sr::DispatchResult::SUCCESS;
   frame.output.state = 0xffffu;
   CHECK(dispatch(&context, &frame.header) == 0 && native == 5);
+  CHECK(observations == 3);  // The SDK succeeded, but the output state is unknown.
   frame.output.state = FFX_API_RESOURCE_STATE_COMPUTE_READ;
   frame.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ;
+  frame.renderSize = {0, 270};
   CHECK(dispatch(&context, &frame.header) == 0 && native == 6);
+  CHECK(observations == 4 && !upstream.render_width && !upstream.render_height && upstream.output_width == 960);
+  frame.renderSize = {480, 270};
   frame.flags = 0;
   CHECK(dispatch(&context, &frame.header) == 0 && replaced == 4 && received.reset);
   CHECK(received.output.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -217,6 +266,7 @@ int main() {
   CHECK(create(&context, &init.header, nullptr) == 0);
   frame.upscaleSize = {800, 450};
   CHECK(dispatch(&context, &frame.header) == 0 && native == 7);  // The low-res MV no longer covers the grid.
+  CHECK(upstream.context != lifetime && upstream.output_width == 800 && upstream.output_height == 450);
   frame.motionVectors = ffxApiGetResourceDX12(full_motion.Get());
   frame.motionVectorScale = {800.f, -450.f};
   frame.reactive = frame.exposure;
@@ -227,9 +277,12 @@ int main() {
   CHECK(received.auto_exposure && !received.exposure.resource && !received.bias.resource);
   enabled = false;
   game_result = FFX_API_RETURN_ERROR_PARAMETER;
+  const int before_error = observations;
   CHECK(dispatch(&context, &frame.header) == game_result && native == 8 && game_reset && retired_count == 2);
+  CHECK(observations == before_error);
   game_result = 0;
   CHECK(dispatch(&context, &frame.header) == 0 && native == 9 && game_reset && retired_count == 3);
+  CHECK(observations == before_error + 1);
   CHECK(destroy(&context, nullptr) == 0 && retired_count == 4);
   enabled = true;
   init.flags = FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
@@ -240,6 +293,8 @@ int main() {
   init.flags = 0;
   CHECK(create(&context, &init.header, nullptr) == 0);
   CHECK(dispatch(&context, &frame.header) == 0 && native == 11 && replaced == 6);
+  CHECK(observations == before_error + 1);
+  sr::provider_activity::fallback<sr::FrameDx12> = nullptr;
   CHECK(destroy(&context, nullptr) == 0 && retired_count == 4);
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto& counters = abi::hooks.counters;

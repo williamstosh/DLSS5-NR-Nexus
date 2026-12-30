@@ -49,7 +49,11 @@
 #include <utility>
 #include <vector>
 
+#if __has_include("../../utils/directx.hpp")
 #include "../../utils/directx.hpp"
+#else
+#include <utils/directx.hpp>
+#endif
 #include "gpu_lease.hpp"
 #include "module_guid.hpp"
 #include "native_guide_read.hpp"
@@ -142,6 +146,10 @@ struct RecordingStatus {
   // objects whose last recording is no longer in live_uses.
   native_guide_queue::SubmissionOrder guide_order;
   uint64_t last_execute = 0;
+  // CPU forwards, independent of GPU retirement. A reservation alone may
+  // be skipped by the recorder dependency check.
+  uint64_t native_forwards = 0;
+  size_t pending_forwards = 0;
   bool completed_healthy = false;
   size_t completed_submission_count = 0;
   bool completed_native_forward = false;
@@ -181,6 +189,11 @@ struct Generation {
   uint64_t unreserved_submissions = 0;
   std::shared_ptr<native_guide_queue::GuideReadPacket> guide_read;
   bool guide_read_conflict = false;
+  // Keep the registered use alive even if an SR reader wins the recording.
+  std::shared_ptr<native_guide_queue::GuideReadPacket> scene_read;
+  const std::shared_ptr<native_guide_queue::GuideReadPacket>& GuideRead() const noexcept {
+    return guide_read || guide_read_conflict ? guide_read : scene_read;
+  }
   // Only explicit writes to potential SR outputs. The resource generation
   // and first operation are enough to recognize a pre-recorded overwrite.
   struct SceneWrite {
@@ -564,17 +577,18 @@ inline std::vector<PendingSubmission> BeginSubmission(
     if (reservation_fault != nullptr) reservation_fault(1);
 #endif
     pending.push_back({.list = key, .generation = state.current, .submission_index = submission_index,
-                       .guide_read = generation.guide_read, .recorder_dependencies = generation.recorder_dependencies});
+                       .guide_read = generation.GuideRead(), .recorder_dependencies = generation.recorder_dependencies});
     if (generation.first_execute == execute && generation.first_submission_index == SIZE_MAX) {
       generation.first_submission_index = submission_index;
     }
+    if (generation.status) ++generation.status->pending_forwards;
     --generation.unreserved_submissions;
   }
   return pending;
 }
 
-// The source owner calls this after recording its tracked clone writes. Two
-// capture owners on one recording make the one-reader seam ambiguous.
+// Each set of clone writes remains a tracked use of the game recording.
+// Only its last unambiguous SR reader is appended to the Execute batch.
 inline bool RegisterGuideRead(const RecordingStatus& status, const std::shared_ptr<native_guide_queue::GuideReadPacket>& read) {
   const std::lock_guard lock(tracker_mutex);
   if (read == nullptr || read->recording != std::pair{status.list, status.generation}
@@ -586,10 +600,25 @@ inline bool RegisterGuideRead(const RecordingStatus& status, const std::shared_p
   auto& generation = found->second;
   if (!generation.open || generation.owner != RecordingOwner::kBorrowedGame || generation.first_execute != 0
       || generation.guide_read_conflict) return false;
-  if (generation.guide_read != nullptr) {
-    generation.guide_read.reset();
-    generation.guide_read_conflict = true;
-    return false;
+  if (read->scene_depth) {
+    if (generation.GuideRead()) return false;
+    generation.scene_read = read;
+    return true;
+  }
+  if (const auto& prior = generation.guide_read) {
+    const bool same_output = read->sr_output && read->sr_output_generation
+        && read->sr_output == prior->sr_output && read->sr_output_generation == prior->sr_output_generation
+        && read->device == prior->device && read->present_queue == prior->present_queue
+        && read->frontend_owner.lock() == prior->frontend_owner.lock()
+        && read->buffer_generation == prior->buffer_generation && read->configuration == prior->configuration
+        && read->capture_serial > prior->capture_serial;
+    if (!same_output || (prior->recording_viewport && read->recording_viewport
+                         && prior->recording_viewport != read->recording_viewport)) {
+      generation.guide_read.reset();
+      generation.guide_read_conflict = true;
+      return false;
+    }
+    if (!read->recording_viewport) read->recording_viewport = prior->recording_viewport;
   }
   generation.guide_read = read;
   return true;
@@ -606,14 +635,15 @@ inline bool CanForwardGuideRead(const PendingSubmission& pending, ID3D12CommandQ
   if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
       || FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || device == nullptr
       || renodx::utils::directx::NativeIdentity(device.Get()) != read->device.Get()) return false;
-  if (!renodx::utils::directx::SameNativeObject(queue, read->present_queue.Get()) && device->GetNodeCount() != 1) return false;
+  if (!renodx::utils::directx::SameNativeObject(queue, read->present_queue.Get())
+      && (read->scene_depth || device->GetNodeCount() != 1)) return false;
   const std::lock_guard lock(tracker_mutex);
   const auto tracked = tracked_lists.find(pending.list);
   if (tracked == tracked_lists.end() || tracked->second.current != pending.generation) return false;
   const auto found = tracked->second.generations.find(pending.generation);
   if (found == tracked->second.generations.end()) return false;
   const auto& generation = found->second;
-  return generation.open && generation.owner == RecordingOwner::kBorrowedGame && generation.guide_read == read
+  return generation.open && generation.owner == RecordingOwner::kBorrowedGame && generation.GuideRead() == read
       && generation.status != nullptr && generation.status->commands_closed.load() && generation.unreserved_submissions == 0
       && pending.submission_index == 0 && generation.submissions.size() == 1 && generation.submissions.front().pending;
 }
@@ -628,7 +658,8 @@ inline void CompleteSubmission(
     QueueOrderProof queue_order = {},
     bool healthy_native_forward = false,
     bool retirement_only = false,
-    uint64_t ordered_guide_capture = 0, native_guide_queue::SubmissionOrder guide_order = {}) {
+    uint64_t ordered_guide_capture = 0, native_guide_queue::SubmissionOrder guide_order = {},
+    bool forwarded = false, std::span<const std::pair<uint64_t, uint64_t>> omitted = {}) {
   if (pending.empty()) return;
   std::lock_guard<std::mutex> lock(tracker_mutex);
   for (const PendingSubmission& reservation : pending) {
@@ -641,6 +672,12 @@ inline void CompleteSubmission(
     auto& submission = submissions[reservation.submission_index];
     if (!submission.pending) continue;
     submission.pending = false;
+    if (auto& status = gen_it->second.status; status && status->pending_forwards) {
+      --status->pending_forwards;
+      if (forwarded && std::ranges::find(omitted, std::pair{reservation.list, reservation.generation}) == omitted.end()) {
+        ++status->native_forwards;
+      }
+    }
     submission.healthy_native_forward = healthy_native_forward;
     submission.retirement_only = retirement_only;
     submission.fence = FenceRef(fence);
@@ -886,8 +923,7 @@ inline bool CanReuseRecordingObjects(
     std::pair<uint64_t, uint64_t> recording,
     const std::shared_ptr<RecordingStatus>& previous) {
   std::lock_guard lock(tracker_mutex);
-  if (previous == nullptr || (recording.first >> 63) != 0
-      || list_identity_fallbacks.load(std::memory_order_relaxed) != 0) return false;
+  if (previous == nullptr || (recording.first >> 63) != 0 || (previous->list >> 63) != 0) return false;
   for (const void* object : objects) {
     if (object == nullptr) continue;
     const bool discarded = previous->closed.load() && !previous->submitted.load();
@@ -897,7 +933,7 @@ inline bool CanReuseRecordingObjects(
       for (const auto& [generation, data] : state.generations) {
         if (std::ranges::find(data.uses, object) == data.uses.end()) continue;
         known = true;
-        if (data.unreserved_submissions != 0) return false;
+        if ((identity >> 63) != 0 || data.unreserved_submissions != 0) return false;
         if (identity == recording.first && generation == recording.second) continue;
         if (data.open) return false;
         if (data.submissions.empty()) {
@@ -1290,7 +1326,7 @@ struct TrackerStats {
   size_t lists = 0;
   size_t generations = 0;
   size_t open_generations = 0;
-  size_t unprovable_submissions = 0;
+  uint64_t unprovable_submissions = 0;
   size_t live_uses = 0;
   // Lists that could not store an identity (see ListIdentity).  Above zero
   // means some list is keyed by pointer again and its submissions may go

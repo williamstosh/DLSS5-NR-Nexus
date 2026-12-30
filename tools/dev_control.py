@@ -281,6 +281,9 @@ class Client:
             raise ValueError('set requires a key and Boolean confirm')
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout
         request = dict(id=str(uuid.uuid4()), op='set', key=key, value=value)
+        return self._confirmed_mutation(request, confirm, deadline)
+
+    def _confirmed_mutation(self, request, confirm, deadline):
         response = self._mutation(request, deadline)
         if confirm and response.get('status') == 'confirmation_required':
             identity, changes = response.get('identity'), response.get('changes')
@@ -336,6 +339,21 @@ class Client:
         if action == 'status':
             return self._request(request, deadline)
         return self._mutation(request, deadline)
+
+    def profile_slot(self, action='status', slot=None, *, confirm=False, deadline=None):
+        """Use a one-based Slot number. An accepted request still needs a later saved profile receipt."""
+        if action not in ('status', 'switch', 'restore') or type(confirm) is not bool or (confirm and action != 'restore'):
+            raise ValueError('profile_slot expects status, switch or restore with optional restore confirmation')
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        request = dict(id=str(uuid.uuid4()), op='profile_slot', action=action)
+        if action == 'status':
+            if slot is not None:
+                raise ValueError('profile_slot status accepts no slot')
+            return self._request(request, deadline)
+        if type(slot) is not int or not 1 <= slot <= (3 if action == 'restore' else 6):
+            raise ValueError('switch requires slot 1–6 and restore requires official slot 1–3')
+        request['slot'] = slot
+        return self._confirmed_mutation(request, confirm, deadline)
 
     def reset_nr(self, *, deadline=None):
         """Request the UI-equivalent NR reset; model and GPU completion require later observations."""
@@ -409,6 +427,14 @@ class Client:
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
+    def native_ui_alpha_preflight(self, action='status', *, deadline=None):
+        """Observe the existing bounded NR-off trace without touching game or add-on settings."""
+        if action not in ('arm', 'stop', 'status'):
+            raise ValueError('native_ui_alpha_preflight requires arm, stop or status')
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        request = dict(id=str(uuid.uuid4()), op='native_ui_alpha_preflight', action=action)
+        return self._request(request, deadline) if action == 'status' else self._mutation(request, deadline)
+
     def sr_output_marker(self, action='status', *, stage=None, x=None, y=None, linear_white_scale=None,
                          output_directory=None, deadline=None):
         """Read SR/HDR status, mark SR/NR output, or sample a single accepted VSR or HDR base frame."""
@@ -441,6 +467,57 @@ class Client:
             request['output_directory'] = output_directory
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout
         if action in ('status', 'video_status', 'hdr_status'):
+            return self._request(request, deadline)
+        return self._mutation(request, deadline)
+
+    def scene_feed(self, action, *, output_directory=None, frames=None, shader=None,
+                   crop_width=None, crop_height=None, source=None, layer_pixels=None, deadline=None):
+        """Inspect Scene Feed, select a DEV comparison, or record a dispatch or resource census."""
+        if action not in ('arm', 'status', 'cancel', 'read', 'compare', 'census_arm', 'census_status', 'census_cancel',
+                          'layer_pixels', 'layer_cancel'):
+            raise ValueError('Unknown scene_feed action')
+        request = dict(id=str(uuid.uuid4()), op='scene_feed', action=action)
+        if action == 'layer_pixels':
+            if (not isinstance(layer_pixels, (list, tuple)) or len(layer_pixels) != 2
+                    or any(type(v) is not int or not 0 <= v <= 16384 - 64 for v in layer_pixels)):
+                raise ValueError('Expected the top left of a 64x64 layer sample')
+            request.update(left=layer_pixels[0], top=layer_pixels[1])
+        elif layer_pixels is not None:
+            raise ValueError('Layer coordinates apply only to layer_pixels')
+        if action == 'compare':
+            if source not in ('auto', 'estimated', 'native'):
+                raise ValueError('compare requires source auto, estimated, or native')
+            request['source'] = source
+        elif source is not None:
+            raise ValueError('source applies only to compare')
+        if action == 'census_arm':
+            if not isinstance(output_directory, str) or not output_directory or '\0' in output_directory:
+                raise ValueError('census_arm requires an output_directory')
+            if type(frames) is not int or not 3 <= frames <= 48 or frames % 3:
+                raise ValueError('census_arm requires 3 to 48 frames in groups of three')
+            if any(v is not None for v in (shader, crop_width, crop_height)):
+                raise ValueError('A census takes no shader or crop filter')
+            request.update(output_directory=output_directory, frames=frames)
+        elif action == 'arm':
+            if not isinstance(output_directory, str) or not output_directory or '\0' in output_directory:
+                raise ValueError('arm requires an output_directory')
+            if type(frames) is not int or not 1 <= frames <= 32:
+                raise ValueError('arm requires an integer frames value from 1 to 32')
+            if shader is None:
+                shader = 0
+            if type(shader) is not int or not 0 <= shader <= 0xffffffff:
+                raise ValueError('shader must be an unsigned 32-bit integer')
+            if crop_width is None and crop_height is None:
+                crop_width, crop_height = 1280, 720
+            if (any(type(n) is not int or not 0 <= n <= 16384 for n in (crop_width, crop_height))
+                    or bool(crop_width) != bool(crop_height)):
+                raise ValueError('Supply both crop dimensions from 1 to 16384 or two zeros')
+            request.update(output_directory=output_directory, frames=frames, shader=shader,
+                           crop_width=crop_width, crop_height=crop_height)
+        elif any(v is not None for v in (output_directory, frames, shader, crop_width, crop_height)):
+            raise ValueError('scene_feed capture options apply only to arm')
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        if action in ('status', 'read', 'census_status'):
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
@@ -523,7 +600,7 @@ def main():
     parser.add_argument('--start-on-real-guides', action='store_true',
                         help='Wait up to 60 seconds for a Present with confirmed real guides')
     parser.add_argument('op', choices=('status', 'set', 'online-update', 'reset-nr', 'inline-restore-roi', 'present-handoff-capture',
-                                       'upscaled-replay-capture', 'sr-output-marker', 'hdr-roi-capture', 'monitor-render-probe'))
+                                       'upscaled-replay-capture', 'sr-output-marker', 'hdr-roi-capture', 'monitor-render-probe', 'profile-slot'))
     parser.add_argument('key', nargs='?')
     parser.add_argument('value', nargs='?', help='JSON typed value')
     args = parser.parse_args()
@@ -612,6 +689,14 @@ def main():
             try:
                 response = client.sr_output_marker(args.key or 'status', stage=args.stage, x=args.x, y=args.y,
                                                    linear_white_scale=args.linear_white_scale, output_directory=args.value)
+            except ValueError as error:
+                parser.error(str(error))
+        elif args.op == 'profile-slot':
+            if args.query_id is not None:
+                parser.error('profile-slot uses status without --query-id')
+            try:
+                response = client.profile_slot(args.key or 'status', int(args.value) if args.value is not None else None,
+                                               confirm=args.confirm)
             except ValueError as error:
                 parser.error(str(error))
         elif args.op == 'reset-nr':

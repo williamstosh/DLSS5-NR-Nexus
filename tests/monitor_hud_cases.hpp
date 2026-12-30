@@ -43,6 +43,30 @@ void RunMonitorHudCases(const Check& check) {
   inputs.summary = {.resolution = "2560x1440 -> 3840x2160", .stage = "Render", .gpu = "4.8ms"};
   inputs.summary.fps = "153";
   inputs.summary.fg = "3×";
+  namespace meter = ui::instruments;
+  namespace pm = renodx::addons::dlss5::presentmon;
+  pm::Metrics observed{.attributed=true,.fresh=true,.hardware_only=true};
+  observed.fps=153.;observed.latest_complete_multiplier=3;observed.pcl_ms=42.1;
+  observed.one_percent_low=110.;observed.interval_p99_ms=8.7;
+  pm::hardware::Sample power{.revision=1,.luid=1,.qpc=100,.begin_qpc=10,
+      .milliwatts=315000,.state=pm::hardware::State::CURRENT,
+      .provider=pm::hardware::Provider::NVML,.scope=pm::hardware::Scope::BOARD};
+  inputs.instruments.Update(observed,power);
+  check(inputs.instruments.Read(meter::Id::BOARD_POWER).value==315. &&
+        inputs.instruments.Read(meter::Id::P99).value==8.7 &&
+        inputs.instruments.Read(meter::Id::LOW).value==110.,
+        "the shared meter keeps real board power, P99 and 1-percent low in distinct unit contracts");
+  auto absent=observed;
+  absent.hardware_only=false;absent.latest_complete_multiplier.reset();absent.effective_multiplier=1.5;
+  auto rejected=power;rejected.scope=pm::hardware::Scope::CHIP;
+  meter::Snapshot test;
+  test.Update(absent,rejected);
+  check(test.os_rate&&test.Read(meter::Id::FG).value==1.5&&!test.Read(meter::Id::BOARD_POWER).value,
+        "OS timing and measured average multiplier remain distinct; chip power is not board power");
+  absent.ambiguous=true;power.milliwatts=0;
+  test.Update(absent,power);
+  check(!test.Read(meter::Id::FPS).value&&test.Read(meter::Id::BOARD_POWER).value==0.,
+        "a real API success zero is not a missing power reading; ambiguous timing remains absent");
   for (auto& pass : inputs.passes) {
     pass = {.requested_stage = "Render", .effective_stage = "Render",
             .execution_proof = "Completed submission", .requested_model = "Transformer",
@@ -275,9 +299,11 @@ void RunMonitorHudCases(const Check& check) {
   state.detailed = false;
   frame();
   frame();
-  check(window->HasCloseButton && (window->Flags & (ImGuiWindowFlags_NoInputs
-            | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize)) == 0,
-        "editing restores title close, mouse input, movement and resizing");
+  check(window->HasCloseButton && (window->Flags & (ImGuiWindowFlags_NoMouseInputs
+            | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize)) == 0
+            && (window->Flags & (ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus))
+                == (ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus),
+        "editing restores mouse, title close, movement and resizing while keeping controller focus in Nexus settings");
   check(output.find("Details") != std::string::npos && output.find("Lock") != std::string::npos,
         "editing exposes mode and pin settings");
   const auto click_tool = [&](unsigned index) {
@@ -415,17 +441,50 @@ void RunMonitorHudCases(const Check& check) {
   check(click_tool(5).settings_changed && !state.trends, "minimal trends can be turned off");
   interactive = false;
   frame(); frame();
+  inputs.super_resolution = "Synthetic SR 67%";
+  inputs.card.id = ui::CardId::kActive;
+  inputs.card.tone = ui::CardTone::kGood;
+  inputs.sr_state = ui::MonitorFeatureState::OFF;
+  inputs.fg_state = ui::MonitorFeatureState::PENDING;
+  frame();
+  check(output.find("Synthetic SR 67%") == std::string::npos
+            && output.find("Confirmed source frames") == std::string::npos
+            && output.find("NR") != std::string::npos && output.find("SR") != std::string::npos
+            && output.find("FG") != std::string::npos,
+        "passive minimal replaces the long NR/SR descriptions with one NR/SR/FG status row");
+  const auto feature_color = [&](ImVec4 tone) {
+    const auto color = ui::ToU32(tone);
+    return std::ranges::count_if(window->DrawList->VtxBuffer,
+        [&](const auto& vertex) { return vertex.col == color; });
+  };
+  check(feature_color(ui::CurrentTheme().good)>10 && feature_color(ui::CurrentTheme().idle)>10,
+        "confirmed active and explicitly off use distinct actual icon strokes");
+  const auto calm_geometry=state.geometry;
+  inputs.sr_state=ui::MonitorFeatureState::WARNING;
+  inputs.fg_state=ui::MonitorFeatureState::FAILED;
+  frame();
+  check(feature_color(ui::CurrentTheme().warn)>10 && feature_color(ui::CurrentTheme().bad)>10
+            && same_geometry(calm_geometry,state.geometry),
+        "warning and failure draw their own vector shapes without changing monitor geometry");
+  inputs.sr_state=ui::MonitorFeatureState::OFF;
+  inputs.fg_state=ui::MonitorFeatureState::PENDING;
+  frame();
   const auto minimal_height = state.geometry.size.y;
   const auto minimal_vertices = window->DrawList->VtxBuffer.Size;
-  check(output.find("Confirmed source frames") != std::string::npos
-            && output.find("153") != std::string::npos && output.find("3×") != std::string::npos
-            && output.find("Execution chain") == std::string::npos,
+  check(output.find("Confirmed source frames") == std::string::npos
+            && output.find("153.0") != std::string::npos && output.find("×") != std::string::npos
+            && output.find("315") != std::string::npos && output.find("8.7") != std::string::npos
+            && output.find("GPU power") != std::string::npos && output.find("Execution chain") == std::string::npos,
         "passive minimal preserves status and actual metrics without any pass drawing");
   const auto before_outline_theme = ui::CurrentThemeId();
   const float before_outline_opacity = state.background_opacity;
-  const auto has_outline = [&](const ImVec4& foreground) {
-    const auto color = ui::HudTextOutlineColor(foreground);
-    return std::ranges::any_of(window->DrawList->VtxBuffer, [&](const auto& vertex) { return vertex.col == color; });
+  const auto has_outline = [&] {
+    // The old contour generated black/white glyphs at 94% opacity.
+    const auto black = ImGui::GetColorU32(ImVec4(0.f, 0.f, 0.f, .94f));
+    const auto white = ImGui::GetColorU32(ImVec4(1.f, 1.f, 1.f, .94f));
+    return std::ranges::any_of(window->DrawList->VtxBuffer, [&](const auto& vertex) {
+      return vertex.col == black || vertex.col == white;
+    });
   };
   for (const auto& theme : ui::kThemes) {
     ui::SetTheme(theme.id);
@@ -433,12 +492,11 @@ void RunMonitorHudCases(const Check& check) {
     frame(); frame();
     const auto opaque_vertices = window->DrawList->VtxBuffer.Size;
     const auto opaque_geometry = state.geometry;
-    check(!has_outline(theme.MetricValueColor()), "opaque minimal has no extra outline geometry");
+    check(!has_outline(), "opaque minimal has no extra outline geometry");
     state.background_opacity = 0.f;
     frame(); frame();
-    check(has_outline(theme.MetricValueColor()) && has_outline(theme.text_secondary)
-              && has_outline(theme.text_primary) && window->DrawList->VtxBuffer.Size > opaque_vertices,
-          "transparent passive minimal submits real opposing-tone outline glyph vertices");
+    check(!has_outline() && window->DrawList->VtxBuffer.Size <= opaque_vertices,
+          "transparent passive minimal uses only the original crisp glyphs");
     const auto metric = output.find("153");
     check(metric != std::string::npos && output.find("153", metric + 3) == std::string::npos
               && same_geometry(opaque_geometry, state.geometry) && window->ScrollMax.y <= 1.f,
@@ -454,14 +512,18 @@ void RunMonitorHudCases(const Check& check) {
         "F8 restores execution chain and minimal mode actually submits fewer vertices and fits lower");
   state.background_opacity = 0.f;
   frame();
-  check(!has_outline(ui::CurrentTheme().MetricValueColor()), "non-minimal transparent views keep their existing text rendering");
+  check(!has_outline(), "non-minimal transparent views keep their existing text rendering");
   interactive = true;
   frame(); frame();
   check(click_tool(6).settings_changed && state.minimal, "manual minimal entry works from compact");
-  check(!has_outline(ui::CurrentTheme().MetricValueColor()), "editable transparent minimal does not add passive HUD outlines");
+  check(!has_outline(), "editable transparent minimal does not add passive HUD outlines");
   state.background_opacity = before_outline_opacity;
   check(click_tool(1).settings_changed && state.detailed && !state.minimal,
         "the details tool restores the execution chain directly from minimal");
+  frame();
+  check(output.find("Synthetic SR 67%") != std::string::npos,
+        "the detail view retains the same actual SR status");
+  inputs.super_resolution.clear();
   state.trends = true;
   state.fit_content = true;
   frame();
@@ -495,8 +557,11 @@ void RunMonitorHudCases(const Check& check) {
                     && (window->Flags & ImGuiWindowFlags_NoInputs) == ImGuiWindowFlags_NoInputs,
                 "every metric supports independent 10/30/60 second passive trends at each background opacity");
           bool text_opaque = false, curve_opaque = false, background_present = false;
-          const ImU32 text_color = ImGui::ColorConvertFloat4ToU32(ui::CurrentTheme().text_primary);
-          const ImU32 curve_color = ImGui::ColorConvertFloat4ToU32(ui::CurrentTheme().accent);
+          // Monitor text stays white in every theme; the selected trend keeps its own theme colour.
+          const ImU32 text_color = ImGui::ColorConvertFloat4ToU32(ui::kMonitorValueInk);
+          const ImVec4 curve_colors[] = {theme.accent, theme.good, theme.accent, theme.good, theme.warn,
+                                        theme.text_primary, theme.text_secondary, theme.warn, theme.accent};
+          const ImU32 curve_color = ImGui::ColorConvertFloat4ToU32(curve_colors[metric]);
           ImVec4 background = ui::CurrentTheme().bg_card;
           background.w = opacity;
           const ImU32 background_color = ImGui::ColorConvertFloat4ToU32(background);

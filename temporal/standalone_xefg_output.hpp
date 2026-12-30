@@ -189,6 +189,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
   }
 
   ID3D12CommandQueue* ApplicationQueue() const noexcept { return source_queue_.Get(); }
+  CreatePresentDiagnosticOverlay diagnostic_factory = nullptr;
 
   std::optional<SdkRelaySetupFailure> ReadSdkRelaySetupFailure() noexcept {
     std::shared_lock lock(mutex_);
@@ -582,6 +583,7 @@ class SwapChain final : public IDXGISwapChain4 {
       wrapper->Release();
       return S_FALSE;
     }
+    if (timing->diagnostic_factory) wrapper->staged_.SetDiagnosticOverlay(timing->diagnostic_factory(physical));
     if (timing->snapshot_count_ != 0 && timing->physical_ != nullptr && timing->physical_->ManagedHandoff()) {
       wrapper->tail_arrived_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
       wrapper->tail_deadline_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,

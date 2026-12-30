@@ -8,11 +8,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <shared_mutex>
 #include <utility>
 
 #include "../../utils/data.hpp"
 #include "frame_vk.hpp"
+#include "original_vk.hpp"
+#include "provider_activity.hpp"
 #include "xess_common.hpp"
 
 namespace renodx::addons::dlss5::sr::xess::vk {
@@ -80,7 +84,9 @@ int32_t Create(VkInstance instance, VkPhysicalDevice physical, VkDevice device, 
   const auto proc = loader ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetProcAddress(loader, "vkGetDeviceProcAddr")) : nullptr;
   const auto key = reinterpret_cast<uintptr_t>(*context);
   const Context entry{.module = slot.module, .retire = slot.retire, .instance = instance,
-                      .physical = physical, .device = device, .proc = proc, .history = {.generation = slot.generation}};
+                      .physical = physical, .device = device, .proc = proc,
+                      .history = {.generation = slot.generation,
+                                  .sizing = sizing::Register(Source::XESS, Api::VULKAN, slot.module, *context)}};
   Context previous{};
   try {
     contexts.lazy_emplace_l(key, [&](auto& pair) { previous = std::exchange(pair.second, entry); },
@@ -102,13 +108,20 @@ int32_t Init(void* context, const Configuration* config) noexcept {
   const ProviderCallScope scope;
   const auto result = original(context, config);
   if (!call.ready || scope.nested || result < 0 || !context || !config) return result;
-  sdk::History history{.generation = slot.generation};
-  sdk::Describe(history, context, *config, slot.optional[6]);
   const auto key = reinterpret_cast<uintptr_t>(context);
+  sdk::History history{};
+  contexts.if_contains(key, [&](const auto& pair) {
+    const auto& entry = pair.second;
+    if (entry.module != slot.module || entry.history.generation != slot.generation) return;
+    history.generation = slot.generation;
+    history.sizing = entry.history.sizing;
+  });
+  if (!history.generation) return result;
+  sdk::Describe(history, context, *config, slot.optional[6]);
   bool retired = false;
   contexts.modify_if(key, [&](auto& pair) {
     auto& entry = pair.second;
-    if (entry.history.generation != slot.generation) return;
+    if (entry.history.generation != slot.generation || entry.history.sizing != history.sizing) return;
     retired = std::exchange(entry.active, false);
     entry.history = history;
     entry.initialized = true;
@@ -117,7 +130,8 @@ int32_t Init(void* context, const Configuration* config) noexcept {
   return result;
 }
 
-inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::History& history, FrameVk* frame) noexcept {
+inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::History& history,
+                FrameVk* frame, bool output_only = false, bool original_guides = false) noexcept {
   const auto flags = history.flags;
   const bool automatic = (flags & sdk::AUTO_EXPOSURE) != 0;
   const bool textured = !automatic && (flags & sdk::EXPOSURE_TEXTURE) != 0;
@@ -125,7 +139,6 @@ inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::Hi
   const bool low = (flags & sdk::HIGH_RES_MOTION) == 0;
   const auto render = input.render;
   const auto output = history.output;
-  if (!render.x || !render.y || render.x > output.x || render.y > output.y) return false;
   const auto bind = [&](const Image& image, Point base, Point extent, ResourceVk& target, bool write = false) {
     if (!image.view || !image.image || image.format == VK_FORMAT_UNDEFINED || !image.range.aspectMask
         || !image.range.levelCount || !image.range.layerCount || (!write && image.image == input.output.image)
@@ -136,32 +149,44 @@ inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::Hi
               .width = image.width, .height = image.height, .x = base.x, .y = base.y};
     return true;
   };
+  if (!output.x || !output.y || !bind(input.output, input.output_base, output, frame->output, true)) return false;
+  frame->output_width = output.x;
+  frame->output_height = output.y;
+  const bool known = render.x && render.y && render.x <= output.x && render.y <= output.y;
+  if (known && (original_guides || bind(input.color, input.color_base, render, frame->color))) {
+    frame->render_width = render.x;
+    frame->render_height = render.y;
+  } else {
+    return output_only;
+  }
+  if (output_only) return true;
   // The high-resolution XeSS path can omit depth. DLSS cannot reconstruct
   // that missing input, so leave the complete invocation with XeSS.
-  if (!bind(input.color, input.color_base, render, frame->color)
-      || !bind(input.motion, input.motion_base, low ? render : output, frame->motion)
+  if (original_guides) {
+    frame->depth = {};
+    frame->motion = {};
+    bind(input.depth, input.depth_base, render, frame->depth);
+    bind(input.motion, input.motion_base, low ? render : output, frame->motion);
+  } else if (!bind(input.motion, input.motion_base, low ? render : output, frame->motion)
       || !bind(input.depth, input.depth_base, render, frame->depth)
-      || !bind(input.output, input.output_base, output, frame->output, true)
       || (textured && (input.exposure.width != 1 || input.exposure.height != 1
                       || !bind(input.exposure, {}, {1, 1}, frame->exposure)))
       || (masked && !bind(input.mask, input.mask_base, render, frame->bias))) return false;
-  frame->render_width = render.x;
-  frame->render_height = render.y;
-  frame->output_width = output.x;
-  frame->output_height = output.y;
   frame->jitter_x = input.jitter_x * scales.jitter_x;
   frame->jitter_y = input.jitter_y * scales.jitter_y;
   frame->mv_scale_x = scales.motion_x;
   frame->mv_scale_y = scales.motion_y;
   frame->exposure_scale = scales.Exposure(flags, input.exposure_scale);
   frame->game_mode = history.game_mode;
+  frame->size_owner = history.sizing ? history.sizing->id : 0;
   frame->hdr = (flags & sdk::LDR_COLOR) == 0;
   frame->auto_exposure = automatic;
   frame->motion_low_res = low;
   frame->motion_jittered = (flags & sdk::JITTERED_MOTION) != 0;
   frame->depth_inverted = (flags & sdk::INVERTED_DEPTH) != 0;
   frame->dynamic_resolution = history.dynamic_resolution;
-  frame->reset = input.reset != 0 || history.last != DispatchResult::SUCCESS;
+  frame->reset = input.reset != 0 || (!original_guides && history.last != DispatchResult::SUCCESS);
+  if (original_guides) return true;
   return std::isfinite(frame->jitter_x) && std::isfinite(frame->jitter_y)
       && std::isfinite(frame->mv_scale_x) && std::isfinite(frame->mv_scale_y)
       && std::isfinite(frame->exposure_scale) && frame->exposure_scale > 0.f && scales.multiplier > 0.f;
@@ -187,17 +212,71 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
   const auto update = [&](DispatchResult result, bool active) {
     if (entry.history.last == result && entry.active == active) return;
     contexts.modify_if(key, [&](auto& pair) {
-      if (pair.second.history.generation != slot.generation) return;
+      if (pair.second.history.generation != slot.generation || pair.second.history.sizing != entry.history.sizing) return;
       pair.second.history.last = result;
       pair.second.active = active;
     });
   };
-  const auto fallback = [&] {
+  FrameVk frame{.source = Source::XESS, .context = key, .command_buffer = commands, .device = entry.device,
+                .physical_device = entry.physical, .instance = entry.instance, .get_device_proc_addr = entry.proc};
+  const auto* reader = provider_activity::OriginalReaderVk();
+  sdk::Scales scales;
+  bool queried = false, valid_scales = false;
+  const auto read_scales = [&] {
+    if (!queried) {
+      queried = true;
+      valid_scales = scales.Read(context, slot.optional.data(), entry.history.flags, input->render, entry.history.output,
+                                 reader != nullptr);
+    }
+    return valid_scales;
+  };
+  const auto forward = [&](const Execution* request) {
     hooks.Count(&ProviderCounters::forwarded);
-    if (entry.history.last == DispatchResult::BYPASS) return original(context, commands, input);
+    provider_activity::FinishVk finish;
+    if (reader) {
+      read_scales();
+      auto output = frame;
+      game_inputs::abi::xess::VkExecuteParams sdk_input;
+      static_assert(sizeof(sdk_input) == sizeof(*request));
+      static_assert(game_inputs::abi::xess::kJitteredMv == sdk::JITTERED_MOTION);
+      std::memcpy(&sdk_input, request, sizeof(sdk_input));
+      const auto& history = entry.history;
+      // Scales::Read already converted NDC to signed pixel units on the selected grid.
+      const game_inputs::XessSetup setup{true, history.flags & ~sdk::NDC_VELOCITY, history.output.x,
+                                         history.output.y, scales.motion_x, scales.motion_y};
+      game_inputs::CallVk guides;
+      if (Map(*request, scales, history, &output, false, true)) {
+        if (game_inputs::ReadXessVk(sdk_input, setup, guides)) {
+          guides = provider_activity::IndependentInputsVk(output, game_inputs::Runtime::eXess);
+        } else {
+          guides.command = commands;
+          guides.jitterX *= scales.jitter_x;
+          guides.jitterY *= scales.jitter_y;
+        }
+        finish = reader->prepare(output, guides);
+      }
+    }
+    const auto result = original(context, commands, request);
+    if (finish) {
+      finish(result >= 0);
+      return result;
+    }
+    if (result >= 0 && (frame.output.image || Map(*request, {}, entry.history, &frame, true))) {
+      // If no reader asked for the current scale, a game-set multiplier
+      // may differ from the default. Never substitute an unread multiplier.
+      const auto unknown = std::numeric_limits<float>::quiet_NaN();
+      const bool scaled = queried ? (reader || valid_scales) : !slot.optional[3];
+      frame.OriginalPhase(request->reset != 0, scaled ? request->jitter_x * scales.jitter_x : unknown,
+                          scaled ? request->jitter_y * scales.jitter_y : unknown);
+      provider_activity::Observe(frame);
+    }
+    return result;
+  };
+  const auto fallback = [&] {
+    if (entry.history.last == DispatchResult::BYPASS) return forward(input);
     auto restart = *input;
     restart.reset = 1;
-    const auto result = original(context, commands, &restart);
+    const auto result = forward(&restart);
     if (result < 0) {
       update(DispatchResult::FAILED, true);
     } else {
@@ -209,13 +288,10 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
     return result;
   };
   if (!slot.enabled()) return fallback();
-  sdk::Scales scales;
-  if (!scales.Read(context, slot.optional.data(), entry.history.flags, input->render, entry.history.output)) {
+  if (!read_scales()) {
     hooks.Count(&ProviderCounters::unknown_context);
     return fallback();
   }
-  FrameVk frame{.source = Source::XESS, .context = key, .command_buffer = commands, .device = entry.device,
-                .physical_device = entry.physical, .instance = entry.instance, .get_device_proc_addr = entry.proc};
   if (!Map(*input, scales, entry.history, &frame)) {
     hooks.Count(&ProviderCounters::invalid_input);
     return fallback();

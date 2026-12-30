@@ -84,6 +84,7 @@ inline Json Error(const Json& id, const char* code, const char* message, bool ex
 struct WorkerContext {
   HMODULE module_reference = nullptr;
   std::uint64_t cancellation_epoch = 0;
+  Execute scene_capture = nullptr;
 };
 
 struct ThreadModuleReference {
@@ -101,6 +102,7 @@ static DWORD WINAPI Listen(void* argument) {
   // Destroy this last: FreeLibraryAndExitThread does not unwind the worker's C++ objects.
   ThreadModuleReference module_reference{.value = context->module_reference};
   const auto cancellation_epoch = context->cancellation_epoch;
+  const auto scene_capture = context->scene_capture;
   delete context;
   {
     std::shared_ptr<Request> request;
@@ -196,6 +198,7 @@ static DWORD WINAPI Listen(void* argument) {
           response = Error(nullptr, "transport_invalid_request", "A JSON object with a nonempty string id is required.");
         } else {
           const auto id = payload["id"].get<std::string>();
+          bool background = false;
           {
             std::unique_lock lock(state.mutex);
             if (state.last && state.last->id == id) {
@@ -217,10 +220,28 @@ static DWORD WINAPI Listen(void* argument) {
               request->id = id;
               request->deadline_ms = request_deadline_ms;
               request->cancellation_epoch = cancellation_epoch;
+              // Staging has already been polled on the immediate context.
+              // Validate destinations and drain CPU snapshots off Present.
+              background = scene_capture != nullptr && request->payload.contains("op")
+                  && request->payload["op"] == "scene_feed";
+              if (background) request->phase = Phase::EXECUTING;
               state.pending = request;
             }
           }
-          if (request) {
+          if (background) {
+            try {
+              response = scene_capture(request->payload);
+              response["id"] = request->id;
+            } catch (...) {
+              response = Error(id, "transport_execute_exception", "Scene capture failed.");
+            }
+            std::unique_lock lock(state.mutex);
+            request->response = response;
+            request->phase = Phase::COMPLETE;
+            state.last = request;
+            if (state.pending == request) state.pending.reset();
+            SetEvent(request->completed.value);
+          } else if (request) {
             const auto now_ms = GetTickCount64();
             const std::array<HANDLE, 2> events{cancelled, request->completed.value};
             WaitForMultipleObjects(static_cast<DWORD>(events.size()), events.data(), FALSE,
@@ -302,7 +323,9 @@ inline void Stop() {
 }
 
 // Call only at the selected Present boundary. Parsing, serialization, and pipe I/O stay on the worker.
-inline void Tick(HMODULE module, Execute execute) {
+template <typename... FrameArgs>
+inline void Tick(HMODULE module, Json (*execute)(const Json&, FrameArgs...), Execute scene_capture = nullptr,
+                 FrameArgs... frame_args) {
   if (module == nullptr || execute == nullptr) return;
   std::shared_ptr<internal::Request> request;
   {
@@ -350,7 +373,7 @@ inline void Tick(HMODULE module, Execute execute) {
           && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(module),
                                  &module_reference)) return;
       auto context = std::make_unique<internal::WorkerContext>(internal::WorkerContext{
-          .module_reference = module_reference, .cancellation_epoch = cancellation_epoch});
+          .module_reference = module_reference, .cancellation_epoch = cancellation_epoch, .scene_capture = scene_capture});
       internal::state.worker.value = CreateThread(nullptr, 0, internal::Listen, context.get(), 0, nullptr);
       if (internal::state.worker.value != nullptr) {
         context.release();
@@ -362,7 +385,7 @@ inline void Tick(HMODULE module, Execute execute) {
   if (!request) return;
   Json response;
   try {
-    response = execute(request->payload);
+    response = execute(request->payload, frame_args...);
     if (!response.is_object()) {
       response = {{"ok", true}, {"result", std::move(response)}};
     }

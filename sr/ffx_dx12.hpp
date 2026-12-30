@@ -12,15 +12,20 @@
 #include <cstdint>
 #include <cstring>
 #include <shared_mutex>
+#include <type_traits>
 #include <utility>
 
 #include "../../utils/data.hpp"
 #include "../../utils/directx.hpp"
 #if __has_include(<vulkan/vulkan.h>)
 #include "ffx_vk.hpp"
+#include "original_vk.hpp"
 #endif
 #include "frame_dx12.hpp"
 #include "module_hooks.hpp"
+#include "original_dx12.hpp"
+#include "provider_activity.hpp"
+#include "sizing_owner.hpp"
 
 namespace renodx::addons::dlss5::sr::ffx {
 namespace internal {
@@ -71,6 +76,7 @@ struct FrameCallbacks {
   void (*destroyed)(uint64_t, void*);
   uint64_t (*begin_dispatch)(uint64_t, void*, const Header*) = nullptr;
   void (*dispatched)(uint64_t, const Header*, uint32_t) = nullptr;
+  void (*forwarded_prepare)(uint64_t, void*, const Header*, uint32_t) = nullptr;
 };
 inline std::atomic<const FrameCallbacks*> frame_callbacks = nullptr;
 
@@ -96,6 +102,7 @@ inline constexpr uint32_t DEBUG_VISUALIZATION = 1u << 9;
 
 struct Context {
   uintptr_t lifetime = 0;
+  std::shared_ptr<provider_activity::OriginalContext12> original12;
   uintptr_t device = 0;
 #if __has_include(<vulkan/vulkan.h>)
   DevicesVk vk{};
@@ -104,6 +111,7 @@ struct Context {
   uint32_t flags = 0;
   Dimensions max_render{}, max_output{};
   DispatchResult previous = DispatchResult::BYPASS;
+  sizing::Lifetime sizing;
 
   void Retire() const noexcept {
     if (retire != nullptr) retire(Source::FFX, lifetime);
@@ -182,6 +190,9 @@ uint32_t Create(void** context, Header* description, const void* allocator) {
   // FFX has no public query for creation flags. Track creation even
   // while disabled so that a later toggle preserves the motion grid.
   entry.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed);
+  if (entry.device) entry.original12 = provider_activity::OriginalContext12::Create();
+  entry.sizing = sizing::Register(Source::FFX, entry.device ? Api::DX12 : Api::VULKAN, slot.module, *context,
+                                  0, nullptr, {entry.max_render.width, entry.max_render.height});
   Context retired;
   try {
     contexts.lazy_emplace_l(key, [&](auto& pair) {
@@ -221,10 +232,14 @@ inline bool Bind(const Resource& input, Dimensions region, ResourceDx12* output)
   return true;
 }
 
+inline Dimensions OutputSize(const Context& entry, const DispatchInfo& request) noexcept {
+  return request.upscale.width == 0 && request.upscale.height == 0 ? entry.max_output : request.upscale;
+}
+
 template <typename Frame>
-bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame) noexcept {
+bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame, bool original_guides = false) noexcept {
   const auto render = request.render;
-  const auto output = (request.upscale.width == 0 && request.upscale.height == 0 ? entry.max_output : request.upscale);
+  const auto output = OutputSize(entry, request);
   // FFX already supplies a signed current-to-previous multiplier in pixels
   // on the selected motion grid. There is no additional UV or Y inversion.
   *frame = {.source = Source::FFX, .context = entry.lifetime,
@@ -239,12 +254,20 @@ bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame) n
             .motion_jittered = (entry.flags & JITTERED_MOTION) != 0,
             .depth_inverted = (entry.flags & INVERTED_DEPTH) != 0,
             .dynamic_resolution = (entry.flags & DYNAMIC_RESOLUTION) != 0,
-            .reset = request.reset || entry.previous != DispatchResult::SUCCESS};
-  const bool valid = request.commands != nullptr && request.header.next == nullptr && request.flags == 0
-      && render.width != 0 && render.height != 0 && render.width <= entry.max_render.width
-      && render.height <= entry.max_render.height && output.width >= render.width && output.height >= render.height
-      && output.width <= entry.max_output.width && output.height <= entry.max_output.height
-      && std::isfinite(frame->jitter_x) && std::isfinite(frame->jitter_y)
+            .reset = request.reset || entry.previous != DispatchResult::SUCCESS,
+            .size_owner = entry.sizing ? entry.sizing->id : 0};
+  if (!request.commands || request.header.next || request.flags || !render.width || !render.height || render.width > entry.max_render.width
+      || render.height > entry.max_render.height || output.width < render.width || output.height < render.height
+      || output.width > entry.max_output.width || output.height > entry.max_output.height) return false;
+  if (original_guides) {
+    if (!Bind(request.output, output, &frame->output)) return false;
+    frame->reset = request.reset;
+    Bind(request.color, render, &frame->color);
+    Bind(request.depth, render, &frame->depth);
+    Bind(request.motion, frame->motion_low_res ? render : output, &frame->motion);
+    return true;
+  }
+  const bool valid = std::isfinite(frame->jitter_x) && std::isfinite(frame->jitter_y)
       && std::isfinite(frame->mv_scale_x) && std::isfinite(frame->mv_scale_y)
       && frame->mv_scale_x != 0.f && frame->mv_scale_y != 0.f
       && std::isfinite(frame->pre_exposure) && frame->pre_exposure > 0.f
@@ -260,8 +283,20 @@ bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame) n
   return true;
 }
 
-inline bool MapFrame(const Context& entry, const DispatchInfo& request, FrameDx12* frame) noexcept {
-  if (!Describe(entry, request, frame)) return false;
+inline void ValidateOriginalGuides(const DispatchInfo& request, FrameDx12* frame) noexcept {
+  // The original color is used only to reject a guide aliased with the color.
+  frame->color.resource = static_cast<ID3D12Resource*>(request.color.image);
+  const auto validate = [](const Resource& input, ResourceDx12& guide) {
+    uint32_t returned = 0;
+    if (guide.resource && (!game_inputs::FfxState(input.state, returned) || returned != guide.state
+                           || !provider_activity::OriginalGuideCopyState12(guide.state))) guide = {};
+  };
+  validate(request.motion, frame->motion);
+  validate(request.depth, frame->depth);
+  provider_activity::FilterOriginalMotion12(*frame);
+}
+
+inline bool Commands(const Context& entry, const DispatchInfo& request, FrameDx12* frame) noexcept {
   frame->command_list = static_cast<ID3D12GraphicsCommandList*>(request.commands);
   Microsoft::WRL::ComPtr<IUnknown> device;
   return SUCCEEDED(frame->command_list->GetDevice(IID_PPV_ARGS(&device)))
@@ -269,8 +304,8 @@ inline bool MapFrame(const Context& entry, const DispatchInfo& request, FrameDx1
 }
 
 #if __has_include(<vulkan/vulkan.h>)
-inline bool MapFrame(const Context& entry, const DispatchInfo& request, FrameVk* frame) noexcept {
-  if ((request.output.usage & USAGE_UAV) == 0 || !Describe(entry, request, frame)) return false;
+inline bool Commands(const Context& entry, const DispatchInfo& request, FrameVk* frame) noexcept {
+  if ((request.output.usage & USAGE_UAV) == 0) return false;
   frame->command_buffer = static_cast<VkCommandBuffer>(request.commands);
   frame->device = entry.vk.device;
   frame->physical_device = entry.vk.physical_device;
@@ -278,6 +313,32 @@ inline bool MapFrame(const Context& entry, const DispatchInfo& request, FrameVk*
   return true;
 }
 #endif
+
+template <typename Frame>
+bool MapFrame(const Context& entry, const DispatchInfo& request, Frame* frame, bool output_only = false) noexcept {
+  if (output_only) {
+    // The SDK may accept a different motion grid or an optional input
+    // that DLSS cannot translate. Only identify the destination here.
+    const auto extent = OutputSize(entry, request);
+    if (!request.commands || !extent.width || !extent.height
+        || extent.width > entry.max_output.width || extent.height > entry.max_output.height
+        || !Bind(request.output, extent, &frame->output)) return false;
+    frame->source = Source::FFX;
+    frame->context = entry.lifetime;
+    frame->output_width = extent.width;
+    frame->output_height = extent.height;
+    const auto render = request.render;
+    if (render.width && render.height && render.width <= extent.width && render.height <= extent.height
+        && render.width <= entry.max_render.width && render.height <= entry.max_render.height
+        && request.color.image && render.width <= request.color.width && render.height <= request.color.height) {
+      frame->render_width = render.width;
+      frame->render_height = render.height;
+    }
+  } else if (!Describe(entry, request, frame)) {
+    return false;
+  }
+  return Commands(entry, request, frame);
+}
 
 template <size_t Index>
 uint32_t Dispatch(void** context, const Header* description) {
@@ -300,19 +361,80 @@ uint32_t Dispatch(void** context, const Header* description) {
     const auto ticket = fg && fg->begin_dispatch ? fg->begin_dispatch(slot.generation, *context, description) : 0;
     const auto result = original(context, description);
     if (ticket != 0 && fg && fg->dispatched) fg->dispatched(ticket, description, *context == handle ? result : RUNTIME_ERROR);
+    if (fg && fg->forwarded_prepare && *context == handle) fg->forwarded_prepare(slot.generation, *context, description, result);
     return result;
   }
   hooks.Count(&ProviderCounters::calls);
-  const auto forward = [&](const Header* input) {
-    hooks.Count(&ProviderCounters::forwarded);
-    return original(context, input);
-  };
   const Key key{slot.generation, *context};
   Context entry;
+  provider_activity::OriginalCall12 ticket;
+  const auto forward = [&](const Header* input) {
+    hooks.Count(&ProviderCounters::forwarded);
+#if __has_include(<vulkan/vulkan.h>)
+    provider_activity::FinishVk finish;
+    if (entry.vk.device && entry.lifetime) {
+      if (const auto* reader = provider_activity::OriginalReaderVk()) {
+        DispatchInfo request;
+        std::memcpy(&request, input, sizeof(request));
+        FrameVk frame;
+        if (Describe(entry, request, &frame, true) && Commands(entry, request, &frame)) {
+          game_inputs::abi::ffx::DispatchUpscale sdk;
+          static_assert(sizeof(sdk) == sizeof(request)
+                        && offsetof(DispatchInfo, motion_scale) == offsetof(decltype(sdk), motionVectorScale));
+          std::memcpy(&sdk, &request, sizeof(sdk));
+          game_inputs::CallVk guides;
+          if (game_inputs::ReadFfxVk(sdk, {true, entry.flags, frame.output_width, frame.output_height}, guides)) {
+            guides = provider_activity::IndependentInputsVk(frame, game_inputs::Runtime::eFsr);
+          }
+          finish = reader->prepare(frame, guides);
+        }
+      }
+    }
+#endif
+    const auto status = original(context, input);
+#if __has_include(<vulkan/vulkan.h>)
+    if (finish) {
+      finish(status == 0 && *context == key.second);
+      return status;
+    }
+#endif
+    if (status != 0 || *context != key.second || !entry.lifetime) return status;
+    const auto observe = [&](auto frame) {
+      const auto notify = provider_activity::fallback<decltype(frame)>.load();
+      if (!notify) return;
+      DispatchInfo submitted;
+      std::memcpy(&submitted, input, sizeof(submitted));
+      if constexpr (std::is_same_v<decltype(frame), FrameDx12>) {
+        if (ticket.configuration && Describe(entry, submitted, &frame, true) && Commands(entry, submitted, &frame)) {
+          ValidateOriginalGuides(submitted, &frame);
+          if (provider_activity::ObserveOriginal12(frame, ticket)) return;
+        }
+      }
+      frame = {};
+      if (MapFrame(entry, submitted, &frame, true)) {
+#if __has_include(<vulkan/vulkan.h>)
+        if constexpr (std::is_same_v<decltype(frame), FrameVk>) {
+          frame.OriginalPhase(submitted.reset, submitted.jitter.x, submitted.jitter.y);
+        }
+#endif
+        notify(frame);
+      }
+    };
+#if __has_include(<vulkan/vulkan.h>)
+    if (entry.vk.device) {
+      observe(FrameVk{});
+    } else
+#endif
+    {
+      observe(FrameDx12{});
+    }
+    return status;
+  };
   if (!contexts.if_contains(key, [&](const auto& pair) { entry = pair.second; })) {
     hooks.Count(&ProviderCounters::unknown_context);
     return forward(description);
   }
+  ticket = provider_activity::BeginOriginal12(entry.original12);
   const bool requested = slot.enabled();
   if (!requested && entry.previous == DispatchResult::BYPASS) return forward(description);
 

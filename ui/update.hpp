@@ -16,14 +16,44 @@
 #include <deps/imgui/imgui.h>
 
 #include "../update.hpp"
+#include "../scene_database_view.hpp"
 #include "../version.h"
 #include "i18n.hpp"
 #include "strings.hpp"
 #include "widgets.hpp"
+#include "text_input.hpp"
+#include "release_highlights_data.hpp"
 
 namespace renodx::addons::dlss5::ui {
 
-inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
+inline const update::Highlights& CurrentReleaseHighlights() {
+  static const auto highlights = update::internal::ParseHighlights(kNexusReleaseHighlightsJson, NR_NEXUS_VERSION);
+  return highlights;
+}
+
+inline const std::vector<std::string>* HighlightLines(const update::Highlights& highlights) {
+  const auto language = kLanguages[CurrentLanguage()].code;
+  if (const auto found = highlights.find(language); found != highlights.end()) return &found->second;
+  if (std::string_view(language) == "zh-Hant") {
+    if (const auto found = highlights.find("zh-Hans"); found != highlights.end()) return &found->second;
+  }
+  if (const auto found = highlights.find("en"); found != highlights.end()) return &found->second;
+  return nullptr;
+}
+
+inline void DrawReleaseHighlights(const update::Highlights& highlights) {
+  if (const auto* lines = HighlightLines(highlights)) {
+    for (const auto& line : *lines) {
+      ImGui::Bullet();
+      ImGui::TextWrapped("%s", line.c_str());
+    }
+  } else {
+    ImGui::TextWrapped("%s", Tr("No highlights for this version."));
+  }
+}
+
+inline void DrawUpdatePanel(const update::Snapshot& snapshot, bool show_heading = true,
+                            const update::Highlights& installed_highlights = CurrentReleaseHighlights()) {
   const auto draw_failure = [](const update::Failure& failure) {
     const char* message = text::kUpdateErrorInternal;
     switch (failure.code) {
@@ -61,17 +91,28 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
 
   ImGui::PushID("nr_updates");
   ImGui::BeginGroup();
-  SubCaption(text::kUpdateHeading);
+  if (show_heading) SubCaption(text::kUpdateHeading);
+  bool notify = snapshot.settings.notify_updates;
+  if (Checkbox(Tr("Update notifications"), &notify)) update::SetNotifyUpdates(notify);
+
+  SubCaption("Plugin");
   ImGui::TextWrapped(Tr(text::kUpdateCurrentVersion), NR_NEXUS_VERSION);
+  if (TreeNode("installed_highlights", Tr("Current version highlights"))) {
+    DrawReleaseHighlights(installed_highlights);
+    ImGui::TreePop();
+  }
+  ImGui::BeginDisabled(snapshot.busy);
+  if (ActionButton(Tr("Update history"), "update_history")) {
+    update::OpenHistory();
+  }
+  ImGui::EndDisabled();
   bool auto_check = snapshot.settings.auto_check;
   if (Checkbox(Tr(text::kUpdateAutoCheck), &auto_check)) {
     update::SetAutoCheck(auto_check);
   }
   const bool rate_limited = snapshot.retry_after_utc > 0 && snapshot.retry_after_utc > update::UtcNow();
   ImGui::BeginDisabled(snapshot.busy || rate_limited);
-  if (ActionButton(Tr(text::kUpdateCheck), "update_check")) {
-    update::StartCheck();
-  }
+  if (ActionButton(Tr(text::kUpdateCheck), "update_check")) update::StartCheck();
   ImGui::EndDisabled();
   const char* check_label = text::kUpdateUnchecked;
   switch (snapshot.check_state) {
@@ -94,6 +135,24 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
   }
 
   ImGui::Spacing();
+  SubCaption("Scene database");
+  const auto database = scene_feed::database::SharedSnapshot();
+  ImGui::TextWrapped(Tr(text::kUpdateCurrentVersion),
+                     database->data_version ? std::to_string(database->data_version).c_str() : Tr("Unknown"));
+  bool auto_database = snapshot.settings.auto_database;
+  if (Checkbox(Tr("Update database automatically"), &auto_database)) update::SetAutoDatabase(auto_database);
+  ImGui::BeginDisabled(database->update_checking);
+  if (ActionButton(Tr("Check database updates"), "database_update_check")) scene_feed::database::CheckForUpdates();
+  ImGui::EndDisabled();
+  if (database->pending_version) ImGui::TextWrapped(Tr("Version %s takes effect on the next launch."),
+                                                   std::to_string(database->pending_version).c_str());
+  if (database->update_checking) ImGui::TextWrapped("%s", Tr(text::kUpdateChecking));
+  else if (database->update_failed) ImGui::TextWrapped("%s", Tr("Could not check for rule updates."));
+  else if (!database->pending_version)
+    ImGui::TextWrapped("%s", Tr(database->update_checked ? "Database is up to date." : text::kUpdateUnchecked));
+
+  ImGui::Spacing();
+  SubCaption("Plugin download");
   const auto& directory = (snapshot.settings.download_directory.empty()
                                ? snapshot.addon_directory : snapshot.settings.download_directory);
   draw_path(text::kUpdateDirectory, directory);
@@ -106,18 +165,45 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
     }
     ImGui::EndDisabled();
   };
+  static char controller_path[unicode_input::internal::MAX_BYTES + 1] = {};
+  static bool controller_path_open = false;
+  static bool controller_path_error = false;
   ImGui::BeginDisabled(snapshot.busy);
   if (ActionButton(Tr(text::kUpdateChooseDirectory), "update_choose_directory")) {
-    update::ChooseDirectory();
+    if (controller::gamepad_mode) {
+      const auto bytes = directory.u8string();
+      controller_path_error = bytes.size() >= sizeof(controller_path);
+      if (!controller_path_error) {
+        std::memcpy(controller_path, bytes.c_str(), bytes.size() + 1);
+        controller_path_open = true;
+        text_input::RequestControllerField(Tr(text::kUpdateChooseDirectory));
+      }
+    } else {
+      update::ChooseDirectory();
+    }
   }
   ImGui::EndDisabled();
+  if (controller_path_open) {
+    if (text_input::DrawLabeled(Tr(text::kUpdateChooseDirectory), controller_path, sizeof(controller_path))) {
+      controller_path_error = !update::SetDownloadDirectory(std::filesystem::u8path(controller_path));
+    }
+    if (text_input::controller_text.field == 0 && text_input::controller_text.requested == 0) {
+      controller_path_open = false;
+    }
+  }
+  if (controller_path_error) ImGui::TextWrapped("%s", Tr(text::kUpdateErrorDirectory));
   const char* open_directory_label = Tr(text::kUpdateOpenDirectory);
   SameLineIfFits(ImGui::CalcTextSize(open_directory_label).x + ImGui::GetStyle().FramePadding.x * 2.f);
   draw_open_directory(false);
   draw_failure(snapshot.action_error);
 
-  if (snapshot.release != nullptr) {
+  const auto local_version = update::internal::ParseVersion(NR_NEXUS_VERSION);
+  const auto remote_version = snapshot.release ? update::internal::ParseVersion(snapshot.release->version) : std::nullopt;
+  const bool distinct_release = local_version && remote_version && snapshot.release->version != NR_NEXUS_VERSION
+      && update::internal::CompareVersions(*local_version, *remote_version) != update::CheckState::UP_TO_DATE;
+  if (distinct_release) {
     ImGui::Spacing();
+    SubCaption(snapshot.check_state == update::CheckState::AHEAD ? "Official release" : text::kUpdateAvailable);
     const auto& release = *snapshot.release;
     ImGui::TextWrapped(Tr(text::kUpdateReleaseVersion), release.version.c_str());
     ImGui::TextWrapped(Tr(text::kUpdatePublished), release.published_at.c_str());
@@ -170,9 +256,17 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
       break;
   }
 
-  if (snapshot.release != nullptr && !snapshot.release->body.empty()) {
+  const auto* summary = (distinct_release ? HighlightLines(snapshot.release->highlights) : nullptr);
+  if (summary != nullptr) {
     ImGui::Spacing();
     SubCaption(text::kUpdateNotes);
+    DrawReleaseHighlights(snapshot.release->highlights);
+  }
+  const bool show_full_notes = distinct_release && !snapshot.release->body.empty()
+      && (summary == nullptr || TreeNode("update_full_notes", Tr("Full release notes")));
+  if (show_full_notes) {
+    ImGui::Spacing();
+    if (summary == nullptr) SubCaption(text::kUpdateNotes);
     if (TreeNode("update_raw_notes", Tr(text::kUpdateRawNotes))) {
       auto raw = snapshot.release->body;
       ImGui::InputTextMultiline("##update_original_markdown", raw.data(), raw.size() + 1,
@@ -279,13 +373,14 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
       }
       ImGui::EndChild();
     }
+    if (summary != nullptr) ImGui::TreePop();
   }
   ImGui::EndGroup();
   ImGui::PopID();
 }
 
-inline void DrawUpdatePanel() {
-  DrawUpdatePanel(update::GetSnapshot());
+inline void DrawUpdatePanel(bool show_heading = true) {
+  DrawUpdatePanel(update::GetSnapshot(), show_heading);
 }
 
 }  // namespace renodx::addons::dlss5::ui

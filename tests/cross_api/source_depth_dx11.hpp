@@ -6,7 +6,9 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 
+#include "../../dx11_context_state.hpp"
 #include "source_depth.hpp"
 
 namespace nr::test::source {
@@ -26,20 +28,28 @@ class Dx11DepthScene : public DepthScene {
     Microsoft::WRL::ComPtr<ID3D11Device1> owner;
     CheckHr(device->QueryInterface(IID_PPV_ARGS(&owner)), "context state requires D3D11.1");
     const auto level = device->GetFeatureLevel();
-    const auto flags = device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED
-                           ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED : 0;
+    const auto flags = renodx::addons::dlss5::dx11_context_state::Flags(device);
     CheckHr(owner->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device),
                                             nullptr, &clean_), "CreateDeviceContextState(depth)");
   }
 
-  void Resize(ID3D11Device* device, Size size, bool complementary) {
+  void Resize(ID3D11Device* device, Size size, const DepthSchedule& schedule) {
     if (!shader_) {
-      const auto code = Compile(complementary);
+      const auto code = Compile(schedule.complementary, false, schedule.camera);
       CheckHr(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader_),
               "CreateVertexShader(depth)");
       const D3D11_BUFFER_DESC desc{.ByteWidth = 16, .Usage = D3D11_USAGE_DEFAULT,
                                    .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
       CheckHr(device->CreateBuffer(&desc, nullptr, &bounds_), "CreateBuffer(depth)");
+      if (schedule.camera) {
+        auto camera_desc = desc;
+        camera_desc.ByteWidth = static_cast<UINT>(sizeof(Camera));
+        if (schedule.mapped_camera) {
+          camera_desc.Usage = D3D11_USAGE_DYNAMIC;
+          camera_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        }
+        CheckHr(device->CreateBuffer(&camera_desc, nullptr, &camera_), "CreateBuffer(depth camera)");
+      }
       CD3D11_DEPTH_STENCIL_DESC state(D3D11_DEFAULT);
       state.DepthEnable = TRUE;
       state.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
@@ -80,12 +90,22 @@ class Dx11DepthScene : public DepthScene {
       const float split = 2.f * (size.width / 2) / size.width - 1;
       const std::array<float, 4> bounds = schedule.complementary
           ? std::array<float, 4>{-1.f, split, 0.2f, 0.f}
-          : Bounds(size, box);
+          : Bounds(size, box, schedule.camera);
       context->UpdateSubresource(bounds_.Get(), 0, nullptr, bounds.data(), 0, 0);
       context->IASetInputLayout(nullptr);
       context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
       context->VSSetShader(shader_.Get(), nullptr, 0);
       context->VSSetConstantBuffers(0, 1, bounds_.GetAddressOf());
+      if (schedule.mapped_camera) {
+        const auto camera = Matrices(size, box, schedule.reversed);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        CheckHr(context->Map(camera_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped), "Map(depth camera)");
+        std::memcpy(mapped.pData, &camera, sizeof(camera));
+        context->Unmap(camera_.Get(), 0);
+        BindCamera(context, camera_.Get());
+      } else if (camera_) {
+        BindCamera(context, camera_.Get(), size, box, schedule.reversed);
+      }
       context->PSSetShader(nullptr, nullptr, 0);
       context->RSSetState(nullptr);
       context->RSSetViewports(1, &viewport);
@@ -122,7 +142,7 @@ class Dx11DepthScene : public DepthScene {
         // A second full-screen near plane is distinguishable from the
         // original two depths and from the cleared image. No color writes.
         Check(clear_return_qpc != 0, "depth rewrite requires a closing clear");
-        const std::array<float, 4> full_screen{-1, 1, schedule.complementary ? 0.2f : 1.f, -1};
+        const std::array<float, 4> full_screen{schedule.camera ? -3.f : -1.f, 1, schedule.complementary ? 0.2f : 1.f, -1};
         if (schedule.complementary) {
           const D3D11_VIEWPORT original{0, 0, static_cast<float>(size.width), static_cast<float>(size.height),
                                         0, schedule.viewport_max};
@@ -174,6 +194,7 @@ class Dx11DepthScene : public DepthScene {
   Microsoft::WRL::ComPtr<ID3D11DepthStencilState> state_;
   Microsoft::WRL::ComPtr<ID3D11VertexShader> shader_;
   Microsoft::WRL::ComPtr<ID3D11Buffer> bounds_;
+  Microsoft::WRL::ComPtr<ID3D11Buffer> camera_;
 };
 
 }  // namespace nr::test::source

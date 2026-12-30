@@ -173,9 +173,12 @@ struct SharedFence {
   Microsoft::WRL::ComPtr<ID3D12Fence> dx12;
   VkSemaphore semaphore = VK_NULL_HANDLE;
 
-  explicit SharedFence(InteropDevice* owner, bool timeline = false) : device(owner) {
+  explicit SharedFence(InteropDevice* owner, bool timeline = false, ID3D12Fence* existing = nullptr) : device(owner) {
     HANDLE handle = nullptr;
-    if (FAILED(device->dx12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&dx12)))
+    // Optional read-only import of an already shared producer fence. The
+    // normal owner still creates and signals its own fence unchanged.
+    if (existing) dx12 = existing;
+    if ((!dx12 && FAILED(device->dx12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&dx12))))
         || FAILED(device->dx12->CreateSharedHandle(dx12.Get(), nullptr, GENERIC_ALL, nullptr, &handle))) {
       throw std::runtime_error("D3D12 shared fence creation failed");
     }

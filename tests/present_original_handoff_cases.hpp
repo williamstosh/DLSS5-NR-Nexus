@@ -199,7 +199,6 @@ inline int Run(const char* project_id_path, const char* variant) {
     native::hooks_enabled = true;
     native::hook_point = native::kHookPresent;
     native::present_pre_fg = 1;
-    native::present_guides = native::kPresentGuidesOptional;
     native::stack_passes = passes;
     native::nr_resolution_scale = 1.f;
     native::nr_follow_input_res = false;
@@ -405,7 +404,6 @@ inline int Run(const char* project_id_path, const char* variant) {
     const void* ordinary_key = &ordinary_output_key;
     if (core_first || !cold_epoch) {
       route.emplace(&gpu, color.Get(), session.proxy.Get(), PresentRingFaceProbe::Mode::NATIVE_ROUTE);
-      native::present_guides = native::kPresentGuidesOptional;
       native::present_pre_fg = 1;
       ordinary_key = &*route;
       native::ConfigureOrdinaryPresentOwner();
@@ -441,7 +439,6 @@ inline int Run(const char* project_id_path, const char* variant) {
     target.domain = renodx::addons::dlss5::present_restore_scope::Domain::FINAL_PRESENT;
     target.swapchain_identity = ordinary_owner;
     target.swapchain_format = color->GetDesc().Format;
-    target.guide_mode = native::kPresentGuidesOptional;
     native::PresentGuideSet ordinary_guides;
     target.diagnostic.bypass_host_look = true;
     target.pass_transfer_strength.fill(1.f);
@@ -535,7 +532,7 @@ inline int Run(const char* project_id_path, const char* variant) {
           const auto& tagged_frame = *session.context->frames.at(frame_id);
           for (const auto index : {1u, 2u}) {
             const auto& guide = tagged_frame.resources[index];
-            Check(!tagged_frame.rejected && guide.resource != nullptr
+            Check(!tagged_frame.hudless_unavailable && guide.resource != nullptr
                       && guide.recording_device.Get() == (native_sdk_tags ? nullptr : expected_recording_face)
                       && guide.native_recording_device.Get() == (native_sdk_tags ? native_device.Get() : nullptr)
                       && guide.data.size.x == session.extent_width && guide.data.size.y == session.extent_height,
@@ -547,7 +544,7 @@ inline int Run(const char* project_id_path, const char* variant) {
       } else {
         const xefg::abi::Constants constants{.motion_scale_x = 8.f, .motion_scale_y = -8.f, .frame_time_ms = 16.5f};
         Check(Hooks::Constants(session.handle, frame_id, &constants) == sdk_status,
-            "Optional missing guides retain this application's current constants");
+            "Missing guides retain this application's current constants");
       }
       if (hold != nullptr && !keep_seed) {
         Check(SUCCEEDED(queue->Wait(hold, 1)), "hold the outgoing exact XeFG submission at the GPU");
@@ -1007,7 +1004,7 @@ inline int Run(const char* project_id_path, const char* variant) {
         Check(!session.context->fresh_id && adapter::ProxyHooks<0>::Present1(session.proxy.Get(), 0, 0, &full_present) == S_OK
                   && real_creates == passes && exact_create_lists == passes && consumer_reads == 2
                   && native_runtime_evaluations.empty() && expect_unedited(49) && stream_contract(),
-              "the current ReShade output starts real Optional-guide preparation without a Present ID or tags");
+              "the current ReShade output starts automatic guide preparation without a Present ID or tags");
         check_status(fg::Result::PREPARED, "fg_preparing", ui::CardId::kFgPreparing, ui::CardTone::kIdle);
         const auto& prepared = native::features.at(ordinary.Handle());
         const std::array models{prepared.slots[0].handle, prepared.slots[1].handle};
@@ -1021,7 +1018,7 @@ inline int Run(const char* project_id_path, const char* variant) {
                   && std::ranges::all_of(std::span{prepared.slots}.first(passes), [&](const auto& model) {
                        return model.nr_create_flags == expected_flags;
                      }),
-              "the first wrapped-face preparation uses the verified layout or the normal Optional fallback");
+              "the first wrapped-face preparation uses the verified layout or the automatic fallback");
         Check(run_xefg(51, false) && edited(51) > 0 && real_creates == passes && native_runtime_evaluations.size() == passes
                   && native_runtime_evaluations[0].model == models[0] && native_runtime_evaluations[1].model == models[1],
               "the first usable pair delivers its current color on the original SDK first read");
@@ -1311,7 +1308,7 @@ inline int Run(const char* project_id_path, const char* variant) {
                 && ordinary.warm_neutral_guides.motion->GetDesc().Width == guide_width
                 && ordinary.warm_neutral_guides.depth->GetDesc().Height == guide_height
                 && ordinary.warm_neutral_guides.inverted,
-            "Optional neutral resources preserve the actual low-resolution model contract");
+            "Private fallback resources preserve the actual low-resolution model contract");
       const auto before_on = native_runtime_evaluations.size();
       const auto off_pixels = consumed;
       Check(Hooks::Enable(session.handle, 1) == 0 && run_xefg(149, false)
@@ -1363,7 +1360,7 @@ inline int Run(const char* project_id_path, const char* variant) {
         for (const auto seed : std::array<uint8_t, 3>{161, 163, 167}) {
           const auto before = native_runtime_evaluations.size();
           Check(run_xefg(seed, false) && edited(seed) > 0 && with_same_models(before),
-                "fixed Optional neutral warmup delivers the original two models on each frame");
+                "fixed guide warmup delivers the original two models on each frame");
         }
       };
       namespace rate = renodx::addons::dlss5::output_framerate;
@@ -1503,7 +1500,7 @@ inline int Run(const char* project_id_path, const char* variant) {
         const bool scroll = method == SdkMethod::SCROLL_PRESENT1;
         const bool local = method == SdkMethod::LOCAL_PRESENT1;
         const bool sdk_enabled = sdk_state == SdkState::KEEP_ENABLED;
-        const bool expect_late_edit = standalone && !sdk_enabled && !scroll && !local;
+        const bool late_full_disable = standalone && !sdk_enabled && !scroll && !local;
         const bool expect_early_edit = event == OrdinaryEvent::NESTED;
         const auto before_warmup = native_runtime_evaluations.size();
         Check(run_xefg(159) && edited(159) > 0 && with_same_models(before_warmup),
@@ -1525,6 +1522,7 @@ inline int Run(const char* project_id_path, const char* variant) {
         const auto service_writes = sdk_enabled ? native::fg_service::streams.at(stream_key).submitted : 0;
         const auto reads = consumer_reads;
         const auto context_before = context_counts();
+        const auto enabled_epoch = session.context->epoch;
         Check(session.context->enabled && !session.context->fresh_id && !before_first_consumer,
               "each phase starts with FG On and no in-flight SDK call or new guide ID");
         session.context->ui_composition = event == OrdinaryEvent::COMPOSITION;
@@ -1603,6 +1601,7 @@ inline int Run(const char* project_id_path, const char* variant) {
           before_first_consumer = ordinary_then_fx;
         }
         const char* sdk_input_rejection = nullptr;
+        const char* off_reason = nullptr;
         observe_first_consumer = [&] {
           Check(effects_finished && xefg::InProxyPresent() && session.context->enabled == sdk_enabled,
                 "FX precedes the original SDK GPU read in the expected adapter scope");
@@ -1615,6 +1614,18 @@ inline int Run(const char* project_id_path, const char* variant) {
                       && renodx::utils::directx::SameNativeObject(turn->queue, queue),
                   "the original sees the active SDK Off call for this exact backbuffer and queue");
             sdk_input_rejection = turn->input_rejection;
+            const auto* active = adapter::ordinary_off_present;
+            Check(active != nullptr && active->serial == turn->access.call && active->serial == session.context->present_serial,
+                  "the Off receipt belongs to the exact SDK call being read");
+            off_reason = active->handoff_reason;
+            if (late_full_disable) {
+              // Disable follows completed FX. A full SDK region cannot reopen the earlier On-epoch callback.
+              Check(sdk_input_rejection == nullptr && turn->access.epoch != enabled_epoch
+                        && active->ordinary_claim == xefg::OrdinaryPresentClaim::NO_MATCH
+                        && !active->ordinary_receipt.executed && !active->color_executed
+                        && off_reason != nullptr && std::string_view(off_reason) == "off_pre_fx_input_unavailable",
+                    "a valid late Off call has no matching pre-FX write from this epoch");
+            }
           }
         };
         HRESULT status = E_FAIL;
@@ -1702,19 +1713,20 @@ inline int Run(const char* project_id_path, const char* variant) {
         Check(pre_fx_writes == (expect_early_edit ? 1 : 0), "public pre-FX writes require an active, legal SDK call");
         const bool delivered = claimed && handoff.ordinary_submission.signaled
             && handoff.backbuffer == color_identity(color.Get()) && handoff.sdk_result == S_OK;
-        const bool late_delivered = delivered && evaluations_delta == passes && with_same_models(evaluations)
-            && edited_pixels > 0 && fx_edited_pixels > 0;
         if (expect_early_edit) {
-          Check(writes_delta == 1 && evaluations_delta == pre_fx_evaluates && with_same_models(evaluations)
+          const auto& proof = handoff.ordinary_receipt;
+          Check(delivered && !handoff.color_executed && handoff.ordinary_claim == xefg::OrdinaryPresentClaim::COVERED
+                    && proof.call == handoff.call && proof.epoch == handoff.epoch && proof.output == handoff.output
+                    && proof.first_execute != 0 && proof.proofs_healthy && proof.output_ready && proof.group_complete
+                    && writes_delta == 1 && evaluations_delta == pre_fx_evaluates && with_same_models(evaluations)
                     && edited_pixels > 0 && fx_edited_pixels > 0,
                 "the active SDK call authorizes a single complete pre-FX edit");
           Check(native_runtime_evaluations[evaluations].list == native_runtime_evaluations[evaluations + 1].list,
                 "the exact two models share the one pre-FX recording");
-        } else if (!expect_late_edit) {
+        } else {
           Check(writes_delta == 0 && !claimed && edited_pixels == 0 && fx_edited_pixels == 0
-                    && (standalone || evaluations_delta == 0)
-                    && (!standalone || consumed == before_sdk),
-                "unproven input preserves every composed RGBA byte at the first SDK read");
+                    && evaluations_delta == 0 && (!standalone || consumed == before_sdk),
+                "without a legal pre-FX turn the SDK first reads every composed RGBA byte unchanged");
         }
         nlohmann::json observation{{"phase", phase}, {"pre_fx_writes", pre_fx_writes},
             {"pre_fx_evaluates", pre_fx_evaluates}, {"first_read_edited_pixels", edited_pixels},
@@ -1727,13 +1739,14 @@ inline int Run(const char* project_id_path, const char* variant) {
           receipt["late_scroll_sdk_on"] = std::move(observation);
         } else {
           observation["sdk_input_rejection"] = input_outcome;
+          observation["sdk_entered_before_ordinary"] = !standalone;
+          observation["off_reason_at_first_read"] = off_reason != nullptr ? off_reason : "none";
           receipt["late_disable"].push_back(std::move(observation));
         }
         session.context->ui_composition = false;
         if (!sdk_enabled) {
           Check(Hooks::Enable(session.handle, 1) == 0, "the next independent frame begins with XeFG On");
         }
-        return !expect_late_edit || late_delivered;
       };
       hot_present("nested-present", 169, OrdinaryEvent::NESTED, SdkMethod::PRESENT);
       hot_present("nested-full-present1", 173, OrdinaryEvent::NESTED, SdkMethod::FULL_PRESENT1);
@@ -1744,11 +1757,8 @@ inline int Run(const char* project_id_path, const char* variant) {
       hot_present("standalone-before-local-present1", 187, OrdinaryEvent::STANDALONE, SdkMethod::LOCAL_PRESENT1);
       hot_present("standalone-before-scroll-present1-sdk-on", 185, OrdinaryEvent::STANDALONE, SdkMethod::SCROLL_PRESENT1,
                   SdkState::KEEP_ENABLED);
-      const bool first_off_present = hot_present("standalone-before-present", 189, OrdinaryEvent::STANDALONE, SdkMethod::PRESENT);
-      const bool first_off_present1 = hot_present("standalone-before-full-present1", 181, OrdinaryEvent::STANDALONE,
-                                                  SdkMethod::FULL_PRESENT1);
-      Check(first_off_present && first_off_present1,
-            "the first legal standalone Off Present and full Present1 deliver current NR with FX and UI at the first SDK read");
+      hot_present("standalone-before-present", 189, OrdinaryEvent::STANDALONE, SdkMethod::PRESENT);
+      hot_present("standalone-before-full-present1", 181, OrdinaryEvent::STANDALONE, SdkMethod::FULL_PRESENT1);
       Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeatureSlot<0>(sr)), "release the game SR substitute through the production hook");
 
       bool changed_ready = false;

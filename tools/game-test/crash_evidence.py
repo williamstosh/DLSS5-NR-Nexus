@@ -4,6 +4,9 @@ from itertools import islice
 import json
 import os
 from pathlib import Path
+import re
+import stat
+from xml.etree import ElementTree as ET
 import subprocess
 from datetime import datetime, timezone
 
@@ -11,6 +14,115 @@ LIMIT = 128 * 1024 * 1024
 MAX_FILES = 64
 MAX_BYTES = 512 * 1024 * 1024
 SCAN_LIMIT = 4096
+
+
+UE_TARGETS = {
+    'bridge-curse-dx11': ('1611430', 'TBC', 'TBC-Win64-Shipping'),
+    'bridge-curse-dx12': ('1611430', 'TBC', 'TBC-Win64-Shipping'),
+    'stray': ('1332010', 'Hk_project', 'Stray-Win64-Shipping'),
+}
+UE_XML_LIMIT = 512 * 1024
+
+
+def _plain_entry(path, *, directory=False):
+    info = path.lstat()
+    if (getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
+        raise ValueError('not a plain entry')
+    return info
+
+
+def _ue_context(folder, exe, pid, start, end):
+    xml = folder / 'CrashContext.runtime-xml'
+    info = _plain_entry(xml)
+    if (not 0 < info.st_size <= UE_XML_LIMIT or info.st_nlink != 1
+            or not start <= getattr(info, 'st_birthtime_ns', info.st_ctime_ns) <= info.st_mtime_ns <= end):
+        return None
+    with xml.open('rb') as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())) or xml.resolve(strict=True) != xml:
+            return None
+        data = stream.read(info.st_size + 1)
+        current = _plain_entry(xml)
+        if (len(data) != info.st_size or current.st_mtime_ns != info.st_mtime_ns
+                or not os.path.samestat(info, current)):
+            return None
+    text = data.decode('utf-8-sig')
+    if '<!DOCTYPE' in text or '\0' in text:
+        return None
+    root = ET.fromstring(text)
+    if root.tag != 'FGenericCrashContext':
+        return None
+    props, = root.findall('RuntimeProperties')
+
+    def field(name):
+        node, = props.findall(name)
+        if len(node):
+            raise ValueError('non-scalar crash field')
+        return node.text or ''
+
+    kind = field('CrashType')
+    age = field('SecondsSinceStart')
+    if (kind not in ('Crash', 'Assert', 'GPUCrash', 'OutOfMemory') or field('IsEnsure') != 'false'
+            or field('CrashGUID') != folder.name or field('ProcessId') != str(pid)
+            or field('ExecutableName').lower() != exe.stem.lower() or Path(field('BaseDir')) != exe.parent
+            or Path(field('RootDir')) != exe.parents[3]
+            or field('GameName').lower() != 'ue4-' + exe.parents[2].name.lower()
+            or not re.fullmatch('[0-9]{1,10}', age) or int(age) > (info.st_mtime_ns - start) // 10**9 + 1):
+        return None
+    # Never forward error text, pointers, machine identifiers or arbitrary module names.
+    error = props.findtext('ErrorMessage', '')
+    if 'EXCEPTION_ACCESS_VIOLATION' in error:
+        kind = ('access_violation_read' if 'reading address' in error else
+                'access_violation_write' if 'writing address' in error else 'access_violation')
+    result = dict(owned=True, kind=kind)
+    frame = re.match(r'\s*([\w.-]+)[ \t]+0x[0-9a-f]{1,16}[ \t]+\+[ \t]+([0-9a-f]{1,8})[ \t]*(?:\n|$)',
+                     props.findtext('PCallStack', '').lower())
+    if frame and frame[1] in ('dxgi', 'd3d11', 'd3d12', 'd3d12core', 'nvwgf2umx', 'kernelbase', 'ntdll',
+                              'renodx-dlss5', 'nexus-temporal', exe.stem.lower()):
+        result.update(module=frame[1], offset=hex(int(frame[2], 16)))
+    return result
+
+
+def owned_ue_crash(cfg, owned, started, finished):
+    """Only inspect fresh UE4 contexts after the runner has confirmed this process exited."""
+    if not owned or cfg.get('game') not in UE_TARGETS:
+        return None
+    app, project, stem = UE_TARGETS[cfg['game']]
+    exe = Path(cfg['executable'])
+    local = Path(os.environ['LOCALAPPDATA'])
+    start = (owned['created'] - 116444736000000000) * 100
+    end = int(datetime.fromisoformat(finished).timestamp() * 10**9)
+    if (cfg.get('app_id') != app or not local.is_absolute() or local.drive.startswith('\\\\') or '..' in local.parts
+            or not exe.is_absolute() or exe != Path(cfg['install']) / project / 'Binaries/Win64' / (stem + '.exe')
+            or owned.get('termination_authorized') is not True or Path(owned['path']) != exe
+            or type(owned['pid']) is not int or owned['pid'] <= 0
+            or not datetime.fromisoformat(started).timestamp() * 10**9 <= start <= end):
+        return None
+    root = local / project / 'Saved/Crashes'
+    try:
+        for part in (*reversed(root.parents), root):
+            _plain_entry(part, directory=True)
+        with os.scandir(root) as entries:
+            remaining = 4
+            for entry in islice(entries, SCAN_LIMIT):
+                if not re.fullmatch(r'UE4CC-Windows-[0-9A-F]{32}_[0-9]{4}', entry.name):
+                    continue
+                folder = root / entry.name
+                try:
+                    info = _plain_entry(folder, directory=True)
+                    if not start <= getattr(info, 'st_birthtime_ns', info.st_ctime_ns) <= end:
+                        continue
+                    remaining -= 1
+                    match = _ue_context(folder, exe, owned['pid'], start, end)
+                    if match:
+                        return match
+                except (OSError, ValueError, ET.ParseError):
+                    pass
+                if not remaining:
+                    break
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def copy_snapshot(source, destination):

@@ -74,33 +74,47 @@ inline bool Lookup(const abi::Creation& request, uintptr_t* device, DispatchFnDx
   return matched;
 }
 
+inline bool BindImage11(const abi::Request& request, size_t index, abi::Extent size, ResourceDx11* target) noexcept {
+  const auto image = request.Read(index);
+  // ffxGetResourceDX11 stores the resource itself, never an SRV/UAV.
+  // The runtime checks the real texture, bind flags, aliases and device.
+  if (image.resource == nullptr || image.type != 2 || image.width < size.width || image.height < size.height
+      || image.depth != 1 || image.mips == 0 || image.mapping != 0) return false;
+  *target = {.resource = static_cast<ID3D11Resource*>(image.resource)};
+  return true;
+}
+
 inline bool MapFrame(const abi::Request& request, const abi::Parameters& values,
-                     uintptr_t device, FrameDx11* frame) noexcept {
+                     uintptr_t device, FrameDx11* frame, bool output_only = false) noexcept {
   if (request.stride != abi::NAMED || device == 0) return false;
   const auto bind = [&](size_t index, abi::Extent size, ResourceDx11* target) {
-    const auto image = request.Read(index);
-    // ffxGetResourceDX11 stores the resource itself, never an SRV/UAV.
-    // The runtime checks the real texture, bind flags, aliases and device.
-    if (image.resource == nullptr || image.type != 2 || image.width < size.width || image.height < size.height
-        || image.depth != 1 || image.mips == 0 || image.mapping != 0) return false;
-    *target = {.resource = static_cast<ID3D11Resource*>(image.resource)};
-    return true;
+    return BindImage11(request, index, size, target);
   };
   const abi::Extent display{frame->output_width, frame->output_height};
   std::memcpy(&frame->immediate, request.bytes, sizeof(void*));
-  if (frame->immediate == nullptr || !bind(0, values.render, &frame->color)
-      || !bind(1, values.render, &frame->depth)
-      || !bind(2, frame->motion_low_res ? values.render : display, &frame->motion)
-      || !bind(6, display, &frame->output)
-      || (!frame->auto_exposure && request.Read(3).resource != nullptr && !bind(3, {1, 1}, &frame->exposure))) {
-    return false;
+  if (!frame->immediate || !bind(6, display, &frame->output)) return false;
+  if (!output_only) {
+    if (!bind(0, values.render, &frame->color) || !bind(1, values.render, &frame->depth)
+        || !bind(2, frame->motion_low_res ? values.render : display, &frame->motion)
+        || (!frame->auto_exposure && request.Read(3).resource && !bind(3, {1, 1}, &frame->exposure))) return false;
+    bind(4, values.render, &frame->bias);
   }
   if (frame->immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
   Microsoft::WRL::ComPtr<ID3D11Device> owner;
   frame->immediate->GetDevice(&owner);
   if (reinterpret_cast<uintptr_t>(utils::directx::NativeIdentity(owner.Get())) != device) return false;
-  bind(4, values.render, &frame->bias);
   return true;
+}
+
+// A completed game dispatch only lends its inputs. Reuse the verified
+// backend, layout and destination checks without asking to replace the pass.
+inline bool MapOriginal(const abi::Request& request, const abi::Parameters& values,
+                        uintptr_t device, FrameDx11* frame) noexcept {
+  if (!MapFrame(request, values, device, frame, true) || !BindImage11(request, 0, values.render, &frame->color)) return false;
+  const abi::Extent output{frame->output_width, frame->output_height};
+  const bool depth = BindImage11(request, 1, values.render, &frame->depth);
+  const bool motion = BindImage11(request, 2, frame->motion_low_res ? values.render : output, &frame->motion);
+  return motion || depth;
 }
 
 inline bool Install(HMODULE module, DispatchFnDx11 dispatch, RetireFn retire, EnabledFn requested) noexcept {

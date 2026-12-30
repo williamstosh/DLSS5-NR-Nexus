@@ -241,7 +241,7 @@ class Window {
                           .offset = resolved.complete_base.offset, .extent = resolved.complete_base.extent};
     }
     if (++present_id_ == 0) ++present_id_;
-    const auto frame = guides::BuildGuidedFrame(source, resolved, {}, present_id_, status_, true);
+    auto frame = guides::BuildGuidedFrame(source, resolved, {}, present_id_, status_, true);
     auto& slot = buffers_->slots[next_slot_];
     const auto base = sdk::Extent(frame.base);
     const auto motion = sdk::Extent(frame.motion);
@@ -252,6 +252,7 @@ class Window {
     if (xefg_ && frame.do_not_wait && fence_->GetCompletedValue() < slot.fence_value) return receipt->result;
     if (FAILED(Wait(slot.fence_value)) || FAILED(slot.allocator->Reset())
         || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return receipt->result = WindowResult::FAILED;
+    slot.layer_view.Abandon();
     slot.input_motion.Retire(session_->host, &buffers_->previous_motion);
     slot.inputs.clear();
     slot.inputs.emplace_back(frame.motion.texture);
@@ -262,8 +263,9 @@ class Window {
     auto adapted_motion = frame.motion;
     auto depth_state = slot.depth_state;
     const bool dilate = motion.x == base.x && motion.y == base.y;
-    bool valid = true;
-    if (frame.shared_depth_policy || frame.device_depth.Needed()) {
+    bool valid = sdk::RecordHudlessColor(device_.Get(), queue_.Get(), &buffers_->hudless_pass, &slot,
+                                         static_cast<UINT>(next_slot_), &frame);
+    if (valid && (frame.shared_depth_policy || frame.device_depth.Needed())) {
       valid = sdk::RecordGuideDepth(device_.Get(), &buffers_->processor, &slot, frame, source->inverted_depth,
                                     &depth_state, &adapted_depth);
     }
@@ -292,6 +294,55 @@ class Window {
     if (valid && (slot.input_motion.RecordDirect(session_->host, device_.Get(), slot.commands.Get(), frame, motion) || xefg_)) {
       slot.inputs.emplace_back(frame.base.texture);
     }
+    namespace lv = ui::layer_view;
+    if (valid && lv::ObserveWanted(lv::Reader::FG)) {
+      try {
+        const auto plane = [](const sdk::Resource& image) {
+          const auto size = sdk::Extent(image);
+          return lv::Dx12Plane(image.texture, image.offset.x, image.offset.y, size.x, size.y);
+        };
+        const auto snapshot = [](const recording::Image& image) {
+          return lv::Dx12Plane(image.resource, image.x, image.y, image.width, image.height);
+        };
+        auto mv = xefg_ ? snapshot(slot.source.motion) : plane(adapted_motion);
+        auto dv = xefg_ ? snapshot(slot.source.depth) : plane(adapted_depth);
+        const auto cv = xefg_ ? snapshot(slot.source.hudless.resource ? slot.source.hudless : slot.source.color)
+                             : plane(frame.hudless.texture ? frame.hudless : frame.base);
+        if (frame.shared_depth_policy == DepthPolicy::FIXED_PLANE) dv.origin = lv::Origin::PLANE;
+        lv::Details details{.api = lv::Api::DX12, .consumer = lv::Reader::FG,
+            .device = reinterpret_cast<uintptr_t>(device_.Get()), .context = reinterpret_cast<uintptr_t>(this),
+            .color = cv.resource, .epoch = frame.source_epoch, .sequence = frame.source_sequence,
+            .motion = mv, .depth = dv, .motion_scale_x = frame.constants.motionVectorScaleX,
+            .motion_scale_y = frame.constants.motionVectorScaleY, .jitter_x = frame.constants.jitterOffsetX,
+            .jitter_y = frame.constants.jitterOffsetY, .jitter_known = true,
+            .reset = frame.constants.resetHistory != 0, .depth_direction_known = true,
+            .depth_near_one = source->inverted_depth, .camera_known = true,
+            .render_width = mv.region.width, .render_height = mv.region.height,
+            .output_width = base.x, .output_height = base.y};
+        std::ranges::copy(frame.constants.projectionMatrix, details.camera.begin());
+        // Native DLSS-G's SL constants normalize by the underlying image grid,
+        // not the tagged rectangle. The Intel model receives pixel factors.
+        const auto motion_grid = reinterpret_cast<ID3D12Resource*>(mv.resource)->GetDesc();
+        const auto sw = xefg_ ? mv.region.width : static_cast<float>(motion_grid.Width);
+        const auto sh = xefg_ ? mv.region.height : static_cast<float>(motion_grid.Height);
+        lv::Inputs view{.depth = dv.region, .motion = mv.region, .current = cv.region,
+            .motion_to_uv_x = details.motion_scale_x / sw, .motion_to_uv_y = details.motion_scale_y / sh,
+            .depth_direction_known = true, .depth_near_one = source->inverted_depth,
+            .picture_encoding = lv::OutputEncoding(source->color_space)};
+        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        slot.layer_view.Record(buffers_->layer_view, slot.commands.Get(), details, view,
+            {.depth = lv::Dx12Read(dv, true), .motion = lv::Dx12Read(mv), .current = lv::Dx12Read(cv)},
+            {xefg_ ? read : adapted_depth.state, xefg_ ? read : adapted_motion.state,
+             xefg_ ? read : frame.hudless.texture ? frame.hudless.state : frame.base.state},
+            fence_.Get());
+      } catch (...) {}
+    }
+    // On a failed close/wait the list never reached the GPU.
+    struct PreviewDispatch {
+      lv::OwnedGuideCapture& capture;
+      bool submitted = false;
+      ~PreviewDispatch() { if (!submitted) capture.Abandon(); }
+    } preview_dispatch{slot.layer_view};
     if (FAILED(slot.commands->Close()) || !valid) return receipt->result = WindowResult::INVALID_INPUT;
     const auto depend = [this](ID3D12Fence* ready, uint64_t value) {
       return ready ? value != 0 && SUCCEEDED(queue_->Wait(ready, value)) : value == 0;
@@ -308,6 +359,8 @@ class Window {
     session_->BeginSubmit(frame.source_epoch, frame.source_sequence);
     ID3D12CommandList* work[]{slot.commands.Get()};
     queue_->ExecuteCommandLists(1, work);
+    preview_dispatch.submitted = true;
+    slot.layer_view.Submitted();
     slot.depth_state = depth_state;
     const auto tag = [](const sdk::Resource& image) {
       return sl_output::Texture{image.texture, image.state, image.offset, sdk::Extent(image)};
@@ -329,6 +382,8 @@ class Window {
       pending_.frame.depth.texture = slot.source.depth.resource;
       pending_.frame.motion.state = pending_.frame.depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
       if (!slot.previous) pending_.frame.constants.resetHistory = 1;
+    } else {
+      pending_.frame.clip_to_previous = resolved.camera.clip_to_previous;
     }
     ++status_.prepared_sources;
     // Establish a read point even if the frontend cancels this source before
@@ -345,6 +400,7 @@ class Window {
     if (flags & DXGI_PRESENT_TEST) return chain_->Present(sync, flags);
     if (!receipt) return E_POINTER;
     status_.enabled = false;
+    namespace lv = ui::layer_view;
     const auto& frame = pending_.frame;
     sl_output::Submission submission;
     const auto result = session_->Present(chain_.Get(), sync, flags, frame.enabled ? &pending_ : nullptr, {}, &submission);
@@ -432,6 +488,14 @@ class Window {
       receipt->generation_scheduled = submission.interpolated;
       receipt->result = (receipt->generation_scheduled ? WindowResult::READY : WindowResult::WARMING);
       status_.enabled = receipt->generation_scheduled;
+      if (status_.enabled && lv::ObserveWanted(lv::Reader::FG)) {
+        if (frayxel_) {
+          lv::PublishColorOnlyDx12(reinterpret_cast<uintptr_t>(device_.Get()), reinterpret_cast<uintptr_t>(this),
+              frame.base.texture, frame.source_epoch, frame.source_sequence, actual.reset);
+        } else {
+          slot.layer_view.Accept(actual.reset);
+        }
+      }
       live_rate_.RecordFixed(status_.enabled && SUCCEEDED(sealed) && !frame.dynamic.enabled
                              && actual.result == sl::Result::eOk && actual.presented == frame.interpolations + 1);
       // Publish Tensor activity only with the current group's receipt.
@@ -508,7 +572,9 @@ class Window {
         slot.inputs.clear();
         slot.model.reset();
         slot.snapshots = {};
+        slot.converted_hudless.Reset();
       }
+      buffers_->hudless_pass.RetireBuffers();
       buffers_->model.reset();
     }
     return drained;
@@ -526,7 +592,7 @@ class Window {
     if (!frayxel_->Begin(source.source_epoch, source.source_sequence,
                          source.source_time_ns > 0 ? static_cast<uint64_t>(source.source_time_ns) : 0,
                          source.color_space, source.discontinuity, source.do_not_wait, 0,
-                         !read_frayxel_hud_ || read_frayxel_hud_())) return receipt->result;
+                         (read_frayxel_hud_ ? read_frayxel_hud_() : frayxel::DEFAULT_HUD_PROTECTION))) return receipt->result;
     if (++present_id_ == 0) ++present_id_;
     const bool separate = source.ui && frayxel_->SetUiLayer(base, source.final_color, source.ui, source.color_state,
                                                              source.premultiplied_ui);
@@ -559,6 +625,7 @@ class Window {
     unfenced_ = FAILED(result) ? slot : nullptr;
     if (SUCCEEDED(result)) {
       slot->fence_value = ++fence_value_;
+      static_cast<GuideSlot*>(slot)->layer_view.Signaled(slot->fence_value);
       if (receipt) {
         receipt->first_read_fence = fence_.Get();
         receipt->first_read_value = fence_value_;
@@ -612,6 +679,8 @@ class Window {
     std::shared_ptr<XeFgModel> model;
     sdk::GuideInputMotion previous_motion;
     standalone_xefg_camera::D3D12DeviceDepth processor;
+    hdr::PassDx12 hudless_pass;
+    ui::layer_view::CaptureDx12 layer_view;
   };
   std::unique_ptr<GuideBuffers> buffers_ = std::make_unique<GuideBuffers>();
   GuideSlot* previous_ = nullptr;

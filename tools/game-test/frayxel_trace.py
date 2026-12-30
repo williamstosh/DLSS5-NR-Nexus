@@ -8,7 +8,8 @@ from collections import Counter, defaultdict
 
 
 HUD_KEY = "NRIndependentFGFrayxelHudProtection"
-HUD_CAP = 4096  # FXRT_CAP_NEXUS_HUD_PROTECTION
+HUD_CAP = 1 << 30  # FXRT_CAP_NEXUS_HUD_PROTECTION
+HUD_CAP_083 = 1 << 12  # Reassigned to upstream Vulkan BGRA output in 0.8.4.
 EVENTS = frozenset(("FrayxelHudApply", "FrayxelSourceBatch", "FrayxelGpuBatch", "FrayxelNativeGroup"))
 FIELDS = frozenset("""
 Producer Epoch Sequence FrameId ExpectedPrevious PreviousId CurrentId RequestedPhases ValidMask
@@ -91,7 +92,8 @@ def analyze(events, *, pid, provider, start, end, display_groups=(), hot_setting
         caps, quality, requested = p.get("SdkCaps"), p.get("Quality"), p.get("HudRequested")
         supported = None
         if type(caps) is int and p.get("HudSupported") in (0, 1):
-            supported = bool(caps & HUD_CAP and p["HudSupported"])
+            hud_cap = HUD_CAP_083 if p.get("SdkVersion") == 0x00080003 else HUD_CAP
+            supported = bool(caps & hud_cap and p["HudSupported"])
         applied = p.get("HudApplied") if supported and p.get("HudApplied") in (0, 1) else None
         state = producer, epoch, p.get("SdkVersion"), caps, quality, requested, supported, applied
         if state not in series:

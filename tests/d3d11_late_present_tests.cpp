@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -27,6 +28,11 @@ namespace marker = addon::present_order_witness;
 using Microsoft::WRL::ComPtr;
 constexpr unsigned W = 3840, H = 2160;
 constexpr marker::Dx11Roi kRegion{20, 129, 1220, 607};
+constexpr unsigned kProbeX = 765, kProbeY = 160, kHighlightOffset = 96;
+enum ProbeSlot : unsigned { kInput, kBrightInput, kMotion, kDepth, kOutput, kBrightOutput, kPassSlots };
+constexpr unsigned kMarkerSlots = 16, kPassCount = 2;
+constexpr unsigned kPitch = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+constexpr unsigned kReadbackBytes = (kMarkerSlots + kPassSlots * kPassCount) * kPitch;
 
 bool Require(HRESULT hr, const char* phase) {
   if (SUCCEEDED(hr)) return true;
@@ -67,6 +73,8 @@ struct Frame {
   addon::fg::xefg::OrdinaryPresentAttempt attempt;
   std::optional<marker::Dx11ColorSample> e, f, r, p;
   ComPtr<ID3D12Resource> input;
+  uint64_t probe_submission = 0;
+  std::array<bool, kPassCount> sampled{};
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 };
 Frame frame;
@@ -105,26 +113,53 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
   const auto desc = color->GetDesc();
   frame.format = desc.Format;
   const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK, .CreationNodeMask = 1, .VisibleNodeMask = 1};
-  const D3D12_RESOURCE_DESC rb{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 16 * 512, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+  const D3D12_RESOURCE_DESC rb{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = kReadbackBytes, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+  const auto copy_pixel = [&](ID3D12Resource* source, DXGI_FORMAT format, unsigned slot, unsigned x, unsigned y) {
+    const D3D12_TEXTURE_COPY_LOCATION dest{.pResource = frame.input.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = {kPitch * slot, {format, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}}};
+    const D3D12_TEXTURE_COPY_LOCATION from{.pResource = source, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    const D3D12_BOX box{x, y, 0, x + 1, y + 1, 1};
+    list->CopyTextureRegion(&dest, 0, 0, 0, &from, &box);
+  };
   if (frame.ngxcalls == 0 && desc.Width == W && desc.Height == H && desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
       && SUCCEEDED(ngx_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rb,
-                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&frame.input)))) {
+                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(frame.input.GetAddressOf())))) {
+    frame.probe_submission = nx::bridge_submitted_value.load() + 1;
     nx::Transition(list, color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
     for (unsigned m = 0; m < 2; ++m)
       for (unsigned y = 0; y < 2; ++y)
         for (unsigned x = 0; x < 4; ++x) {
-          const unsigned ix = MarkerX(m, x), iy = MarkerY(y);
-          const D3D12_TEXTURE_COPY_LOCATION dest{.pResource = frame.input.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = {512ull * (m * 8 + y * 4 + x), {desc.Format, 1, 1, 1, 256}}};
-          const D3D12_TEXTURE_COPY_LOCATION from{.pResource = color, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-          const D3D12_BOX box{ix, iy, 0, ix + 1, iy + 1, 1};
-          list->CopyTextureRegion(&dest, 0, 0, 0, &from, &box);
+          copy_pixel(color, desc.Format, m * 8 + y * 4 + x, MarkerX(m, x), MarkerY(y));
         }
     nx::Transition(list, color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   }
+  // Both passes reuse the same working textures. Snapshot the actual NGX
+  // bindings in order, before the next encode overwrites the preceding pass.
+  const unsigned pass = frame.ngxcalls;
+  const auto sample = [&](ID3D12Resource* source, DXGI_FORMAT format, ProbeSlot field, D3D12_RESOURCE_STATES state) {
+    if (!frame.input || pass >= kPassCount || source == nullptr) return false;
+    const auto spec = source->GetDesc();
+    if (spec.Width != W || spec.Height != H || spec.Format != format) return false;
+    if (state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) nx::UavBarrier(list, source);
+    nx::Transition(list, source, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    copy_pixel(source, format, kMarkerSlots + kPassSlots * pass + field, kProbeX, kProbeY);
+    if (field == kInput || field == kOutput) {
+      copy_pixel(source, format, kMarkerSlots + kPassSlots * pass + field + 1, kProbeX, kProbeY + kHighlightOffset);
+    }
+    nx::Transition(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+    return true;
+  };
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  auto* const output = nx::GetD3D12Resource(parameters, "DLSSNR.Output");
+  const bool inputs = sample(color, DXGI_FORMAT_R16G16B16A16_FLOAT, kInput, read)
+      && sample(nx::GetD3D12Resource(parameters, "DLSSNR.MVec"), DXGI_FORMAT_R16G16_FLOAT, kMotion, read)
+      && sample(nx::GetD3D12Resource(parameters, "DLSSNR.Depth"), DXGI_FORMAT_R32_FLOAT, kDepth, read);
   frame.trace += 'N';
   ++frame.ngxcalls;
   ++total_calls;
   const auto result = NVSDK_NGX_D3D12_EvaluateFeature(list, handle, parameters, progress);
+  if (inputs && NVSDK_NGX_SUCCEED(result)) {
+    frame.sampled[pass] = sample(output, DXGI_FORMAT_R16G16B16A16_FLOAT, kOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  }
   std::printf("official_evaluate=%08x sequence=%u id=%u reset=%d bound_color=%p\n",
               static_cast<unsigned>(result), total_calls, frame.id, frame.reset, static_cast<void*>(color));
   return result;
@@ -266,6 +301,89 @@ bool Read(marker::Dx11ColorSample* sample, ID3D11DeviceContext* context, std::ve
   }
   return false;
 }
+
+// A preparation frame can submit the first NGX pass without copying a final
+// image back to D3D11. Its D3D11 samples then say nothing about the lifetime
+// of the D3D12 readback. Keep it alive until the bridge's GPU signal.
+bool WaitForModelProbe() {
+  const auto submitted = nx::bridge_submitted_value.load();
+  const auto target = frame.probe_submission;
+  auto* const fence = nx::bridge.fence_done12;
+  auto done = fence->GetCompletedValue();
+  if (target && submitted == target && done < target) {
+    if (HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
+      if (SUCCEEDED(fence->SetEventOnCompletion(target, event))) WaitForSingleObject(event, 5000);
+      CloseHandle(event);
+      done = fence->GetCompletedValue();
+    }
+  }
+  if (target && submitted == target && done != UINT64_MAX && done >= target) return true;
+  std::fprintf(stderr, "model_probe frame=%u expected=%llu submitted=%llu completed=%llu device=%08lx\n",
+               frame.id, target, submitted, done, static_cast<unsigned long>(ngx_device->GetDeviceRemovedReason()));
+  return false;
+}
+
+bool CheckPassSamples(const uint8_t* data, bool guided) {
+  bool valid = true;
+  for (unsigned pass = 0; pass < kPassCount; ++pass) {
+    if (!frame.sampled[pass]) {
+      std::printf("model_probe frame=%u pass=%u unavailable\n", frame.id, pass + 1);
+      valid = false;
+      continue;
+    }
+    const auto* const input = data + (kMarkerSlots + kPassSlots * pass) * kPitch;
+    const auto half = [&](ProbeSlot field, unsigned channel) {
+      uint16_t value;
+      std::memcpy(&value, input + field * kPitch + channel * sizeof(value), sizeof(value));
+      return DirectX::PackedVector::XMConvertHalfToFloat(value);
+    };
+    float depth;
+    std::memcpy(&depth, input + kDepth * kPitch, sizeof(depth));
+    valid &= half(kMotion, 0) == 0.f && half(kMotion, 1) == 0.f && depth == (guided ? .75f : .5f);
+    bool distinct = false;
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      distinct |= half(kInput, channel) != half(kBrightInput, channel);
+      for (const auto slot : {kInput, kBrightInput, kOutput, kBrightOutput}) {
+        valid &= std::isfinite(half(slot, channel));
+      }
+    }
+    valid &= distinct;
+    std::printf("model_probe frame=%u pass=%u in=%.7g,%.7g,%.7g motion=%.7g,%.7g depth=%.7g out=%.7g,%.7g,%.7g "
+                "bright_in=%.7g,%.7g,%.7g bright_out=%.7g,%.7g,%.7g\n",
+                frame.id, pass + 1, half(kInput, 0), half(kInput, 1), half(kInput, 2), half(kMotion, 0), half(kMotion, 1), depth,
+                half(kOutput, 0), half(kOutput, 1), half(kOutput, 2),
+                half(kBrightInput, 0), half(kBrightInput, 1), half(kBrightInput, 2),
+                half(kBrightOutput, 0), half(kBrightOutput, 1), half(kBrightOutput, 2));
+  }
+  return valid;
+}
+
+// The sixteen mandatory comparisons are all on one flat surface. On a
+// failed edit, distinguish a local match from a missing bridge copy.
+void DiagnoseEdit(ID3D11DeviceContext* context, const std::vector<uint8_t>& before,
+                  const std::vector<uint8_t>& after, const std::vector<uint8_t>& presented) {
+  const auto found = nx::bridge_sets.find(nx::present_streams.at(owner).Handle());
+  marker::Dx11ColorSample sample;
+  std::vector<uint8_t> twin;
+  const bool have_twin = found != nx::bridge_sets.end()
+      && SUCCEEDED(sample.Record(context, found->second[0].output11, 0, kRegion))
+      && Read(&sample, context, &twin) && twin.size() == before.size();
+  unsigned edited = 0, twin_edited = 0, mismatch = 0;
+  for (unsigned y = kRegion.top; y < kRegion.bottom; ++y) {
+    for (unsigned x = kRegion.left; x < kRegion.right; ++x) {
+      const auto a = Pixel(before, x, y), b = Pixel(after, x, y);
+      edited += ((a ^ b) & 0x3FFFFFFFu) != 0;
+      if (!have_twin) continue;
+      const auto t = Pixel(twin, x, y);
+      twin_edited += ((a ^ t) & 0x3FFFFFFFu) != 0;
+      mismatch += ((t ^ b) & 0x3FFFFFFFu) != 0;
+    }
+  }
+  std::fprintf(stderr, "edit_probe frame=%u before=%08x twin_ready=%d twin=%08x after=%08x presented=%08x "
+                       "roi_rgb_changed=%u roi_twin_changed=%u roi_twin_to_overlay_diff=%u\n",
+               frame.id, Pixel(before, kProbeX, kProbeY), have_twin, have_twin ? Pixel(twin, kProbeX, kProbeY) : 0u,
+               Pixel(after, kProbeX, kProbeY), Pixel(presented, kProbeX, kProbeY), edited, twin_edited, mismatch);
+}
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -396,7 +514,8 @@ technique LastWitness {
   nx::transfer_strength = 1;
   nx::color_strength = 1;
   nx::intensity = 1;
-  nx::present_guides = nx::kPresentGuidesOptional;
+  nx::present_white_nits = 203.f;
+  nx::hdr_brightness_protection = 1.f;
   nx::dedupe_mode = addon::kDedupePerEvaluate;
   reshade::api::effect_runtime* runtime = nullptr;
   if (!reshade::create_effect_runtime(reshade::api::device_api::d3d11, device.Get(), ctx.Get(), chain.Get(), "ReShade.ini", &runtime)) return 8;
@@ -424,9 +543,17 @@ technique LastWitness {
   selected.window = window;
   owner = &selected;
   nx::OnInitEffectRuntime(runtime);
+  // ObserveOutputInit registers both faces. ReShade matches the resource
+  // handle, while the game's SR output is looked up by canonical IUnknown.
   std::vector<uintptr_t> bbs;
-  for (uint32_t i = 0; i < selected.get_back_buffer_count(); ++i) bbs.push_back(selected.get_back_buffer(i).handle);
-  addon::output_framerate::RegisterPresentOutput(reinterpret_cast<uintptr_t>(owner), Identity(device.Get()), Identity(chain.Get()), bbs);
+  for (uint32_t i = 0; i < selected.get_back_buffer_count(); ++i) {
+    const auto buffer = static_cast<uintptr_t>(selected.get_back_buffer(i).handle);
+    bbs.push_back(buffer);
+    const auto canonical = Identity(reinterpret_cast<IUnknown*>(buffer));
+    if (canonical && canonical != buffer) bbs.push_back(canonical);
+  }
+  addon::output_framerate::RegisterPresentOutput(reinterpret_cast<uintptr_t>(owner), Identity(device.Get()),
+      Identity(chain.Get()), bbs, reinterpret_cast<uintptr_t>(selected.get_hwnd()));
   reshade::register_event<reshade::addon_event::reshade_begin_effects>(nx::OnOrdinaryBeginEffects);
   reshade::register_event<reshade::addon_event::reshade_render_technique>(ObserveTechnique);
   reshade::register_event<reshade::addon_event::reshade_render_technique>(nx::OnOrdinaryRenderTechnique);
@@ -435,11 +562,17 @@ technique LastWitness {
   reshade::register_event<reshade::addon_event::reshade_overlay>(ObserveOverlay);
   // This host drives both public Present callbacks explicitly.
   nx::present_fx::tail_registered = true;
-  ComPtr<ID3D11Texture2D> guide_motion, guide_depth;
+  ComPtr<ID3D11Texture2D> guide_color, guide_motion, guide_depth;
   ComPtr<ID3D11RenderTargetView> unrelated_target;
-  // CapturePresentGuides11 only uses this application feature as an opaque identity.
-  const auto* const guide_source = reinterpret_cast<const NVSDK_NGX_Handle*>(&selected);
+  // The application SR is a same-size copy. The bridge and both NR passes
+  // still run on the official NGX device. Register a separate source so the
+  // normal evaluate path can associate its guides with each current output.
+  addon::bridge::OwnedParameters sr;
+  const auto* const guide_source = reinterpret_cast<const NVSDK_NGX_Handle*>(&sr);
   if (guided) {
+    const D3D11_TEXTURE2D_DESC color_desc{W, H, 1, 1, desc.BufferDesc.Format, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
+    if (!Require(device->CreateTexture2D(&color_desc, nullptr, &guide_color), "SR input")) return 9;
     for (auto [texture, format] : {std::pair{std::addressof(guide_motion), DXGI_FORMAT_R16G16_FLOAT},
                                    std::pair{std::addressof(guide_depth), DXGI_FORMAT_R32_FLOAT}}) {
       const D3D11_TEXTURE2D_DESC guide_desc{W, H, 1, 1, format, {1, 0},
@@ -453,6 +586,19 @@ technique LastWitness {
         unrelated_target = view;
       }
     }
+    sr.Set(NVSDK_NGX_Parameter_Width, W);
+    sr.Set(NVSDK_NGX_Parameter_Height, H);
+    sr.Set(NVSDK_NGX_Parameter_OutWidth, W);
+    sr.Set(NVSDK_NGX_Parameter_OutHeight, H);
+    sr.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, int(NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
+    sr.Set(NVSDK_NGX_Parameter_MV_Scale_X, 1.f);
+    sr.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f);
+    sr.Set(NVSDK_NGX_Parameter_Color, guide_color.Get());
+    sr.Set(NVSDK_NGX_Parameter_MotionVectors, guide_motion.Get());
+    sr.Set(NVSDK_NGX_Parameter_Depth, guide_depth.Get());
+    const addon::bridge::ParameterView create(&sr, nullptr);
+    addon::RuntimeLock lock(nx::runtime_mutex);
+    nx::RegisterCreatedFeatureLocked(guide_source, nx::kFeatureDlss, &create, renodx::utils::directx::NativeIdentity(device.Get()));
   }
   // A/B = witnesses, M = marker, N = one real NGX pass, F = end of FX.
   // T separates any early manual pass from the final producer and Present tail.
@@ -520,23 +666,49 @@ technique LastWitness {
     constexpr float early[]{.15f, .18f, .20f, 1.f};
     ctx->ClearRenderTargetView(rtv.Get(), early);
     const auto before_native = nx::present_guides_real.load();
-    const auto capture_guides = [&] {
-      addon::bridge::OwnedParameters block;
-      block.Set(NVSDK_NGX_Parameter_Color, bb.Get());
-      block.Set(NVSDK_NGX_Parameter_Output, bb.Get());
-      block.Set(NVSDK_NGX_Parameter_MotionVectors, guide_motion.Get());
-      block.Set(NVSDK_NGX_Parameter_Depth, guide_depth.Get());
-      nx::CapturePresentGuides11(ctx.Get(), guide_source, &block);
-    };
-    if (guided) capture_guides();
     const auto before_calls = total_calls;
+    const auto capture_guides = [&]() -> uint64_t {
+      const auto output = addon::output_framerate::MatchPresentOutput(
+          reinterpret_cast<uintptr_t>(owner), selected.get_current_back_buffer().handle);
+      const auto previous = nx::present_capture_serial;
+      sr.Set(NVSDK_NGX_Parameter_Output, bb.Get());
+      ctx->CopyResource(guide_color.Get(), bb.Get());
+      const auto result = nx::Ngx11Evaluate(0, "late Present SR fixture", ctx.Get(), guide_source, &sr, [&] {
+        ctx->CopyResource(bb.Get(), guide_color.Get());
+        return NVSDK_NGX_Result_Success;
+      });
+      const auto serial = nx::present_capture_serial;
+      const auto source = nx::features.find(guide_source);
+      const auto sequence = source != nx::features.end() ? source->second.sr_sequence : 0;
+      const auto set = std::ranges::find_if(nx::present_guide_sets, [&](const auto& item) {
+        return item.serial == serial && item.source_handle == guide_source;
+      });
+      const bool found = set != std::ranges::end(nx::present_guide_sets);
+      if (NVSDK_NGX_SUCCEED(result) && total_calls == before_calls && serial > previous && sequence
+          && found && output && set->output == output && set->sr_source.resource_generation == output.generation
+          && set->dx11_full_sr_output && set->sr_source.resource == frame.expected
+          && set->sr_source.generation == source->second.source_generation && set->sr_sequence == sequence
+          && set->motion11 && set->depth11 && set->sr_context == renodx::utils::directx::NativeIdentity(ctx.Get())) return serial;
+      std::fprintf(stderr, "guide_capture id=%u result=%08x previous=%llu serial=%llu sequence=%llu calls=%u "
+                           "full=%d output=%d motion=%d depth=%d registered=%llu captured=%llu\n",
+                   id, static_cast<unsigned>(result), previous, serial, sequence, total_calls - before_calls,
+                   found && set->dx11_full_sr_output, found && set->sr_source.resource == frame.expected,
+                   found && set->motion11, found && set->depth11, output.generation,
+                   found ? set->sr_source.resource_generation : 0);
+      return 0;
+    };
+    // Legacy profile values cannot affect guide capture or late color delivery.
+    nx::present_guides = id % 3u;
+    const auto captured = guided ? capture_guides() : 0;
+    if (guided && !captured) {
+      failed = 30;
+      break;
+    }
     const auto before_nr = nx::present_streams.contains(owner) ? nx::present_streams.at(owner).nr_presents : 0;
     if (frontend) {
-      nx::present_guides = guided ? nx::kPresentGuidesRequired : nx::kPresentGuidesNever;
       nx::BeginOrdinaryPresentAttempt(runtime->get_command_queue(), owner);
       nx::dx11_present_color_turns.push_back({.queue = runtime->get_command_queue(), .swapchain = owner});
     } else {
-      nx::present_guides = nx::kPresentGuidesOptional;
       nx::OnPresent(runtime->get_command_queue(), owner, nullptr, nullptr, 0, nullptr);
     }
     auto* immediate = runtime->get_command_queue()->get_immediate_command_list();
@@ -562,9 +734,15 @@ technique LastWitness {
     ctx->ClearRenderTargetView(rtv.Get(), final_color);
     ComPtr<ID3D11DeviceContext1> clear;
     ctx.As(&clear);
-    const D3D11_RECT object{760, 154, 900, 350};
-    const float object_color[]{.54f, .58f, .44f, 1.f / 3.f};
-    clear->ClearView(rtv.Get(), object_color, &object, 1);
+    // R10 quantization, ST.2084 decode and Bt2020ToBt709 (v6_color.hlsli)
+    // give linear RGB in nits of (45.57, 97.07, 25.78) and (104.82,
+    // 210.33, 33.01). HdrRange protects the latter at 203 nits because
+    // it uses the peak working channel, not the luminance or the PQ code.
+    const D3D11_RECT midtone{760, 154, 900, 250}, highlight{760, 250, 900, 350};
+    const float midtone_color[]{.46f, .50f, .40f, 1.f / 3.f};
+    const float highlight_color[]{.54f, .58f, .44f, 1.f / 3.f};
+    clear->ClearView(rtv.Get(), midtone_color, &midtone, 1);
+    clear->ClearView(rtv.Get(), highlight_color, &highlight, 1);
     frame.effect = static_cast<int>(id & 15);
     for (unsigned y = 0; y < 2; ++y)
       for (unsigned x = 0; x < 4; ++x) {
@@ -576,8 +754,9 @@ technique LastWitness {
       }
     frame.f.emplace().Record(ctx.Get(), bb.Get(), 0, kRegion);
     nx::OnHostPresentTail(runtime->get_command_queue(), owner, nullptr, nullptr, 0, nullptr);
+    const auto reserved = nx::late_bridge_presents.empty() ? 0 : nx::late_bridge_presents.back().guide_serial;
     const bool deferred = nx::dx11_present_color_turns.empty() && nx::late_bridge_presents.size() == 1
-        && total_calls == before_calls && (nx::late_bridge_presents.back().guide_serial != 0) == guided;
+        && total_calls == before_calls && reserved == captured;
     if (guided) {
       const reshade::api::resource_view other{reinterpret_cast<uint64_t>(unrelated_target.Get())};
       nx::OnOrdinaryBeginEffects(runtime, immediate, other, other);
@@ -590,7 +769,10 @@ technique LastWitness {
     const bool wrong_runtime_rejected = nx::late_bridge_presents.size() == 1 && total_calls == before_calls;
     const auto gaps_before = nx::present_gaps.load();
     if (configuration_changed) ++nx::configuration_generation;
-    if (guide_changed) capture_guides();
+    if (guide_changed && capture_guides() <= captured) {
+      failed = 30;
+      break;
+    }
     if (manual_effects) {
       runtime->render_effects(immediate, view, view);
       if (!revoked) {
@@ -603,13 +785,16 @@ technique LastWitness {
     runtime->open_overlay(false, reshade::api::input_source::none);
     reshade::update_and_present_effect_runtime(runtime);
     frame.p.emplace().Record(ctx.Get(), bb.Get(), 0, kRegion);
-    const auto actual_nr = nx::present_streams.at(owner).nr_presents - before_nr;
+    const auto stream = nx::present_streams.find(owner);
+    const bool have_stream = stream != nx::present_streams.end();
+    const auto actual_nr = have_stream ? stream->second.nr_presents - before_nr : 0;
     nx::OnFinishPresent(runtime->get_command_queue(), owner);
-    if (!deferred || !wrong_runtime_rejected || !frame.gui || !frame.r || !nx::late_bridge_presents.empty()
+    if (!have_stream || !deferred || !wrong_runtime_rejected || !frame.gui || !frame.r || !nx::late_bridge_presents.empty()
         || frame.manual_fx != (manual_effects ? (revoked ? 1u : 2u) : static_cast<unsigned>(early_effects))
         || frame.runtime_fx != (final_fx && !manual_effects ? 1u : 0u)) {
-      std::fprintf(stderr, "id=%u deferred=%d rejected=%d gui=%d manual=%u runtime=%u trace=%s\n",
-                   id, deferred, wrong_runtime_rejected, frame.gui, frame.manual_fx, frame.runtime_fx, frame.trace.c_str());
+      std::fprintf(stderr, "id=%u deferred=%d rejected=%d gui=%d manual=%u runtime=%u trace=%s captured=%llu reserved=%llu\n",
+                   id, deferred, wrong_runtime_rejected, frame.gui, frame.manual_fx, frame.runtime_fx, frame.trace.c_str(),
+                   captured, reserved);
       failed = 21;
       break;
     }
@@ -619,28 +804,38 @@ technique LastWitness {
       break;
     }
     unsigned changed = 0, preserved = 0, first_reads = 0, last_reads = 0;
+    unsigned protected_highlights = 0, first_highlights = 0, last_highlights = 0;
     for (unsigned i = 0; i < 16; ++i) {
-      const unsigned x = 765 + i * 5, y = 160 + i * 5;
+      const unsigned x = kProbeX + i * 5, y = kProbeY + i * 5;
       const auto a = Pixel(f, x, y), b = Pixel(r, x, y), c = Pixel(p, x, y);
       changed += ((a ^ b) & 0x3FFFFFFFu) != 0;
       preserved += b == c;
       first_reads += Pixel(r, x - 160, y) == b;
       last_reads += Pixel(r, x + 160, y) == b;
+      const unsigned hy = y + kHighlightOffset;
+      const auto bright = Pixel(r, x, hy);
+      protected_highlights += bright == Pixel(f, x, hy) && bright == Pixel(p, x, hy);
+      first_highlights += Pixel(r, x - 160, hy) == bright;
+      last_highlights += Pixel(r, x + 160, hy) == bright;
     }
     const auto overlay_before = Pixel(r, 50, 150), overlay_after = Pixel(p, 50, 150);
     const bool overlay_clean = (overlay_after & 1023u) == 1023u && ((overlay_after >> 10) & 1023u) == 0
                                && overlay_before != overlay_after;
-    bool fresh_rgb = false;
+    bool fresh_rgb = false, guides_verified = false;
     int model_code = -1;
     if (frame.input) {
-      const D3D12_RANGE range{0, 16 * 512};
+      if (!WaitForModelProbe()) {
+        failed = 29;
+        break;
+      }
+      const D3D12_RANGE range{0, kReadbackBytes};
       void* data = nullptr;
       if (SUCCEEDED(frame.input->Map(0, &range, &data))) {
         model_code = 0;
         for (unsigned x = 0; x < 4; ++x) {
           uint16_t low = 0, high = 0;
-          std::memcpy(&low, static_cast<uint8_t*>(data) + x * 512, 2);
-          std::memcpy(&high, static_cast<uint8_t*>(data) + (4 + x) * 512, 2);
+          std::memcpy(&low, static_cast<uint8_t*>(data) + x * kPitch, 2);
+          std::memcpy(&high, static_cast<uint8_t*>(data) + (4 + x) * kPitch, 2);
           const float delta = DirectX::PackedVector::XMConvertHalfToFloat(low) - DirectX::PackedVector::XMConvertHalfToFloat(high);
           if (delta > 1e-5f)
             model_code |= 1 << x;
@@ -649,6 +844,7 @@ technique LastWitness {
             break;
           }
         }
+        if (actual_nr == 1) guides_verified = CheckPassSamples(static_cast<const uint8_t*>(data), guided);
         const D3D12_RANGE no_write{};
         frame.input->Unmap(0, &no_write);
         const int inverted = (final_fx && phase == BETWEEN ? 3 : (phase == LAST ? 15 : 0));
@@ -662,9 +858,11 @@ technique LastWitness {
     if (manual_effects && !revoked) {
       expected += "MF";
     }
-    const bool downstream = !final_fx || phase == LAST || (last_reads == 16 && (phase == BETWEEN || first_reads == 16));
+    const bool downstream = !final_fx || phase == LAST || (last_reads == 16 && last_highlights == 16
+        && (phase == BETWEEN || (first_reads == 16 && first_highlights == 16)));
     const bool success = actual_nr == 1 && frame.trace == expected && downstream
-        && frame.ngxcalls == 2 && fresh_rgb && changed != 0 && preserved == 16
+        && frame.ngxcalls == 2 && fresh_rgb && guides_verified && changed != 0 && preserved == 16
+        && protected_highlights == 16
         && overlay_clean && nx::present_guides_real.load() == before_native + (guided ? 1u : 0u);
     if (revoked) {
       if (frame.trace != expected || actual_nr != 0 || frame.ngxcalls != 0 || changed != 0
@@ -679,14 +877,17 @@ technique LastWitness {
     } else if (qualified != 0 || actual_nr != 0 || frame.ngxcalls >= 2) {
       // Feature creation can span several initial frames. Never drop a
       // completed edit with bad evidence and retry until a later frame passes.
+      if (actual_nr == 1) DiagnoseEdit(ctx.Get(), f, r, p);
       failed = 27;
     }
     std::printf("frame=%u frontend=%d deferred=%d wrong_runtime_rejected=%d revoked=%d manual_fx=%u runtime_fx=%u "
                 "trace=%s expected=%s first_reads=%u last_reads=%u "
-                "calls=%u nr=%llu fresh_rgb=%d changed=%u propagated=%u overlay_unmodified=%d result=%d\n",
+                "calls=%u nr=%llu fresh_rgb=%d changed=%u propagated=%u overlay_unmodified=%d "
+                "guides_verified=%d protected_highlights=%u first_highlights=%u last_highlights=%u result=%d\n",
                 id, frontend, deferred, wrong_runtime_rejected, revoked, frame.manual_fx, frame.runtime_fx,
                 frame.trace.c_str(), expected.c_str(), first_reads, last_reads,
-                frame.ngxcalls, (unsigned long long)actual_nr, fresh_rgb, changed, preserved, overlay_clean, success);
+                frame.ngxcalls, (unsigned long long)actual_nr, fresh_rgb, changed, preserved, overlay_clean,
+                guides_verified, protected_highlights, first_highlights, last_highlights, success);
     if (failed != 0) break;
     if (FAILED(chain->Present(0, 0))) {
       failed = 24;
@@ -702,10 +903,16 @@ technique LastWitness {
   reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(nx::OnOrdinaryBeginEffects);
   reshade::unregister_event<reshade::addon_event::reshade_finish_effects>(ObserveFinishedEffects);
   nx::OnDestroyEffectRuntime(runtime);
+  if (guided) {
+    addon::RuntimeLock lock(nx::runtime_mutex);
+    nx::ForgetSourceHandleLocked(guide_source);
+  }
   if (nx::DrainBridgeQueue() && official_initialized) {
     // Context teardown is app-owned; retain production resources until its
     // actual queue is idle, then release both model passes before Shutdown.
-    const auto found = nx::features.find(nx::present_streams.at(owner).Handle());
+    // A failed first capture can exit before the first Present creates a stream.
+    const auto stream = nx::present_streams.find(owner);
+    const auto found = stream == nx::present_streams.end() ? nx::features.end() : nx::features.find(stream->second.Handle());
     if (found != nx::features.end())
       for (auto& slot : found->second.slots) {
         if (slot.handle) {

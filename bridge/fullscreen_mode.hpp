@@ -11,7 +11,8 @@
 
 namespace renodx::addons::dlss5::bridge {
 
-inline std::atomic_uint32_t fullscreen_mode{0};
+inline constexpr uint32_t FULLSCREEN_AUTO = 2;  // 0 follows the game; 1 forces even ordinary windows.
+inline std::atomic_uint32_t fullscreen_mode{FULLSCREEN_AUTO};
 inline constexpr char FULLSCREEN_KEY[] = "NRFullscreenMode";
 
 // The original process owns both the preference and the HWND. The two
@@ -24,7 +25,7 @@ struct FullscreenControl {
   void Receive(Apply apply) noexcept {
     if (request == -1) return;
     const auto mode = static_cast<uint32_t>(InterlockedExchange(&request, -1));
-    if (mode <= 1 && apply(mode)) InterlockedExchange(&preference, static_cast<LONG>(mode));
+    if (mode <= FULLSCREEN_AUTO && apply(mode)) InterlockedExchange(&preference, static_cast<LONG>(mode));
   }
 };
 static_assert(sizeof(FullscreenControl) == 8);
@@ -47,11 +48,11 @@ class FullscreenBinding {
   }
 
   static BOOL Exchange(uint32_t request, uint32_t* value) noexcept {
-    if (!value || (request != UINT32_MAX && request > 1)) return FALSE;
+    if (!value || (request != UINT32_MAX && request > FULLSCREEN_AUTO)) return FALSE;
     std::shared_lock lock(mutex_);
     if (!control_) return FALSE;
     const auto current = static_cast<uint32_t>(control_->preference);
-    if (current > 1) return FALSE;
+    if (current > FULLSCREEN_AUTO) return FALSE;
     *value = current;
     if (request != UINT32_MAX) InterlockedExchange(&control_->request, static_cast<LONG>(request));
     return TRUE;
@@ -67,7 +68,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI NexusSourceFullscreenV1(uint32_t re
 inline bool SourceFullscreen(uint32_t& value, uint32_t request = UINT32_MAX) noexcept {
   using Control = BOOL(WINAPI*)(uint32_t, uint32_t*);
   static const auto control = std::bit_cast<Control>(GetProcAddress(GetModuleHandleW(nullptr), "NexusSourceFullscreenV1"));
-  return control && control(request, &value) && value <= 1;
+  // V1 returns the source's current preference, not an acknowledgement of the
+  // queued request. An older receiver rejects 2 or leaves its old value intact.
+  return control && control(request, &value) && value <= FULLSCREEN_AUTO;
 }
 
 }  // namespace renodx::addons::dlss5::bridge

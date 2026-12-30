@@ -471,27 +471,62 @@ class CaptureTests(unittest.TestCase):
             output = dict(pid=20, created=124)
             client.return_value.status.return_value = dict(ok=True, state=dict(available=True, evaluated=3,
                 output_framerate=dict(observed_multiplier=2.91), nvidia_vfg=dict(generated_presents_accepted=120)))
+            carrier = dict(size_confirmed=True, accepted_ns=5170000, window=44, generation=3, display_epoch=2, sequence=91)
             client.return_value.sr_output_marker.side_effect = [
-                dict(ok=True, video_sr=dict(accepted=4), present_sr=dict(accepted=7),
-                     sr=dict(successes=5), driver=dict(available=True)),
+                dict(ok=True, video_sr=dict(accepted=4), present_sr=dict(accepted=7, carrier=carrier),
+                     sr=dict(successes=5), driver=dict(available=True), settings=dict(NRDLSSSRGlobalRatio=6667)),
                 dict(ok=True, hdr=dict(accepted=12))]
+            scene = dict(requested=dict(NRUnifiedDLSSSR=0), outputs=[
+                dict(generation=3, sequence=91, consumers=dict(
+                    nr=dict(count=24, sequence=91, recent=True, motion="nvof", depth="game"),
+                    fg=dict(count=4, sequence=10, recent=False, motion="amd", depth="plane")))])
+            client.return_value.scene_feed.return_value = dict(ok=True, scene_feed=scene)
             result = capture.status(output, "required")
+            client.assert_called_once_with(20, 124, timeout=1)
+            self.assertEqual(result["scene_feed"], scene)
+            self.assertTrue(result["observations"]["scene_feed"]["ok"])
             self.assertTrue(result["available"])
             self.assertEqual((result["video_sr"]["accepted"], result["sr"]["successes"],
                               result["hdr"]["accepted"], result["driver"]["available"]), (4, 5, 12, True))
             self.assertEqual(result["present_sr"]["accepted"], 7)
+            self.assertEqual(result["sr_settings"]["NRDLSSSRGlobalRatio"], 6667)
+            self.assertEqual(result["present_sr"]["carrier"], carrier)
             self.assertEqual(result["fg"]["output_framerate"]["observed_multiplier"], 2.91)
             self.assertEqual([(name, args) for name, args, _ in client.return_value.method_calls], [
-                ("status", ()), ("sr_output_marker", ("status",)), ("sr_output_marker", ("hdr_status",))])
+                ("status", ()), ("sr_output_marker", ("status",)), ("sr_output_marker", ("hdr_status",)),
+                ("scene_feed", ("read",))])
             client.return_value.sr_output_marker.side_effect = [dict(ok=True, video_sr={"accepted": 3}), dict(ok=True)]
+            client.return_value.scene_feed.return_value = dict(ok=False, code="unknown_operation")
             legacy = capture.status(output, "required")
             self.assertEqual(legacy["video_sr"]["accepted"], 3)
             self.assertIsNone(legacy["present_sr"])
+            self.assertNotIn("sr_settings", legacy)
+            self.assertNotIn("scene_feed", legacy)
+            self.assertEqual(legacy["observations"]["scene_feed"]["code"], "unknown_operation")
             client.return_value.status.side_effect = TimeoutError()
             self.assertFalse(capture.status(output, "optional")["available"])
             with self.assertRaises(TimeoutError):
                 capture.status(output, "required")
             client.return_value.status.side_effect = capture.ProtocolError()
+            with self.assertRaises(capture.ProtocolError):
+                capture.status(output, "optional")
+
+    def test_scene_feed_is_optional_and_preserves_process_checks(self):
+        output = dict(pid=20, created=124)
+        with patch.object(capture, "Client") as client:
+            self.assertIsNone(capture.status(output, "off"))
+            client.assert_not_called()
+            api = client.return_value
+            api.status.return_value = dict(ok=True, state=dict(available=True))
+            api.sr_output_marker.return_value = dict(ok=True)
+            api.scene_feed.side_effect = [TimeoutError("late"), dict(ok=True), capture.ProtocolError()]
+            for reason in ("late", "missing_scene_feed"):
+                result = capture.status(output, "required")
+                self.assertTrue(result["available"])
+                self.assertNotIn("scene_feed", result)
+                observation = result["observations"]["scene_feed"]
+                self.assertFalse(observation["ok"])
+                self.assertEqual(observation["reason"], reason)
             with self.assertRaises(capture.ProtocolError):
                 capture.status(output, "optional")
 
@@ -722,6 +757,35 @@ class CaptureTests(unittest.TestCase):
             self.assertIs(result, settings if type(actual) is int and actual == 2 else None)
             self.assertIs(event["readback"]["observed"], actual)
 
+    def test_hot_fullscreen_uses_the_source_mode_status(self):
+        follow, automatic = capture.hot_schedule(["0:NRFullscreenMode=0", "5:NRFullscreenMode=2"], 10)
+        self.assertIs(type(follow["value"]), int)
+        self.assertEqual((follow["value"], automatic["value"]), (0, 2))
+        schedule = Mock()
+        state = dict(available=True, settings={"NRFullscreenMode": 2})
+        schedule.client.status.return_value = dict(ok=True, status="observed", state=state)
+        self.assertIs(capture.HotSchedule.observe(schedule, automatic, 2), state["settings"])
+        self.assertEqual(automatic["readback"], dict(method="status", value=2))
+        state["settings"]["NRFullscreenMode"] = 0
+        with self.assertRaisesRegex(RuntimeError, "readback mismatch"):
+            capture.HotSchedule.observe(schedule, automatic, 3)
+        with self.assertRaises(ValueError):
+            capture.hot_schedule(["1:NRFullscreenMode=3"], 4)
+
+    def test_scene_toggle_uses_the_scene_query_after_the_set_receipt(self):
+        event, = capture.hot_schedule(["0:NRSceneFeed=0"], 4)
+        schedule = Mock()
+        state = dict(available=True, settings={})
+        schedule.client.status.return_value = dict(ok=True, status="observed", state=state)
+        requested = dict(NRSceneFeed=False)
+        schedule.client.scene_feed.return_value = dict(ok=True, status="complete", scene_feed=dict(requested=requested))
+        self.assertIs(capture.HotSchedule.observe(schedule, event, 2), state["settings"])
+        schedule.client.scene_feed.assert_called_once_with("read", deadline=2)
+        self.assertIs(event["readback"]["value"], False)
+        requested["NRSceneFeed"] = True
+        with self.assertRaisesRegex(RuntimeError, "readback mismatch"):
+            capture.HotSchedule.observe(schedule, event, 3)
+
     def test_hot_schedule_uses_exact_names_times_and_json_types(self):
         plan = capture.hot_schedule(["0.125:NeuralUplift=1", "1:NeuralUplift=0",
                                      "2:NRUnifiedDLSSSR=1", "3:NRIndependentFG=1", "3.5:NRDLSSMFGModel=0"], 4)
@@ -731,6 +795,11 @@ class CaptureTests(unittest.TestCase):
         self.assertIs(plan[2]["value"], True)
         self.assertIs(type(plan[3]["value"]), int)
         self.assertIs(type(plan[4]["value"]), int)
+        off, on = capture.hot_schedule(["1:NRSceneFeed=0", "2:NRSceneFeed=1"], 3)
+        self.assertIs(off["value"], False)
+        self.assertIs(on["value"], True)
+        with self.assertRaises(ValueError):
+            capture.hot_schedule(["1:NRSceneFeed=2"], 3)
         hud = "NRIndependentFGFrayxelHudProtection"
         edits = capture.hot_schedule([f"1:{hud}=0", f"2:{hud}=1"], 4)
         self.assertEqual([entry["value"] for entry in edits], [0, 1])
@@ -981,6 +1050,10 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual([s["identity"]["display_epoch"] for s in split["segments"]], [4, 7])
         self.assertEqual([s["counts"]["linked"] for s in split["segments"]], [1, 0])
         self.assertEqual(split["counts"]["linked"], 1)
+        first, second = (s["streamline_receipts"] for s in split["segments"])
+        self.assertEqual((first["available"], first["confirmed"], first["guide_samples"]), (True, 1, 0))
+        self.assertIsNone(first["states"][0]["Tagged"])
+        self.assertFalse(second["available"])
         self.assertNotIn("periods", split)
         self.assertEqual((result["counts"]["linked"], result["hardware_dxgi"]), (1, 3))
         self.assertEqual(result["samples"][0]["input_to_base"], 43)
@@ -999,6 +1072,128 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual((result["receipt_mismatches"], result["samples"]), (1, []))
         with self.assertRaisesRegex(ValueError, "loss"):
             capture.decode(xml_trace(lost=2)[0], receipt, 123)
+
+    def test_streamline_receipts_distinguish_tags_and_phases_from_confirmation(self):
+        def host(tick, token, **changes):
+            props = dict(Epoch=2, Sequence=token + 9, Token=token, NativeDLSSG=True, Tagged=True,
+                         ColorOnly=False, Confirmed=True, Result=0, Reported=2, RecordedMask=1,
+                         GuideJitterX4096=-1024, GuideJitterY4096=0, GuideMotionJittered=True,
+                         GuideClipToPrevious=True, GuideClip8Q=-23)
+            props.update(changes)
+            return dict(name="StandaloneXeFGStreamline", pid=123, tid=6, qpc=tick, properties=props)
+
+        zeros = dict.fromkeys(capture.SL_GUIDES, 0)
+        xml, packets = xml_trace(host_fields=dict(NativeDLSSG=False, Tagged=True, ColorOnly=False,
+            Confirmed=False, Reset=True, Disabled=1, DisabledBy="SourceReset", RecordedMask=0,
+            GuideJitterX4096=0, GuideJitterY4096="bad", GuideMotionJittered=False,
+            GuideClipToPrevious=False, GuideClip8Q=999), extra=[
+                host(2, 42), host(3, 43), host(18, 44), host(19, 45, ColorOnly=True, **zeros),
+                host(20, 46, Tagged=False, Confirmed=False, Result=-1, Rejected=1, RejectedBy="PhaseIdentity", **zeros),
+                host(60, 47)])
+        events, pcl = capture.decode(xml, dict(qpc_frequency=1000, session="test"), 123)
+        rows = [dict(sequence=149, source_qpc=1, submitted_qpc=3, display_epoch=4),
+                dict(sequence=150, source_qpc=3, input_ping=811, display_epoch=4),
+                dict(sequence=151, presented_qpc=60)]
+        result = capture.analyze_reflex(dict(CARRIER, processor_pid=123, frequency=1000), rows, packets, events, pcl)
+        self.assertEqual(sum(g["samples"] for g in result["policy"]["streamline"]), 4)
+        self.assertEqual(len(result["groups"][0]["screens"]), 3)
+        summary = result["streamline_receipts"]
+        self.assertEqual((summary["events"], summary["confirmed"], summary["guide_samples"]), (5, 3, 3))
+        xefg, native, color, rejected = summary["states"]
+        self.assertEqual(xefg["unconfirmed"], [dict(Epoch=2, Sequence=50, Token=41)])
+        self.assertEqual((xefg["Reset"], xefg["DisabledBy"], xefg["RecordedMask"]), (1, "SourceReset", 0))
+        self.assertEqual(xefg["guides"], [dict(GuideJitterX4096=0, GuideJitterY4096=None,
+            GuideMotionJittered=0, GuideClipToPrevious=0, GuideClip8Q=None, samples=1)])
+        self.assertEqual((native["NativeDLSSG"], native["Tagged"], native["samples"]), (1, 1, 2))
+        self.assertEqual(native["guides"], [dict(GuideJitterX4096=-1024, GuideJitterY4096=0,
+            GuideMotionJittered=1, GuideClipToPrevious=1, GuideClip8Q=-23, samples=2)])
+        self.assertNotIn("unconfirmed", native)
+        self.assertNotIn("guides", color)
+        self.assertNotIn("guides", rejected)
+        self.assertEqual((rejected["RejectedBy"], rejected["unconfirmed"][0]["Token"]), ("PhaseIdentity", 46))
+
+    def test_staged_layers_follow_the_actual_color_edit_and_epoch(self):
+        def layer(qpc, task, pid=123, epoch=2, **fields):
+            return dict(name=task, pid=pid, tid=8, qpc=qpc, properties=dict(Epoch=epoch, Sequence=42, **fields))
+
+        tag = dict(BaseFormat=24, HudlessFormat=24, InputHudless="0x50", TaggedHudless=85,
+                   OutputColorSpace=12, ColorVersion=7)
+        xml, packets = xml_trace(extra=[
+            layer(3, "SceneLayerStagedProbe", Handoff=64, Reason="apart"),
+            layer(4, "StandaloneXeFGGuideSource", SceneHudless=64, SrEditedHudless=80, ColorVersion=7),
+            layer(5, "StandaloneXeFGGuideAccepted", **tag),
+            layer(6, "StandaloneXeFGGuideAccepted", **dict(tag, ColorVersion=8)),
+            layer(7, "StandaloneFsrGenerate", SourceHudless=64, Hudless=86, SdkResult=0),
+            layer(8, "StandaloneFsrGenerate", epoch=3, SourceHudless=64, Hudless=86, SdkResult=1),
+            layer(9, "StandaloneXeFGGuideAccepted", pid=456, **tag),
+            layer(60, "StandaloneXeFGGuideAccepted", **tag)])
+        events, pcl = capture.decode(xml, dict(qpc_frequency=1000, session="test"), 123, source_pid=456)
+        rows = [dict(sequence=149, source_qpc=1, submitted_qpc=3, display_epoch=4),
+                dict(sequence=150, source_qpc=3, input_ping=811, display_epoch=4),
+                dict(sequence=151, presented_qpc=60, display_epoch=4)]
+        result = capture.analyze_reflex(dict(CARRIER, processor_pid=123, frequency=1000), rows, packets, events, pcl)
+        layers = result["scene_layers"]
+        self.assertEqual((layers["handoffs"], layers["reasons"]), (1, {"apart": 1}))
+        self.assertCountEqual([(r["backend"], r["linked"], r["sdk_success"], r["events"])
+                               for r in layers["deliveries"]],
+                              [("xefg", True, True, 1), ("xefg", False, True, 1),
+                               ("fsr", True, True, 1), ("fsr", False, False, 1)])
+        groups = {(r["backend"], r["linked"]): r["frames"][0] for r in layers["deliveries"]}
+        self.assertEqual(groups["xefg", True]["guide"],
+                         dict(nr_edited=None, layer_color_changed=None, scene_hudless=True,
+                              scene_edited_hudless=None, sr_hudless=None, sr_edited_hudless=True))
+        self.assertIsNone(groups["xefg", False]["guide"])
+        self.assertIsNone(groups["fsr", True]["guide"])
+        self.assertEqual(groups["fsr", False]["epoch"], 3)
+
+    def test_scene_layer_ranges_separate_missing_and_empty_guides(self):
+        records = []
+        for seq in (10, 11, 11, 13):
+            identity = dict(Epoch="2", Sequence=str(seq), ColorVersion=str(seq + 7))
+            records.append(("StandaloneXeFGGuideSource", dict(identity, NrEdited="TRUE", LayerColorChanged="0",
+                            SceneHudless="0x10", SceneEditedHudless="16", SrHudless="0", SrEditedHudless="bad")))
+            records.append(("StandaloneXeFGGuideAccepted", dict(identity, InputHudless="0", TaggedHudless="0")))
+        records.extend([("StandaloneXeFGGuideAccepted", dict(identity, Epoch="3", TaggedHudless="0")),
+                        ("StandaloneXeFGGuideAccepted", dict(identity, Sequence="bad", TaggedHudless="0"))])
+        row, = capture.scene_layers(records)["deliveries"]
+        self.assertEqual(row["events"], 6)
+        self.assertEqual(row["frames"], [
+            dict(epoch=2, input_hudless=False, events=4, unique_frames=3, sequence_ranges=[[10, 11], [13, 13]],
+                 guide=dict(nr_edited=True, layer_color_changed=False, scene_hudless=True, scene_edited_hudless=True,
+                            sr_hudless=False, sr_edited_hudless=None)),
+            dict(epoch=3, input_hudless=None, events=1, unique_frames=1, sequence_ranges=[[13, 13]], guide=None)])
+
+    def test_scene_consumers_keep_inputs_separate(self):
+        def event(qpc, sequence, pid=123, **changes):
+            fields = dict(Output="0x18", OutputDevice=7, OutputView=0, OutputGeneration=3,
+                          Epoch=2, Sequence=sequence, Consumer="nr", Motion="nvof", Depth="game")
+            fields.update(changes)
+            return dict(name="SceneConsumer", pid=pid, tid=8, qpc=qpc, properties=fields)
+
+        xml, packets = xml_trace(extra=[
+            event(2, 41), event(3, 42), event(4, 42), event(5, 43), event(6, 44, Depth="plane"), event(7, 45),
+            event(8, 45, Depth="plane"), event(9, 45, Consumer="fg", Motion="amd"), event(10, 42, Epoch=3),
+            event(11, 42, OutputView=1), event(12, 42, OutputGeneration=4),
+            event(13, 42, pid=456), event(14, 42, pid=999), event(15, "bad"), event(60, 46)])
+        events, pcl = capture.decode(xml, dict(qpc_frequency=1000, session="test"), 123, source_pid=456)
+        rows = [dict(sequence=149, source_qpc=1, submitted_qpc=3, display_epoch=4),
+                dict(sequence=150, source_qpc=3, input_ping=811, display_epoch=4),
+                dict(sequence=151, presented_qpc=60, display_epoch=4)]
+        result = capture.analyze_reflex(dict(CARRIER, processor_pid=123, frequency=1000), rows, packets, events, pcl)
+        scene = result["scene_consumers"]
+        self.assertTrue(scene["available"])
+        self.assertEqual(scene["rejected"], 1)
+        self.assertEqual(len(scene["groups"]), 5)
+        group = next(g for g in scene["groups"] if g["consumer"] == "nr" and g["epoch"] == 2
+                     and g["view"] == 0 and g["generation"] == 3)
+        self.assertEqual((group["output"], group["device"], group["events"], group["unique_frames"]), (24, 7, 6, 4))
+        game, plane = group["sources"]
+        self.assertEqual(game, dict(motion="nvof", depth="game", events=4, unique_frames=3,
+                                    sequence_ranges=[[42, 43], [45, 45]]))
+        self.assertEqual(plane, dict(motion="nvof", depth="plane", events=2, unique_frames=2,
+                                     sequence_ranges=[[44, 45]]))
+        fg = next(g for g in scene["groups"] if g["consumer"] == "fg")
+        self.assertEqual(fg["sources"][0]["motion"], "amd")
 
     def test_exact_qpc_needs_independent_carrier_roles_when_npm1_has_no_token(self):
         xml, packets = xml_trace()
@@ -1041,8 +1236,8 @@ class CaptureTests(unittest.TestCase):
         common = dict(pid=123, tid=8)
         key = dict(Producer="0x123", Epoch=2, Sequence=50, FrameId=6, Quality=2, RequestedPhases=2, ValidMask=3)
         source = dict(common, name="FrayxelSourceBatch", qpc=10, properties=dict(
-            key, SdkVersion=82, SdkCaps=4096, SdkResult=0, Reset=False, ExpectedPrevious=5, PreviousId=5,
-            CurrentId=6, HudSupported=True, HudRequested=False, HudApplied=0))
+            key, SdkVersion=0x00080004, SdkCaps=capture.frayxel_trace.HUD_CAP, SdkResult=0, Reset=False,
+            ExpectedPrevious=5, PreviousId=5, CurrentId=6, HudSupported=True, HudRequested=False, HudApplied=0))
         gpu = dict(common, name="FrayxelGpuBatch", qpc=80, properties=dict(
             key, RecordQpc=8, GpuBegin=1024, GpuEnd=2048, Frequency=10000, Accepted=1))
         setter = dict(common, name="FrayxelHudApply", qpc=6, properties=dict(
@@ -1077,6 +1272,7 @@ class CaptureTests(unittest.TestCase):
 
         accepted = check()
         self.assertFalse(accepted["frayxel"]["available"])
+        self.assertFalse(accepted["scene_consumers"]["available"])
         self.assertEqual(accepted["dxgi_join"], dict(exact_qpc=0, phase_cross_session=3, unmatched=0,
                                                      etl_minus_npm1_ticks=[1, 1]))
         self.assertEqual(accepted["policy"]["dxgi"], [dict(SyncInterval=None, Flags=512, samples=3)])

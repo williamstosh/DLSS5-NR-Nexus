@@ -35,6 +35,20 @@ param(
     [ValidateRange(1,2)][int]$SourceDepthDX10,
     [ValidateRange(1,2)][int]$SourceDepthDX11,
     [switch]$DepthScene,
+    [switch]$SceneFields,
+    [ValidateRange(1,1000000)][int]$SceneCutAt,
+    [switch]$EmbeddedFsr2,
+    # -Api dx12 -EmbeddedFsr2 -SceneHud adds one offscreen status bar. Omit
+    # -SceneHud on the same fixture for the original copy-only control.
+    # Source pixels are in fsr2_hud_sample. For DEV -Reflex captures, inspect
+    # capture/reflex.json scene_layers for actual handoffs and linked SDK use.
+    [switch]$SceneHud,
+    [ValidateSet('Unknown','Forward','Reversed')][string]$Fsr2DepthDirection,
+    [ValidateSet('ReadOnly','Disjoint','Overlap')][string]$Fsr2ReceiptProbe,
+    [switch]$SceneMotionSnorm,
+    [switch]$DepthCamera,
+    [switch]$MappedDepthCamera,
+    [ValidateRange(0,1)][int]$CameraPhase = -1,
     [ValidateSet(1,2,4,8)][int]$DepthSamples,
     [switch]$DepthReversed,
     [switch]$DepthClearBeforePresent,
@@ -74,6 +88,7 @@ param(
     [ValidateRange(0,1000000)][int]$SwitchAt = 0,
     [ValidateRange(0,1000000)][int]$AbruptAt = 0,
     [hashtable]$Settings = @{},
+    [ValidatePattern('\A[\x20-\x7E]{1,95}\z')][string]$LearnedMotion,
     [ValidateSet('dx8','dx8.1','ddraw','dx7','glide2','glide3')][string]$LegacyApi,
     [ValidateSet('d3d8to9','dgVoodoo','DXVK')][string]$Adapter,
     [string]$AdapterDirectory,
@@ -100,7 +115,7 @@ if ($IdleProbe -and ($sourceApi -ne 'dx11' -or !$ModeProbe -or !$DevControl -or 
         $legacy -or $MetadataChangeAt -or $MetadataClearAt -or $Seconds -lt 10 -or $Seconds -gt 120)) {
     throw 'IdleProbe requires a stable DX11 ModeProbe window with DEV diagnostics, 10-120 seconds and no other capture.'
 }
-$displayPlan = Get-PipelineDisplayPlan -BridgeSource -FixtureApi $sourceApi -ResetWidth $ExclusiveWidth -ResetHeight $ExclusiveHeight -Cds $WglCdsProbe
+$displayPlan = Get-PipelineDisplayPlan -BridgeSource -FixtureApi $sourceApi -ResetWidth $ExclusiveWidth -ResetHeight $ExclusiveHeight -Cds $WglCdsProbe -ReceiptProbe $Fsr2ReceiptProbe
 if ($Seconds -gt 120 -and ($Exclusive -or $ExclusiveAt -or $WglCdsProbe -or $VkFse -eq 'application')) {
     throw 'Long memory trials cannot request exclusive mode or a desktop mode change.'
 }
@@ -110,6 +125,13 @@ if ($legacy) {
     if ([IO.Path]::GetDirectoryName($path) -ine (Join-Path $root 'tmp/cross-api/pipeline')) {
         throw 'Use a new direct child of tmp/cross-api/pipeline for the foreground identity check.'
     }
+}
+if ($CameraPhase -ge 0 -and (!$DevControl -or !$Reflex -or !$DepthScene -or !$DepthCamera -or
+        $sourceApi -ne 'dx11' -or $Architecture -ne 'x86' -or
+        $Width -ne 960 -or $Height -ne 540 -or $Fps -ne 60 -or $CaptureSeconds -ne 12 -or
+        $VisibleProbe -or $HotSettings.Count -or $DepthGapAt -or $ResizeAt -or $ClientResizeAt -or
+        $StageOnly -or $ObserveRebind -or $legacy -or $SceneFields)) {
+    throw 'CameraPhase requires a fixed 960x540 60 Hz x86 DX11 DEV depth camera and a 12 s Reflex capture.'
 }
 if ($StageOnly -and !$Fixture) { throw 'StageOnly requires an existing Fixture.' }
 if (($VisibleProbe -or $CaptureSeconds) -and !$DevControl) { throw 'The observers require DEV frame diagnostics.' }
@@ -140,7 +162,13 @@ $arch32 = $Architecture -ne 'x64'
 $bits = if ($arch32) { 32 } else { 64 }
 $build = Join-Path $root $(if ($DevControl) { 'build/dev-control/Release' } else { 'build/Release' })
 if (-not $Fixture) {
-    $Fixture = & (Join-Path $PSScriptRoot 'source_build.ps1') -Architecture $(if ($arch32) {'x86'} else {'x64'}) -LargeAddressAware:($Architecture -eq 'x86-laa')
+    $buildSource = @{
+        Architecture = $(if ($arch32) {'x86'} else {'x64'})
+        LargeAddressAware = $Architecture -eq 'x86-laa'
+        VulkanSceneFields = $SceneFields -and $sourceApi -eq 'vk'
+        VulkanDepthCamera = $DepthCamera -and $sourceApi -eq 'vk'
+    }
+    $Fixture = & (Join-Path $PSScriptRoot 'source_build.ps1') @buildSource
 }
 $fixturePath = (Resolve-Path -LiteralPath $Fixture).Path
 $pe = [IO.File]::ReadAllBytes($fixturePath)
@@ -237,6 +265,10 @@ $directory = Initialize-TestOutput $OutputDirectory
 $outcome = 'Failed'
 try {
     if ($CaptureSeconds) { $global:NexusTestOutputs[$directory].retainedPaths += 'capture/presentmon.npm1' }
+    if ($CameraPhase -ge 0) {
+        $raw = 'capture/carrier_phases/planes.raw'
+        Register-TestDisposable -Directory $directory -Path (Join-Path $directory $raw) -Kind 'camera-phase-planes'
+    }
     $carrier = Join-Path $directory 'NR-Nexus-Carrier'
     $executable = Join-Path $directory 'source_app.exe'
     $backend = Join-Path $carrier 'nexus-carrier.exe'
@@ -278,12 +310,7 @@ try {
             $hostHashes['NR-Nexus-Carrier/nexus-carrier.exe'] = $wsi.files['nexus-carrier.exe']
         }
     }
-    foreach ($item in Get-ChildItem -LiteralPath (Join-Path $build 'NR-Nexus') -File -Recurse) {
-        if ($item.Extension -notin '.dll','.exe','.dxil','.fatbin','.onnx','.bin','.dat','.json') { continue }
-        $relative = [IO.Path]::GetRelativePath($build, $item.FullName).Replace('\','/')
-        $paths["NR-Nexus-Carrier/$relative"] = $item.FullName
-    }
-    Add-BridgeRuntimeInputs $paths
+    Add-BridgeRuntimeInputs $paths -Build $build
     $nr = 'NR-Nexus-Carrier/NR-Nexus/nvngx_dlssnr.dll'
     if (!$paths.Contains($nr) -and $env:NR_NEXUS_NGX_RUNTIME_DIR) {
         $paths[$nr] = Join-Path $env:NR_NEXUS_NGX_RUNTIME_DIR 'nvngx_dlssnr.dll'
@@ -319,9 +346,15 @@ try {
     $base + @('[RenoDX.DLSS5.Update]','AutoCheck=0','[RenoDX.DLSS5]') +
         @($config.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) |
         Set-Content -LiteralPath (Join-Path $carrier 'ReShade.ini') -Encoding ascii
+    if ($LearnedMotion) {
+        @('[SceneFeed]', "LearnedMotion=$LearnedMotion") |
+            Add-Content -LiteralPath (Join-Path $carrier 'ReShade.ini') -Encoding ascii
+    }
     $arguments = @('--api',$sourceApi,'--width',$Width,'--height',$Height,'--seconds',$Seconds,'--fps',$Fps,'--csv','source.csv')
     if ($legacy) { $arguments += $legacy.arguments }
     $arguments += $displayPlan.arguments
+    if ($EmbeddedFsr2) { $arguments += '--embedded-fsr2' }
+    if ($CameraPhase -ge 0) { $arguments += @('--camera-phase',$CameraPhase) }
     if ($IdleProbe) { $arguments += '--idle-probe' }
     if ($NoVulkanSemaphore) { $arguments += '--no-vk-semaphore' }
     if ($Vendor) { $arguments += @('--vendor', $Vendor) }
@@ -343,6 +376,7 @@ try {
         fullscreen_mode=$FullscreenMode; hosts=$hosts; warmup_frames=$WarmupFrames; capture_seconds=$CaptureSeconds;
         source_ini_sha256=(Get-FileHash -LiteralPath (Join-Path $directory 'ReShade.ini')).Hash;
         carrier_ini_sha256=(Get-FileHash -LiteralPath (Join-Path $carrier 'ReShade.ini')).Hash }
+    if ($LearnedMotion) { $request.learned_motion = $LearnedMotion }
     if ($legacy) { $request.legacy = $legacy.receipt }
     if ($wsi) { $request.vulkan_wsi = $wsi }
     if ($NoVulkanWSI) { $request.no_vulkan_wsi = $true }
@@ -362,6 +396,12 @@ try {
     if ($SourceDepthDX10) { $request.source_depth_dx10 = $SourceDepthDX10 }
     if ($DevDepthDX10) { $request.dev_depth_dx10 = 'cpu' }
     if ($SourceDepthDX11) { $request.source_depth_dx11 = $SourceDepthDX11 }
+    if ($EmbeddedFsr2) { $request.embedded_fsr2 = $true }
+    if ($SceneHud) { $request.scene_hud = $true }
+    if ($Fsr2ReceiptProbe) { $request.fsr2_receipt_probe = $Fsr2ReceiptProbe.ToLowerInvariant() }
+    if ($SceneFields) { $request.scene_fields = Get-PipelineSceneName $sourceApi }
+    if ($SceneFields -and $sourceApi -in 'dx10','dx10.1') { $request.scene_motion_format = 'R32G32_FLOAT' }
+    if ($SceneMotionSnorm) { $request.scene_motion_format = 'R16G16B16A16_SNORM' }
     if ($DevDepthDX11 -or $DevDepthDX11Gpu) { $request.dev_depth_dx11 = $(if ($DevDepthDX11Gpu) { 'gpu' } else { 'cpu' }) }
     if ($hotArgs.Count) { $request.hot_settings = $HotSettings }
     if ($ObserveRebind) { $request.observe_rebind = $true }
@@ -396,6 +436,7 @@ try {
                 '--source-created',$created,'--carrier',$backend,'--output',(Join-Path $directory 'capture'),
                 '--seconds',$CaptureSeconds,'--warmup-frames',$WarmupFrames,'--timeout',25,'--dev','required')
             if ($Reflex) { $captureArgs += '--reflex' }
+            if ($CameraPhase -ge 0) { $captureArgs += '--phase-sample' }
             if ($hotArgs.Count) { $captureArgs += $hotArgs }
             if ($ObserveRebind) { $captureArgs += '--observe-rebind' }
             & $python @captureArgs *> (Join-Path $directory 'collector.log')
@@ -424,10 +465,19 @@ try {
         Assert-PipelineAutoResize $events ([IO.File]::ReadLines((Join-Path $directory 'source.csv'))) $AbruptAt `
             $ResizeAt $ResizeRestoreAt $UseStartupResizeStyle.IsPresent
     }
+    if ($EmbeddedFsr2) {
+        Assert-PipelineFsr2Probes $events $SceneCutAt $Fsr2DepthDirection $Fsr2ReceiptProbe -SceneHud:$SceneHud
+        $last = $events[-1]
+        if (!$started.embedded_fsr2 -or $last.event -ne 'finished' -or !$last.fsr2_frames -or
+            $last.fsr2_frames -ne $last.frames -or $last.fsr2_original -ne $last.frames -or $last.fsr2_changed) {
+            throw 'The passive Bridge did not preserve the source fixture complete FSR2 output.'
+        }
+    }
+    if ($SceneFields) { Assert-PipelineSceneFields $events $sourceApi $SceneMotionSnorm.IsPresent $SceneCutAt }
     if ($DepthScene) {
         Assert-PipelineDepthScene $events $DepthGapAt $DepthGapFrames $ResizeAt $DepthGapAction `
             $DepthClearBeforePresent.IsPresent $DepthViewportMax $DepthComplementary.IsPresent `
-            $sourceApi $DepthSamples $DepthReversed.IsPresent $ResizeRestoreAt
+            $sourceApi $DepthSamples $DepthReversed.IsPresent $ResizeRestoreAt $DepthCamera.IsPresent $MappedDepthCamera.IsPresent
     }
     $sourceLog = Get-Content -LiteralPath (Join-Path $directory 'ReShade.log') -Raw
     $apiName = switch ($Api) { 'dx9ex' {'dx9'} 'dx9on12' {'dx9'} 'dx10.1' {'dx10'} 'gl' {'opengl'} 'vk' {'vulkan'} default {$Api} }
@@ -523,11 +573,7 @@ try {
                 $previousPresent = $frame.presented_qpc
             }
             if ($Signal) {
-                $expectedSpace = switch ($Signal) { 'hdr10' {12} 'scrgb' {1} default {0} }
-                $expectedFormat = switch ($Signal) { 'hdr10' {24} 'sdr10' {24} 'scrgb' {10} default {87} }
-                if ($binding[0].color -ne $expectedSpace -or $binding[0].format -ne $expectedFormat) {
-                    throw 'Bridge signal differs from the requested source format or color space.'
-                }
+                Assert-PipelineSourceSignal $Signal $started.source $binding[0]
             }
             # A client-following source can replace its chain between any two
             # scheduled events. Join only the verified sessions for this HWND.
@@ -625,6 +671,13 @@ try {
     if ($ModeProbe -and $PreserveSourceSize -and $AutoResizeClient -and $ResizeAt -and !$ClientWidth -and
         !$ClientHeight -and !$ClientResizeAt -and !$RepositionAt -and !$Exclusive -and !$ExclusiveAt -and !$AbruptAt) {
         Assert-PipelinePreservedResize $events $sourceLog $ResizeAt $ResizeRestoreAt $UseStartupResizeStyle.IsPresent $records
+    }
+    if ($CameraPhase -ge 0) {
+        # Only successful samples await cross-run scoring. Failed captures
+        # retain their diagnostics but release their own transient planes.
+        $state = $global:NexusTestOutputs[$directory]
+        $state.disposables = @($state.disposables | Where-Object { $_.kind -ne 'camera-phase-planes' })
+        $state.retainedPaths += $raw
     }
     $outcome = 'Passed'
 } finally {

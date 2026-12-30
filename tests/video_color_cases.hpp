@@ -311,14 +311,22 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
   pair.previous.source.sequence = 2;
   pair.current.source.sequence = 3;
   auto& delivery = stream.standalone_guides;
-  delivery.standalone_estimate_requested = true;
-  delivery.standalone_estimate.motion = motion.Get();
-  delivery.standalone_estimate.depth = depth.Get();
-  delivery.standalone_estimate.reference_sequence = 2;
-  delivery.guides.source_generation = 5;
-  delivery.guides.source_sequence = 3;
+  delivery.context = std::make_shared<backend::client::Dx12Context>(
+      gpu->device.Get(), 8, 4, DXGI_FORMAT_R8G8B8A8_UNORM, backend::Shader{});
+  delivery.guides = {.motion = motion.Get(), .depth = depth.Get(), .source_generation = 5, .source_sequence = 3,
+                     .width = 8, .height = 4, .motion_ready = true, .depth_ready = true};
+  delivery.depth_policy = backend::DepthPolicy::FIXED_PLANE;
+  delivery.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
   delivery.fence = gpu->fence;
   delivery.value = gpu->serial;
+  runtime::scene_layers::SrTurn layers;
+  auto clean = std::make_shared<runtime::native_fg_input::Copy>();
+  clean->image = gpu->Texture(16, 8);
+  layers.after.epoch = 5;
+  layers.after.sequence = 3;
+  layers.after.hudless = {.texture = clean->image, .width = 16, .height = 8, .snapshot = clean};
+  layers.exported = true;
+  layers.Deliver(stream, gpu->fence.Get(), gpu->serial);
   for (const UINT width : {8u, 6u}) {
     pair.current.region = {0, 0, width, 4};
     backend::WindowFrameDx12 frame{.motion = motion.Get(), .depth = depth.Get(), .source_epoch = 5, .source_sequence = 3};
@@ -330,6 +338,130 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
               && inputs.complete_base.extent.x == width * 2 && inputs.complete_base.extent.y == 8
               && inputs.motion_scale_x == 8.f && inputs.motion_scale_y == 4.f,
           "XeFG uses full guide pixels for both cropped and full-frame 2x output");
+    Check(inputs.hudless.texture == clean->image.Get() && inputs.hudless.extent.x == width * 2
+              && inputs.hudless.extent.y == 8 && inputs.hudless.producer_fence == gpu->fence.Get()
+              && inputs.hudless.producer_value == gpu->serial && !inputs.ui.texture,
+          "XeFG receives the restored SR frame's clean layer, mapped view and producer fence");
+    auto& edited = stream.sr_layers.edited_hudless;
+    edited = {.texture = gpu->Texture(16, 8), .width = 16, .height = 8};
+    frame.nr_edited = true;
+    inputs.hudless = {};
+    runtime::ResolveStandaloneXeFGInputs(&frame, nullptr, &inputs, nullptr);
+    Check(inputs.hudless.texture == edited.texture.Get() && inputs.hudless.extent.x == width * 2,
+          "the Post-SR NR edit supersedes the unedited SR layer");
+    edited = {};
+  }
+  using Space = reshade::api::color_space;
+  for (const auto space : {Space::hdr10_pq, Space::scrgb}) {
+    const auto target = runtime::hdr_output::TargetFor(space == Space::hdr10_pq
+        ? addon::hdr::Encoding::HDR10 : addon::hdr::Encoding::SCRGB);
+    auto shown = gpu->Texture(16, 8, target.format);
+    auto scene = gpu->Texture(16, 8, target.format);
+    stream.sr_layers.hudless = {.texture = scene, .width = 16, .height = 8};
+    const auto resolve = [&](Space source) {
+      stream.layer_color_changed = runtime::hdr_output::ChangesLayerColor(target.format, source, target);
+      backend::WindowFrameDx12 frame{.motion = motion.Get(), .depth = depth.Get(), .source_epoch = 5,
+                                    .source_sequence = 3, .color_space = target.color_space};
+      backend::standalone_xefg_present::FrameInputs inputs{
+          .complete_base = {.texture = shown.Get()}, .motion = {.texture = motion.Get()},
+          .depth = {.texture = depth.Get()}, .complete_base_known = true};
+      runtime::ResolveStandaloneXeFGInputs(&frame, nullptr, &inputs, nullptr);
+      Check(inputs.camera.available && inputs.motion.texture == motion.Get() && inputs.depth.texture == depth.Get(),
+            "changing the HDR transfer does not change the selected M/D");
+      return inputs.hudless.texture;
+    };
+    Check(resolve(space) == scene.Get() && !resolve(Space::srgb) && resolve(space) == scene.Get(),
+          "only the output pass can supply a transform for a different layer domain");
+  }
+  // The application keeps its scRGB texture while the independent writer
+  // publishes the matching PQ operation for this one source image.
+  auto pq = gpu->Texture(16, 8, DXGI_FORMAT_R10G10B10A2_UNORM);
+  auto source = gpu->Texture(8, 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
+  auto enlarged = gpu->Texture(16, 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+  stream.sr_layers = {};
+  stream.discovered_layers = std::make_unique<runtime::scene_layers::Stream>();
+  stream.discovered_layers->work.queue = gpu->queue;
+  stream.discovered_layers->images = {.epoch = 5, .sequence = 3, .hudless = {.texture = source, .width = 8, .height = 4}};
+  stream.temporal_fg_owner = true;
+  stream.temporal_fg_layers = true;
+  {
+    runtime::scene_layers::SrTurn copy;
+    auto& image = stream.discovered_layers->images.hudless;
+    image.snapshot = std::make_shared<runtime::native_fg_input::Copy>();
+    image.snapshot->image = source;
+    copy.Begin(stream, gpu->device.Get(), gpu->queue.Get(), source->GetDesc(), source->GetDesc());
+    copy.ForwardCopy(false);
+    copy.Deliver(stream, gpu->fence.Get(), gpu->serial);
+    backend::WindowFrameDx12 copied{.source_epoch = 5, .source_sequence = 3};
+    const auto original = runtime::scene_layers::Resolve(stream, copied, source->GetDesc(), false);
+    Check(original.hudless && original.hudless->texture == source && original.producer == gpu->fence.Get()
+              && original.value == gpu->serial, "unfiltered 1:1 output retains its current clean input and queue signal");
+    runtime::scene_layers::SrTurn pre;
+    pre.Begin(stream, gpu->device.Get(), gpu->queue.Get(), source->GetDesc(), source->GetDesc());
+    pre.ForwardCopy(true);
+    Check(!pre.exported && !pre.after.hudless.texture, "a missing pre-filter edit never publishes the original layer");
+    auto edited = gpu->Texture(8, 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    pre.before.edited_hudless = {.texture = edited, .width = 8, .height = 4};
+    pre.ForwardCopy(true);
+    Check(pre.exported && pre.after.hudless.texture == edited, "post group sees the first NR group's actual edit");
+    auto final_edit = gpu->Texture(8, 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    pre.after.edited_hudless = {.texture = final_edit, .width = 8, .height = 4};
+    pre.Deliver(stream, gpu->fence.Get(), gpu->serial);
+    copied.nr_edited = true;
+    const auto final = runtime::scene_layers::Resolve(stream, copied, source->GetDesc(), false);
+    Check(final.hudless && final.hudless->texture == final_edit,
+          "the final NR edit reaches the consumer during SR initialization");
+    stream.sr_layers = {};
+    image.snapshot.reset();
+  }
+  stream.layer_color_changed = true;
+  runtime::scene_layers::SrTurn hdr_layers;
+  hdr_layers.Begin(stream, gpu->device.Get(), gpu->queue.Get(), source->GetDesc(), enlarged->GetDesc());
+  const auto sr_layer = hdr_layers.Input();
+  Check(sr_layer.clean == source.Get() && sr_layer.exported != nullptr
+            && sr_layer.exported->GetDesc().Format == enlarged->GetDesc().Format,
+        "the pending output transfer preserves the source and the SR export");
+  hdr_layers.exported = true;
+  hdr_layers.Deliver(stream, gpu->fence.Get(), gpu->serial);
+  auto fp16 = stream.sr_layers.hudless.texture;
+  stream.sr_layers.ui = {.texture = gpu->Texture(16, 8, DXGI_FORMAT_R16G16B16A16_FLOAT), .width = 16, .height = 8};
+  stream.layer_transport = {.source_format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                            .settings = addon::hdr::PassSettings{.mode = 6, .peak_nits = 780.f}};
+  backend::WindowFrameDx12 frame{.final_color = pq.Get(), .motion = motion.Get(), .depth = depth.Get(),
+                                 .source_epoch = 5, .source_sequence = 3,
+                                 .color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020};
+  backend::standalone_xefg_present::FrameInputs inputs{
+      .complete_base = {.texture = pq.Get()}, .motion = {.texture = motion.Get()},
+      .depth = {.texture = depth.Get()}, .complete_base_known = true};
+  runtime::ResolveStandaloneXeFGInputs(&frame, nullptr, &inputs, nullptr);
+  Check(inputs.hudless.texture == fp16.Get() && inputs.hudless.color_transform
+            && inputs.hudless.color_transform->mode == 6 && !inputs.ui.texture
+            && inputs.hudless.producer_fence == gpu->fence.Get() && inputs.hudless.producer_value == gpu->serial,
+        "the clean picture follows the recorded PQ transform without re-encoding premultiplied UI");
+  backend::FsrHudlessDx12 layer;
+  auto* application = reinterpret_cast<IDXGISwapChain4*>(frontend);
+  Check(runtime::ResolveStandaloneFsrHudless(application, &frame, &layer)
+            && layer.texture == fp16.Get() && layer.producer_fence == gpu->fence.Get() && layer.transform_color
+            && layer.color_transform.peak_nits == 780.f, "FSR gets the same clean picture and actual color transform");
+  stream.layer_transport = {};
+  Check(!runtime::ResolveStandaloneFsrHudless(application, &frame, &layer),
+        "a later unrelated transfer never borrows the previous color operation");
+  stream.layer_color_changed = false;
+  frame.final_color = fp16.Get();
+  Check(runtime::ResolveStandaloneFsrHudless(application, &frame, &layer) && !layer.transform_color
+            && layer.texture == fp16.Get(), "FP16 FSR uses the original image without a conversion");
+  Microsoft::WRL::ComPtr<ID3D12Fence> reader;
+  Check(SUCCEEDED(gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reader))), "layer reader fence");
+  stream.temporal_registered_frontend = frontend;
+  backend::WindowReceiptDx12 receipt{.source_epoch = 5, .source_sequence = 3, .first_read_fence = reader.Get(),
+                                    .first_read_value = 1, .first_color_read_submitted = true};
+  for (HRESULT result : {DXGI_ERROR_WAS_STILL_DRAWING, DXGI_STATUS_OCCLUDED}) {
+    runtime::PublishIndependentWindowFrame(frontend, 1, receipt, result, {}, 0., 0, 0);
+    const auto& read = stream.sr_layers.hudless.snapshot->read;
+    Check(read.fence == reader && read.value == receipt.first_read_value
+              && !stream.temporal_fg_cadence.application_presents,
+          "an enqueued FG read pins the clean layer even when Present cannot display the frame");
+    Check(SUCCEEDED(reader->Signal(receipt.first_read_value++)), "release the submitted layer read");
   }
   runtime::present_streams.erase(gpu);
   runtime::standalone_xefg_frontend = old;

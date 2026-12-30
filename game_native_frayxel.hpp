@@ -2,6 +2,7 @@
 #pragma once
 
 #include "temporal/frayxel_stream.hpp"
+#include "temporal/native_dxgi_face.hpp"
 
 // The game owns this Streamline presenter. Keep the Frayxel producer on its
 // observed evaluation device/queue and never create a second swapchain.
@@ -10,25 +11,7 @@ using Microsoft::WRL::ComPtr;
 namespace producer = temporal_backend::frayxel;
 namespace sl_output = temporal_backend::standalone_xefg::streamline;
 
-// Streamline documents this COM query specifically for third-party SDKs
-// which receive its proxies (Programming Guide 搂5.3). It queries the actual
-// object, not a guessed game/private interposer module. The returned base is
-// borrowed here from the caller's still-live face.
-inline IUnknown* NativeFace(IUnknown* object) noexcept {
-  static constexpr GUID streamline_base = {
-      0xADEC44E2, 0x61F0, 0x45C3, {0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF}};
-  if (!object) return nullptr;
-  for (;;) {
-    auto* original = object;
-    renodx::utils::directx::NativeFromReShadeProxy(&object);
-    IUnknown* base = nullptr;
-    if (SUCCEEDED(object->QueryInterface(streamline_base, reinterpret_cast<void**>(&base))) && base) {
-      object = base;
-      base->Release();
-    }
-    if (object == original) return object;
-  }
-}
+inline IUnknown* NativeFace(IUnknown* object) noexcept { return temporal_backend::NativeFace(object); }
 
 inline bool SameDeviceFace(ID3D12Device* first, ID3D12Device* second) noexcept {
   return renodx::utils::directx::SameNativeObject(NativeFace(first), NativeFace(second));
@@ -89,6 +72,7 @@ constexpr bool FrameIdGap(uint64_t previous, uint64_t current) noexcept {
 struct HudSlot {
   enum Input { CLEAN, ORIGINAL_B, ORIGINAL_H, ALPHA, INPUT_COUNT };
   std::array<ComPtr<ID3D12Resource>, INPUT_COUNT> color;
+  ComPtr<ID3D12DescriptorHeap> clean_heap;
   std::array<ComPtr<ID3D12Resource>, 5> composed;
 };
 
@@ -144,6 +128,7 @@ struct Session {
   ComPtr<ID3D12Resource> disable;
   std::array<ComPtr<ID3D12Resource>, 3> crops;
   std::array<std::shared_ptr<HudSlot>, 3> hud_slots;
+  ComPtr<ID3D12PipelineState> color_pipeline;
   bool history_separate_hud = false;
   std::optional<native_game_xefg::Region> history_region;
   std::unique_ptr<producer::Stream> stream;
@@ -204,39 +189,20 @@ inline void PrepareNativeHud(ID3D12GraphicsCommandList* list, Session& s, Group&
   constexpr std::array hudless_fields{NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX,
       NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth,
       NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight};
-  constexpr std::array ui_fields{NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX,
-      NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UISubrectWidth,
-      NVSDK_NGX_DLSSG_Parameter_UISubrectHeight};
-  constexpr std::array alpha_fields{NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX,
-      NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth,
-      NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight};
-  auto* alpha = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_UIAlpha);
-  const bool alpha_plane = alpha != nullptr;
-  if (!alpha) {
-    alpha = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_UI);
-  }
+  const auto ui_layer = GameUiLayer(parameters, src, window);
+  auto* alpha = ui_layer.resource;
   const auto clean_window = clean ? ColourRegion(parameters, clean->GetDesc(), src, window, hudless_fields) : std::nullopt;
   const auto original_h = original_clean ? ColourRegion(parameters, original_clean->GetDesc(), src, window, hudless_fields) : std::nullopt;
   const auto original_b = (prepared.original_backbuffer && prepared.backbuffer_region == window
       ? Region{0, 0, window.width, window.height} : window);
-  const auto alpha_window = alpha ? ColourRegion(parameters, alpha->GetDesc(), src, window,
-                                                alpha_plane ? alpha_fields : ui_fields) : std::nullopt;
-  const auto alpha_format = alpha ? CodecViewFormat(ConcreteResourceFormat(alpha->GetDesc().Format)) : DXGI_FORMAT_UNKNOWN;
-  const bool scalar_alpha = alpha_format == DXGI_FORMAT_R8_UNORM || alpha_format == DXGI_FORMAT_R16_UNORM
-      || alpha_format == DXGI_FORMAT_R16_FLOAT || alpha_format == DXGI_FORMAT_R32_FLOAT;
-  const bool rgba_alpha = alpha_format == DXGI_FORMAT_A8_UNORM || alpha_format == DXGI_FORMAT_R8G8B8A8_UNORM
-      || alpha_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-      || alpha_format == DXGI_FORMAT_B8G8R8A8_UNORM || alpha_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-      || alpha_format == DXGI_FORMAT_R10G10B10A2_UNORM || alpha_format == DXGI_FORMAT_R16G16B16A16_FLOAT
-      || alpha_format == DXGI_FORMAT_R16G16B16A16_UNORM || alpha_format == DXGI_FORMAT_R32G32B32A32_FLOAT;
   const std::array hud_sources{clean, original_base, original_clean, alpha};
-  const bool native_hud = texture_output && clean && original_clean && alpha && clean_window && original_h && alpha_window
-      && (rgba_alpha || (alpha_plane && scalar_alpha))
+  const bool repack_hudless = format != DXGI_FORMAT_R16G16B16A16_FLOAT && CoupledHudless(prepared, clean, src.Format);
+  const bool native_hud = texture_output && clean && original_clean && alpha && clean_window && original_h
       && !renodx::utils::directx::SameNativeObject(clean, base)
       && !renodx::utils::directx::SameNativeObject(original_clean, original_base)
-      && compatible(clean->GetDesc()) && compatible(original_clean->GetDesc()) && compatible(original_base->GetDesc())
+      && (repack_hudless || compatible(clean->GetDesc())) && compatible(original_clean->GetDesc())
+      && compatible(original_base->GetDesc())
       && SubrectFits(original_b.x, original_b.y, original_b.width, original_b.height, original_base->GetDesc())
-      && SimpleTexture(alpha->GetDesc())
       && std::ranges::all_of(hud_sources, [&](auto* image) { return OnDevice(image, s.device.Get()); })
       && !SnapshotAliasesCallerOutput(hud_sources, renodx::utils::directx::NativeIdentity(interpolated),
             separate_real ? renodx::utils::directx::NativeIdentity(real) : nullptr);
@@ -261,9 +227,16 @@ inline void PrepareNativeHud(ID3D12GraphicsCommandList* list, Session& s, Group&
       if (old_h.Get() == model_h.Get()) {
         old_h.Reset();
       }
-      group.hud_separate = snapshot(clean, *clean_window, HudSlot::CLEAN)
-          && snapshot(original_base, original_b, HudSlot::ORIGINAL_B)
-          && snapshot(alpha, *alpha_window, HudSlot::ALPHA);
+      bool captured = false;
+      if (repack_hudless) {
+        captured = ConvertColorInput(list, s.device.Get(), clean, *clean_window, format,
+            fg_service::NativeLayerOperation::REPACK, s.color_pipeline.GetAddressOf(),
+            group.hud->clean_heap.GetAddressOf(), std::addressof(model_h));
+      } else {
+        captured = snapshot(clean, *clean_window, HudSlot::CLEAN);
+      }
+      group.hud_separate = captured && snapshot(original_base, original_b, HudSlot::ORIGINAL_B)
+          && snapshot(alpha, ui_layer.region, HudSlot::ALPHA);
       if (group.hud_separate) {
         if (renodx::utils::directx::SameNativeObject(clean, original_clean) && *clean_window == *original_h) {
           old_h = model_h;
@@ -271,7 +244,7 @@ inline void PrepareNativeHud(ID3D12GraphicsCommandList* list, Session& s, Group&
           group.hud_separate = snapshot(original_clean, *original_h, HudSlot::ORIGINAL_H);
         }
       }
-      group.alpha_plane = alpha_plane;
+      group.alpha_plane = ui_layer.alpha;
     }
   }
 }
@@ -801,6 +774,13 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     list->CopyBufferRegion(flags, 0, s.disable.Get(), image.image ? 0 : 4, sizeof(uint32_t));
   }
   group.generated &= image.image != nullptr;
+  if (delivery == PhaseColourDelivery::Interpolate && image.image && ui::layer_view::ObserveWanted(ui::layer_view::Reader::FG)) {
+    ComPtr<ID3D12Device> view_device;
+    if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&view_device)))) {
+      ui::layer_view::PublishColorOnlyDx12(reinterpret_cast<uintptr_t>(view_device.Get()), reinterpret_cast<uintptr_t>(handle),
+          input, group.epoch, group.sequence, group.reset, window->width, window->height);
+    }
+  }
   return NVSDK_NGX_Result_Success;
 }
 }  // namespace native_game_frayxel

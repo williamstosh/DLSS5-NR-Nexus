@@ -62,10 +62,11 @@ foreach ($arch in 'x86','x64') {
             if ($LASTEXITCODE) { throw "Version resource failed for $file." }
             $compile = @('/nologo','/std:c++20','/utf-8','/EHsc','/permissive-','/W4','/WX','/external:W0',
                          "/external:I$sdk", "/external:I$vulkan", '/DUNICODE', '/D_UNICODE', '/DNOMINMAX',
-                         "/Fo$base.obj", "/Fe$path", '/Zc:__cplusplus')
+                         "/Fo$base.obj", "/Fe$path", '/Zc:__cplusplus', "/I$(Join-Path $build 'dlss5.include')")
             if (!$carrier) {
                 $compile += @("/external:I$dx9Headers", "/external:I$(Join-Path $RenodxRoot 'src')",
-                              "/I$(Join-Path $build 'dlss5.include')")
+                              "/external:I$(Join-Path $RenodxRoot 'external/json/include')", "/external:I$(Join-Path $RenodxRoot 'external/reshade')",
+                              "/external:I$(Join-Path $RenodxRoot 'external/Detours/src')")
             }
             if ($Configuration -eq 'Debug') { $compile += @('/Od','/MTd','/DRENODX_DLSS5_DEBUG') }
             else { $compile += @('/O2','/MT','/DNDEBUG') }
@@ -78,8 +79,32 @@ foreach ($arch in 'x86','x64') {
             }
             if ($carrier) { $link += @('/SUBSYSTEM:WINDOWS','dwmapi.lib') }
             else {
-                $link += @('/DLL','gdi32.lib','opengl32.lib','d3d11.lib','delayimp.lib',
-                           '/DELAYLOAD:opengl32.dll','/DELAYLOAD:d3d11.dll','/DELAYLOAD:d3d12.dll','/DELAYLOAD:dxgi.dll')
+                $link += @('/DLL','gdi32.lib','opengl32.lib','d3d11.lib','d3dcompiler.lib','dxguid.lib','delayimp.lib',
+                           '/DELAYLOAD:opengl32.dll','/DELAYLOAD:d3d11.dll','/DELAYLOAD:d3d12.dll','/DELAYLOAD:dxgi.dll',
+                           '/DELAYLOAD:winhttp.dll')
+            }
+            if (!$carrier) {
+                # The core build embeds the same managed URP target for both widths.
+                # Only the frontend runs in the application's process.
+                $native = Join-Path $root 'third_party/mfg-unlocker/source/native'
+                $controllers = @((Join-Path $root 'temporal/scene_engine_runtime.cpp'), (Join-Path $native 'scene_feed/unity_screen.cpp'))
+                if ($arch -eq 'x64') {
+                    foreach ($unit in 'unreal_cvars','creation_screen','dunia_screen','respawn_screen','fromsoft_screen','ue3_screen') {
+                        $controllers += Join-Path $native "scene_feed/$unit.cpp"
+                    }
+                }
+                $objectDir = Join-Path $intermediate "engines-$arch"
+                [void][IO.Directory]::CreateDirectory($objectDir)
+                $argsEngine = @($compile | Where-Object { $_ -notmatch '^/F[oe]' })
+                $argsEngine += @('/c','/DSCENEFEED_URP_PAYLOAD=1',"/I$native","/I$root/temporal/scene_host","/Fo$objectDir/")
+                & cl.exe @argsEngine @controllers
+                if ($LASTEXITCODE) { throw "Scene Feed engine build failed for $file." }
+                foreach ($unit in $controllers) {
+                    $link += Join-Path $objectDir ([IO.Path]::GetFileNameWithoutExtension($unit) + '.obj')
+                }
+                # The frontend embeds the source readers and the catalog decoder.
+                # Their x64 COMDATs exceed the regular COFF section count.
+                $compile += '/bigobj'
             }
             & cl.exe @compile (Join-Path $root "bridge/$source") /link @link
             if ($LASTEXITCODE) { throw "Bridge build failed for $file." }

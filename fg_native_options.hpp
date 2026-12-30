@@ -734,6 +734,52 @@ inline uintptr_t CurrentNativeBackbuffer(IUnknown* chain) {
   return reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer.Get()));
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct ViewDiagnostics {
+  std::atomic_uint64_t sdk{0}, registered{0}, buffer{0}, binding{0}, marker{0}, tag{0}, conflict{0};
+  std::atomic_uint64_t bb{0}, extent{0}, clear{0}, unregistered{0}, bound{0}, framed{0}, scaling{0};
+  std::atomic_uint64_t fg{0}, fg_view{0}, fg_inner{0}, fg_direct{0}, fg_published{0}, ngx_fg{0}, ngx_bb{0};
+  std::atomic_uint64_t owner_bb{0}, unbound{0}, invalid{0}, changed{0}, unbound_marker_bb{0};
+  std::atomic_uint64_t scaling_framed{0}, scaling_valid{0}, scaling_owner{0};
+  std::atomic_uint64_t hudless{0}, hudless_framed{0}, hudless_valid{0}, hudless_owner{0};
+  std::atomic_uint64_t ngx_input{0}, ngx_owner{0}, ngx_ok{0}, ngx_replaced{0}, ngx_receipt{0};
+  std::atomic_uint64_t ngx_known{0}, ngx_zero{0}, ngx_original_bb{0};
+
+  // GetBuffer and a registered swapchain alone do not prove that the SDK
+  // returned a physical buffer of the current output generation.
+  void ObserveSdk(const output_framerate::OutputIdentity& output, uintptr_t back_buffer,
+                  uint64_t started_binding, bool has_marker) {
+    const auto current = output_framerate::CurrentNativeBindingGeneration(output);
+    if (!current) {
+      ++invalid;
+      return;
+    }
+    if (*current != started_binding) ++changed;
+    if (!*current) ++unbound;
+    if (!back_buffer || output_framerate::MatchPresentColorOwner(output, back_buffer) != output) return;
+    ++owner_bb;
+    if (!*current && !started_binding && has_marker) ++unbound_marker_bb;
+  }
+
+  void ObserveNgx(bool success, bool replaced, const output_framerate::OutputIdentity& output,
+                  const output_framerate::OutputIdentity& receipt, const void* input,
+                  std::optional<uint64_t> generation) {
+    if (input) ++ngx_input;
+    if (output) ++ngx_owner;
+    if (success) ++ngx_ok;
+    if (replaced) ++ngx_replaced;
+    if (receipt) ++ngx_receipt;
+    if (generation) {
+      ++ngx_known;
+      if (!*generation) ++ngx_zero;
+    }
+    // Same successful, unmodified original as ngx_bb, before its positive binding requirement.
+    if (success && !replaced && output && receipt == output && input) ++ngx_original_bb;
+  }
+};
+inline ViewDiagnostics view_diagnostics;
+#endif
+
 struct PresentDecisionScope {
   static inline thread_local const PresentDecisionScope* active = nullptr;
   static inline thread_local const PresentDecisionScope* publishing = nullptr;
@@ -840,6 +886,28 @@ struct PresentDecisionScope {
         ? previous : this);
   }
   void Publish(HRESULT result, bool skip, reflex_sync::Accepted driver = {}) const {
+    const auto now = NowNs();
+    std::optional<uint32_t> present_start;
+    if (frame_scope && frame_scope->claim && output_identity && sdk_back_buffer && SUCCEEDED(result)) {
+      const auto marker = frame_source::CurrentFrame(native_swapchain, now);
+      if (marker.available) present_start = marker.frame;
+    }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (callback) {
+      ++view_diagnostics.sdk;
+      if (output_identity) {
+        ++view_diagnostics.registered;
+        view_diagnostics.ObserveSdk(output_identity, sdk_back_buffer, binding_generation, present_start.has_value());
+      }
+      if (sdk_back_buffer) ++view_diagnostics.buffer;
+      if (binding_generation) ++view_diagnostics.binding;
+      if (present_start) ++view_diagnostics.marker;
+      if (application_frame) ++view_diagnostics.tag;
+      if (application_tags_conflicting || (application_frame && present_start && *present_start != application_frame->index)) {
+        ++view_diagnostics.conflict;
+      }
+    }
+#endif
     active = previous;
     if (output_identity && !stopped.load(std::memory_order_acquire)) {
       if (SUCCEEDED(result)) {
@@ -849,7 +917,8 @@ struct PresentDecisionScope {
           skip, binding_generation, application_frame,
           {.call = present_call, .first_backbuffer = sdk_back_buffer, .sdk_thread = GetCurrentThreadId(),
            .registered_scope = physical_call != 0, .physical_call = physical_call,
-           .driver_maximum = driver.maximum, .driver_target_fps = driver.target_fps});
+           .driver_maximum = driver.maximum, .driver_target_fps = driver.target_fps,
+           .present_start = present_start, .conflicting_frame = application_tags_conflicting});
     }
     if (callback != nullptr) {
       const auto* outer = std::exchange(publishing, this);
@@ -1672,6 +1741,20 @@ inline output_framerate::OutputIdentity ActivePresentOutput() {
   return present->output_identity;
 }
 
+// A successful frame-tagged backbuffer can already have been consumed by
+// this SDK Present. Inspect that same scope without claiming another marker.
+inline output_framerate::NativeFrameMatch ActiveApplicationTag(const output_framerate::OutputIdentity& owner,
+                                                              uintptr_t buffer, uint32_t frame) {
+  using Match = output_framerate::NativeFrameMatch;
+  const auto* present = internal::PresentDecisionScope::active;
+  if (!present || ActivePresentOutput() != owner || present->application_back_buffer != buffer) return Match::NONE;
+  if (present->application_tags_conflicting) return Match::CONFLICT;
+  if (!present->application_frame) return Match::NONE;
+  const auto marker = frame_source::CurrentFrame(present->native_swapchain, internal::NowNs());
+  if (marker.available && marker.frame != frame) return Match::CONFLICT;
+  return present->application_frame->index == frame ? Match::EXACT : Match::CONFLICT;
+}
+
 inline frame_source::Frame CurrentPresentFrame(const void* output, ID3D12Resource* back_buffer) {
   const auto* present = internal::PresentDecisionScope::active;
   if (present == nullptr || !present->output_identity || present->sdk_back_buffer == 0
@@ -1763,27 +1846,63 @@ inline void ObserveBackBufferTags(uint32_t viewport, const sl::ResourceTag* tags
     }
 #endif
     if (tag.type == sl::kBufferTypeScalingOutputColor) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++internal::view_diagnostics.scaling;
+      if (frame) ++internal::view_diagnostics.scaling_framed;
+#endif
       scaling_output_tagged = true;
       if (valid_persistent_resource(tag.lifecycle) && resource_generation != 0
           && tag.resource != nullptr && tag.resource->native != nullptr
           && tag.resource->type == sl::ResourceType::eTex2d) {
         const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
             reinterpret_cast<IUnknown*>(tag.resource->native)));
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (resource && frame) {
+          ++internal::view_diagnostics.scaling_valid;
+          if (output_framerate::FindPresentOwner(0, resource)) ++internal::view_diagnostics.scaling_owner;
+        }
+#endif
         source_ambiguous |= tagged_source != 0 && tagged_source != resource;
         tagged_source = resource;
       } else {
         source_ambiguous = true;
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // A HUD-less texture may be offscreen. Check its real identity only
+    // for a persistent, frame-specific tag. Never bind a viewport here.
+    if (tag.type == sl::kBufferTypeHUDLessColor) {
+      ++internal::view_diagnostics.hudless;
+      if (frame) ++internal::view_diagnostics.hudless_framed;
+      if (frame && tag.lifecycle == sl::ResourceLifecycle::eValidUntilPresent && tag.resource
+          && tag.resource->native && tag.resource->type == sl::ResourceType::eTex2d) {
+        const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+            reinterpret_cast<IUnknown*>(tag.resource->native)));
+        if (resource) {
+          ++internal::view_diagnostics.hudless_valid;
+          if (output_framerate::FindPresentOwner(0, resource)) ++internal::view_diagnostics.hudless_owner;
+        }
+      }
+    }
+#endif
     if (tag.type != sl::kBufferTypeBackbuffer) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++internal::view_diagnostics.bb;
+#endif
     // Streamline accepts extent-only BB tags. Only exact resources can
     // establish a new owner or supply an application's frame token.
     if ((tag.resource != nullptr && tag.resource->native == nullptr)
         || (tag.resource == nullptr && tag.extent)) {
       back_buffer_has_no_resource = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++internal::view_diagnostics.extent;
+#endif
       continue;
     }
     if (tag.resource == nullptr || tag.resource->type != sl::ResourceType::eTex2d) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++internal::view_diagnostics.clear;
+#endif
       output_framerate::ReleaseNativeViewport(viewport, false);
       return;
     }
@@ -1791,6 +1910,9 @@ inline void ObserveBackBufferTags(uint32_t viewport, const sl::ResourceTag* tags
         reinterpret_cast<IUnknown*>(tag.resource->native)));
     const auto tagged = output_framerate::FindPresentOutput(0, back_buffer);
     if (!tagged || (output && output != tagged)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++internal::view_diagnostics.unregistered;
+#endif
       output_framerate::ReleaseNativeViewport(viewport, false);
       return;
     }
@@ -1802,6 +1924,12 @@ inline void ObserveBackBufferTags(uint32_t viewport, const sl::ResourceTag* tags
   }
   if (back_buffer_has_no_resource && frame) output_framerate::WithdrawNativeApplicationTag(viewport, *frame);
   if (output) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++internal::view_diagnostics.bound;
+    if (frame && valid_until_present && !back_buffer_has_no_resource && !back_buffer_ambiguous) {
+      ++internal::view_diagnostics.framed;
+    }
+#endif
     output_framerate::BindNativeOutput(output, viewport, frame && !source_ambiguous ? tagged_source : 0, frame,
         {.back_buffer = (back_buffer_ambiguous ? 0 : tagged_back_buffer),
          .index = (valid_until_present && !back_buffer_has_no_resource ? frame : std::nullopt),

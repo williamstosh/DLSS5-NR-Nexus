@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot "../../tmp/cross-api/display/$([guid]::NewGuid().ToString('N'))"))
+param([string]$OutputDirectory = (Join-Path $PSScriptRoot "../../tmp/cross-api/display/$([guid]::NewGuid().ToString('N'))"),
+      [switch]$WindowOnly)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../test-support.ps1')
@@ -21,7 +22,8 @@ try {
     Register-TestDisposable $output $exe 'fixture'
     & cl.exe /nologo /std:c++20 /EHsc /W4 /WX /utf-8 /O2 /MT (Join-Path $PSScriptRoot 'display.cpp') "/Fo$obj" "/Fe$exe" /link /INCREMENTAL:NO user32.lib dxgi.lib d3d12.lib
     if ($LASTEXITCODE) { throw 'Display fixture compilation failed.' }
-    Invoke-TestProcess -Executable $exe -Directory $output -Name 'display' -DeferFailureCleanup -TimeoutMilliseconds 30000
+    $arguments = if ($WindowOnly) { @('--window-only') } else { @() }
+    Invoke-TestProcess -Executable $exe -Directory $output -Name 'display' -Arguments $arguments -DeferFailureCleanup -TimeoutMilliseconds 30000
     $outcome = 'Passed'
 } finally {
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }

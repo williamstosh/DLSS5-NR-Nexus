@@ -374,6 +374,9 @@ struct Fixture : cases::Mock {
       std::memcpy(data, &fixture.route, *size);
       return S_OK;
     });
+    proxy.Set(7, +[](Com* object, REFIID iid, void** out) -> HRESULT {
+      return Get(object).graphics_device->QueryInterface(iid, out);
+    });
     proxy.Set(8, +[](Com* object, UINT interval, UINT flags) -> HRESULT {
       return Get(object).RecordPhysical(interval, flags, Output::BASE);
     });
@@ -2951,6 +2954,116 @@ inline int RunEarlyGuideOwnershipCase() {
   return 0;
 }
 
+inline int RunHudlessIngressCase() {
+  struct HdrFixture : Fixture {
+    ID3D12Resource* tagged = nullptr;
+  } fixture;
+  const auto check = [](bool passed, const char* message) {
+    if (!passed) std::printf("FAIL XeFG HDR ingress: %s\n", message);
+    return passed;
+  };
+  Fixture::active = &fixture;
+  fixture.simulate_interpolation = true;
+  constexpr DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R10G10B10A2_UNORM,
+      .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  constexpr D3D12_COMMAND_QUEUE_DESC queue_description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  if (!check(SUCCEEDED(fixture.InitializeFixture(description))
+                 && SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&queue_description,
+                                                                          IID_PPV_ARGS(&fixture.generation_queue))),
+             "independent WARP application and FG queues")) return 1;
+  fixture.runtime->image_state = sdk::compatibility::State::ENABLED;
+  fixture.runtime->compatibility_capacity = 3;
+  fixture.runtime->xefgSwapChainD3D12TagFrameResource = +[](xefg_swapchain_handle_t handle, ID3D12CommandList*,
+                                                          uint32_t, const xefg_swapchain_d3d12_resource_data_t* tag) {
+    if (tag->type == XEFG_SWAPCHAIN_RES_HUDLESS_COLOR && tag->validity == XEFG_SWAPCHAIN_RV_ONLY_NOW
+        && tag->incomingState == D3D12_RESOURCE_STATE_COMMON) {
+      static_cast<HdrFixture&>(*reinterpret_cast<cases::Mock*>(handle)).tagged = tag->pResource;
+    }
+    return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  };
+  auto* device = fixture.graphics_device.Get();
+  auto* ingress = fixture.application_queue.Get();
+  const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+  auto shape = fixture.backbuffers.back()->GetDesc();
+  shape.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  const D3D12_CLEAR_VALUE white{.Format = shape.Format, .Color = {1.f, 1.f, 1.f, 1.f}};
+  ComPtr<ID3D12Resource> clean;
+  MarkerCommands paint, sample;
+  sdk::Window window;
+  if (!check(window.Initialize({.runtime = fixture.runtime, .queue = fixture.generation_queue.Get(),
+                 .factory = fixture.factory.Get(), .window = reinterpret_cast<HWND>(&fixture), .description = description,
+                 .color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO,
+                 .settings = {.interpolations = 1}, .create_paced_output = &Fixture::CreatePhysical,
+                 .managed_handoff = true, .application_queue = ingress, .managed_dx11_bridge = true}) == XEFG_SWAPCHAIN_RESULT_SUCCESS
+                 && SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape,
+                                D3D12_RESOURCE_STATE_COMMON, &white, IID_PPV_ARGS(&clean)))
+                 && SUCCEEDED(paint.Begin(device)), "managed FP16 input and PQ output")) return 1;
+  const auto rtv = fixture.marker_rtv->GetCPUDescriptorHandleForHeapStart();
+  device->CreateRenderTargetView(clean.Get(), nullptr, rtv);
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  sdk::Transition(paint.list.Get(), clean.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  paint.list->ClearRenderTargetView(rtv, white.Color, 0, nullptr);
+  sdk::Transition(paint.list.Get(), clean.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, read);
+  const auto release = [&](ID3D12Fence* fence) {
+    if (fixture.application_progress->GetCompletedValue() < 1) fixture.application_progress->Signal(1);
+    fence->Signal(1);
+  };
+  const std::unique_ptr<ID3D12Fence, decltype(release)> gate(fixture.block_old.Get(), release);
+  const sdk::Frame frame{.base = {.texture = fixture.backbuffers.back().Get()},
+      .motion = {.texture = fixture.motion_texture.Get()}, .depth = {.texture = fixture.depth_texture.Get()},
+      .hudless = {.texture = clean.Get(), .state = read, .producer_fence = fixture.application_progress.Get(),
+                  .producer_value = 1, .color_transform = renodx::addons::dlss5::hdr::PassSettings{.mode = 6}},
+      .source_epoch = 1, .source_sequence = 1, .color_version = 1, .present_id = 1, .camera_valid = true, .nr_edited = true};
+  sdk::Receipt receipt;
+  if (!check(SUCCEEDED(paint.Submit(ingress)) && SUCCEEDED(fixture.generation_queue->Wait(gate.get(), 1))
+                 && window.Prepare(frame, &receipt) == XEFG_SWAPCHAIN_RESULT_SUCCESS && receipt.resources_tagged
+                 && fixture.tagged && fixture.tagged != clean.Get() && fixture.tagged->GetDesc().Format == description.Format
+                 && receipt.color_read_submitted && receipt.first_read_fence
+                 && receipt.first_read_fence->GetCompletedValue() < receipt.first_read_value,
+             "tagged H is private and waits on the original producer")) return 1;
+  if (!check(SUCCEEDED(fixture.application_progress->Signal(1))
+                 && Await([&] { return receipt.first_read_fence->GetCompletedValue() >= receipt.first_read_value; })
+                 && SUCCEEDED(sample.Begin(device)), "the FG queue cannot delay retirement of the source")) return 1;
+  // The actual tagged surface must already hold PQ when the first-read fence
+  // completes. A later conversion on the blocked FG queue cannot satisfy this.
+  const D3D12_TEXTURE_COPY_LOCATION source{.pResource = fixture.tagged, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+  const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = fixture.readback_markers.Get(),
+      .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+      .PlacedFootprint = {0, {description.Format, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}}};
+  const D3D12_BOX pixel{0, 0, 0, 1, 1, 1};
+  sdk::Transition(sample.list.Get(), fixture.tagged, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  sample.list->CopyTextureRegion(&destination, 0, 0, 0, &source, &pixel);
+  sdk::Transition(sample.list.Get(), fixture.tagged, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+  uint32_t* value = nullptr;
+  if (!check(SUCCEEDED(sample.Submit(ingress)) && SUCCEEDED(ingress->Signal(fixture.application_progress.Get(), 2))
+                 && Await([&] { return fixture.application_progress->GetCompletedValue() == 2; })
+                 && SUCCEEDED(fixture.readback_markers->Map(0, nullptr, reinterpret_cast<void**>(&value))),
+             "read back the admitted surface before releasing FG")) return 1;
+  const auto pq = *value & 1023u;
+  fixture.readback_markers->Unmap(0, nullptr);
+  if (!check(pq >= 496 && pq <= 498 && SUCCEEDED(gate->Signal(1)) && window.CancelPending() == XEFG_SWAPCHAIN_RESULT_SUCCESS,
+             "80 nit white is PQ at ingress")) return 1;
+  // A rejected conversion must not publish the previous slot's PQ texture.
+  // B remains presentable, and the next valid source can reuse that slot.
+  for (uint32_t sequence : {2u, 3u}) {
+    auto next = frame;
+    next.source_sequence = next.color_version = next.present_id = sequence;
+    const bool valid = sequence == 3;
+    if (!valid) next.hudless.color_transform->output = 2;  // scRGB output on a PQ target.
+    fixture.tagged = nullptr;
+    sdk::Receipt retry;
+    if (!check(window.Prepare(next, &retry) == XEFG_SWAPCHAIN_RESULT_SUCCESS && retry.color_read_submitted
+                   && retry.first_read_value > receipt.first_read_value && retry.interpolation_enabled == valid
+                   && (fixture.tagged != nullptr) == valid && window.CancelPending() == XEFG_SWAPCHAIN_RESULT_SUCCESS,
+               "conversion failure delivers B alone and subsequent valid H recovers")) return 1;
+    receipt = retry;
+  }
+  std::puts("PASS XeFG FP16 HUDless conversion completes at the ingress fence evidence=WARP+MOCK");
+  return 0;
+}
+
 enum class CopyOrderPreference { OFF, UNCLAIMED, ON };
 
 inline int RunDx11CopyOrderCase(CopyOrderPreference preference) {
@@ -3241,6 +3354,7 @@ inline int Run() {
   const int software_display_fence = RunPacedReceptionCase(4, 10, true, SoftwarePressure::DISPLAY_FENCE);
   const int snapshot_deadline = RunSnapshotDeadlineCase();
   const int early_guides = RunEarlyGuideOwnershipCase();
+  const int hudless_ingress = RunHudlessIngressCase();
   const bool dx11_copy_order = RunDx11CopyOrderCase(CopyOrderPreference::OFF) == 0
       && RunDx11CopyOrderCase(CopyOrderPreference::UNCLAIMED) == 0
       && RunDx11CopyOrderCase(CopyOrderPreference::ON) == 0;
@@ -3312,7 +3426,7 @@ inline int Run() {
           && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
           && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && legacy_profile_first == 0
           && snapshot_deadline == 0
-          && early_guides == 0 && dx11_copy_order && managed_dx11 && cold_capacity
+          && early_guides == 0 && hudless_ingress == 0 && dx11_copy_order && managed_dx11 && cold_capacity
           && short_tail && dx11_late_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

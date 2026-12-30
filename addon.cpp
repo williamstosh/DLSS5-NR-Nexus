@@ -24,13 +24,28 @@
 #include "bridge/host_shutdown.hpp"
 #include "lastgasp.hpp"
 #include "output_framerate.hpp"
+#include "scene_database.hpp"
 
 namespace {
 namespace nr = renodx::addons::dlss5;
 
 bool addon_registered = false;
 
-void ObserveOutputInit(reshade::api::swapchain* swapchain, bool) {
+void BindCarrierRules(HMODULE, bool ready) noexcept {
+  namespace rules = nr::scene_feed::database;
+  using Bind = void(WINAPI*)(rules::Exchange) noexcept;
+  const auto bind = std::bit_cast<Bind>(GetProcAddress(GetModuleHandleW(nullptr), "NexusBindCarrierSceneRulesV1"));
+  if (bind) bind(ready ? rules::host::Dispatch : nullptr);
+}
+
+void WINAPI ExchangeReading(uint32_t size, nr::scene_feed::MotionReading* read,
+                            const nr::scene_feed::MotionReading* proven) noexcept {
+  if (size == sizeof(*read) && !nr::internal::shutting_down.load(std::memory_order_acquire)) {
+    nr::scene_feed::motion_config.Exchange(read, proven);
+  }
+}
+
+void ObserveOutputInit(reshade::api::swapchain* swapchain, bool resize) {
   if (swapchain == nullptr) return;
   auto* device = swapchain->get_device();
   if (device == nullptr || (device->get_api() != reshade::api::device_api::d3d12
@@ -40,7 +55,13 @@ void ObserveOutputInit(reshade::api::swapchain* swapchain, bool) {
     const auto count = swapchain->get_back_buffer_count();
     back_buffers.reserve(count);
     for (uint32_t index = 0; index < count; ++index) {
-      const auto buffer = static_cast<uintptr_t>(swapchain->get_back_buffer(index).handle);
+      const auto resource = swapchain->get_back_buffer(index);
+      const auto buffer = static_cast<uintptr_t>(resource.handle);
+      if (resize && index == 0 && buffer && device->get_api() == reshade::api::device_api::d3d11
+          && nr::internal::video::SceneSrAttached(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))) {
+        const auto desc = device->get_resource_desc(resource);
+        nr::scene_feed::engine::NativeSourceResized(reinterpret_cast<uintptr_t>(swapchain), desc.texture.width, desc.texture.height);
+      }
       back_buffers.push_back(buffer);
       const auto canonical = reinterpret_cast<uintptr_t>(
           renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(buffer)));
@@ -69,7 +90,12 @@ void ObserveOutputPresent(reshade::api::command_queue* queue, reshade::api::swap
   nr::output_framerate::ObservePresent(identity, nr::output_framerate::NowNs());
 }
 
-void ObserveOutputDestroy(reshade::api::swapchain* swapchain, bool) {
+void ObserveOutputDestroy(reshade::api::swapchain* swapchain, bool resize) {
+  // The actual Scene Feed frontend keeps physical output ownership through
+  // its application-buffer resize, just as the source Bridge does.
+  if (!resize || !nr::internal::video::SceneSrAttached(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))) {
+    nr::scene_feed::engine::Release(reinterpret_cast<uintptr_t>(swapchain));
+  }
   nr::output_framerate::DestroyPresentOutput(reinterpret_cast<uintptr_t>(swapchain));
 }
 
@@ -79,6 +105,8 @@ bool RegisterAddon(HMODULE module, HMODULE reshade_module = nullptr) {
     reshade::unregister_addon(module, reshade_module);
     return false;
   }
+  nr::scene_feed::motion_config.Load();
+  nr::scene_feed::exchange_motion_reading = ExchangeReading;
   reshade::register_event<reshade::addon_event::init_swapchain>(ObserveOutputInit);
   reshade::register_event<reshade::addon_event::present>(ObserveOutputPresent);
   reshade::register_event<reshade::addon_event::destroy_swapchain>(ObserveOutputDestroy);
@@ -95,6 +123,12 @@ bool RegisterAddon(HMODULE module, HMODULE reshade_module = nullptr) {
 extern "C" __declspec(dllexport) constexpr const char* NAME = NR_NEXUS_ADDON_NAME;
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = NR_NEXUS_DESCRIPTION;
 
+extern "C" __declspec(dllexport) void WINAPI NexusCarrierMotionReadingV1(
+    uint32_t size, nr::scene_feed::MotionReading* read, const nr::scene_feed::MotionReading* proven) noexcept {
+  if (nr::bridge::IsCarrierProcess()) ExchangeReading(size, read, proven);
+}
+static_assert(std::is_same_v<decltype(&NexusCarrierMotionReadingV1), nr::scene_feed::ExchangeMotionReading>);
+
 extern "C" __declspec(dllexport) BOOL WINAPI NexusQueryCarrierOutputV1(
     uint32_t size, uint32_t width, uint32_t height, nr::bridge::OutputRequest* output) noexcept {
   if (!output || size != sizeof(*output) || !width || !height || !nr::bridge::IsCarrierProcess()
@@ -109,7 +143,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI NexusQueryCarrierOutputV1(
   if (nr::internal::hooks_enabled.load(std::memory_order_acquire)) {
     value.video = nr::sr::video::mode.load(std::memory_order_relaxed);
     if (nr::internal::video::CarrierSrRequested()
-        && nr::sr::video::CanUpscale(width, height, client.right, client.bottom)) value.video = 3;
+        && nr::sr::video::CanPresentSr(width, height, client.right, client.bottom, nr::sr::AllowPresentDlaa())) value.video = 3;
     value.hdr = nr::hdr::Requested();
     if (nr::internal::RequestedIndependentFgEnabled()) {
       const auto pending = nr::internal::pending_fg_startup_algorithm.load(std::memory_order_acquire);
@@ -138,6 +172,17 @@ extern "C" __declspec(dllexport) UINT WINAPI NexusQueryCarrierQueueLimitV1() noe
   return nr::internal::carrier_queue_limit.load(std::memory_order_relaxed);
 }
 static_assert(std::is_same_v<decltype(&NexusQueryCarrierQueueLimitV1), nr::bridge::QueryQueueLimit>);
+
+extern "C" __declspec(dllexport) nr::bridge::CarrierMenuState WINAPI NexusExchangeCarrierMenuV1(
+    nr::bridge::CarrierMenuCommand command) noexcept {
+  if (!nr::bridge::IsCarrierProcess() || nr::internal::shutting_down.load(std::memory_order_acquire)) {
+    return nr::bridge::CarrierMenuState::CLOSED;
+  }
+  const auto frame = nr::bridge::ReadSourceIdentity();
+  if (!frame || frame->publisher_thread != GetCurrentThreadId()) return nr::bridge::CarrierMenuState::CLOSED;
+  return nr::internal::ExchangeCarrierMenu(command);
+}
+static_assert(std::is_same_v<decltype(&NexusExchangeCarrierMenuV1), nr::bridge::ExchangeCarrierMenu>);
 
 extern "C" __declspec(dllexport) BOOL WINAPI NexusBeginCarrierOutputV1(
     uint32_t size, const nr::bridge::OutputRequest* request, IDXGISwapChain3* previous, ID3D12CommandQueue* queue) noexcept {
@@ -194,6 +239,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
   // This optional lane cannot make the add-on fail to initialize.
   nr::internal::RefreshNvidiaStreamlineUnlock(true);
   nr::internal::frame_contract_writer.Start(reshade_module);
+  namespace rules = nr::scene_feed::database;
+  const bool carrier = nr::bridge::IsCarrierProcess();
+  rules::host::Start(module, carrier ? rules::Route::CARRIER : rules::Route::NATIVE,
+                     carrier ? BindCarrierRules : nullptr);
   return true;
 }
 
@@ -206,6 +255,21 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
   // ReShade still owns its callbacks during termination, but the dynamically
   // loaded companion may already have destroyed both frontend registries.
   const bool terminating = nr::bridge::HostTerminating();
+  if (!terminating) nr::scene_feed::database::host::Stop();
+  nr::ui::controller::xinput::Shutdown(terminating, nr::internal::NoteDetourRemoval);
+  reshade::unregister_event<reshade::addon_event::init_pipeline>(nr::scene_feed::dx11::OnInitPipeline);
+  nr::internal::scene_layers::Events(false);
+  nr::internal::embedded_fsr2::Events(false);
+  nr::scene_feed::dx11::UninstallConstantEvents();
+  reshade::unregister_event<reshade::addon_event::dispatch>(nr::scene_feed::dx11::OnDispatch);
+  nr::scene_feed::render::Events(false);
+  nr::scene_feed::dx11::UninstallGraphEvents();
+  if (!terminating) {
+    nr::scene_feed::engine::Release();
+    nr::scene_feed::dx11::SetObserver(nullptr);
+    nr::scene_feed::dx11::Reset();
+    nr::sr::scene_dx11::Reset();
+  }
   nr::bridge::DirectFullscreen::Detach(terminating);
   if (terminating) {
     nr::temporal_backend::client::BeginProcessTermination();

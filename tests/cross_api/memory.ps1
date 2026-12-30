@@ -33,6 +33,7 @@ try {
         if ($LASTEXITCODE) { throw "Memory check failed for $target. See $output" }
     }
     $raw = Get-Content -LiteralPath $log
+    if ($raw -match '832163059187498[1-4]') { throw 'A scene handle or key leaked into telemetry.' }
     # The fence observations are numeric QPC ticks, never IPC handles.
     if ($raw -match '(?i)([A-Z]:[\\/]|\\\\|"(?!(source_window|output_window|source_fence_(pending|ready)_qpc)")\w*(window|hwnd|texture|fence|handle|path|pointer|title)\w*"|:\s*"(?!(session|memory|frame)"))') {
         throw 'Unexpected private data in diagnostic output.'
@@ -67,6 +68,26 @@ try {
             !$records[1].editing -or !$records[1].redraw -or $null -ne $records[1].gpu_copy_us -or
             $null -ne $records[1].input_qpc -or $null -ne $records[2].gpu_copy_us) {
             throw 'Invalid frame, memory, or delivery accounting.'
+        }
+        $scene, $redraw, $direct = $records[0..2]
+        if (!$scene.source_motion_candidate -or !$scene.source_motion_key_known -or $scene.source_motion_format -ne 37 -or
+            $scene.source_motion_width -ne 960 -or $scene.source_motion_height -ne 540 -or $scene.source_motion_reference -ne 79 -or
+            $scene.source_depth -or $scene.source_depth_camera -or !$scene.source_scene_camera -or
+            !$scene.source_jitter_known -or !$scene.source_game_reset -or !$scene.source_other_motion -or !$scene.source_other_depth -or
+            !$scene.carrier_motion_loaded -or $scene.carrier_depth_loaded -or $scene.carrier_other_motion_loaded -or
+            !$scene.carrier_other_depth_loaded -or $scene.carrier_imported -or !$scene.carrier_decoded -or
+            !$scene.carrier_depth -or !$scene.carrier_hudless -or $redraw.source_motion_candidate -ne $false -or
+            $null -ne $redraw.source_motion_format -or $null -ne $redraw.source_motion_reference -or
+            $redraw.carrier_decoded -ne $false -or $redraw.carrier_depth -ne $false -or $redraw.source_game_reset -ne $false -or
+            !$direct.source_decoded -or $direct.source_decoded_reference -ne 2 -or !$direct.source_scene_camera -or
+            !$direct.source_motion_coverage -or !$direct.carrier_coverage_loaded -or $scene.carrier_coverage_loaded -or
+            !$direct.source_jitter_known -or !$direct.carrier_depth_loaded -or !$direct.carrier_imported -or
+            !$scene.source_jitter_declared -or $scene.source_jitter_mixed -or !$direct.source_jitter_mixed -or
+            !$scene.carrier_depth_raw_known -or $scene.carrier_depth_raw_reversed -ne $false -or !$scene.carrier_depth_raw_bottom_up -or
+            $scene.carrier_depth_flipped -ne $false -or $null -ne $redraw.carrier_depth_flipped -or
+            $null -ne $direct.carrier_depth_raw_reversed -or $null -ne $redraw.carrier_depth_raw_bottom_up -or
+            $direct.carrier_depth -or $direct.carrier_decoded) {
+            throw 'Source facts, plane imports and Carrier delivery must remain independent per frame.'
         }
         if ($total -eq 50000 -and ($samples.Count -lt 3 -or $last.records_dropped -eq 0)) {
             throw 'Periodic sampler or queue overflow was not exercised.'

@@ -4567,7 +4567,7 @@
       }
     ]
   },
-  "depth": {
+  "inference_runtime": {
     "packages": [
       {
         "id": "Microsoft.ML.OnnxRuntime.DirectML",
@@ -4598,64 +4598,8 @@
         "source": "directml-1.15.4/bin/x64-win/DirectML.dll",
         "package": "NR-Nexus/DirectML.dll",
         "sha256": "9C9E6D822561C6C41B90E6994B3E8857CF1D66DBFB1E0C4C799C7C89B4E92DA1"
-      },
-      {
-        "source": "depth-anything-v2-small-nexus.onnx",
-        "package": "NR-Nexus/depth-anything-v2-small-nexus.onnx",
-        "sha256": "DF5CCD641D2467F57E7889958AF63A347A7861ABB57105A3989750B8F6C453F0"
       }
-    ],
-    "name": "Depth Anything V2 Small",
-    "source_commit": "a561b849ebae10a6f5ef49e26c83cbbcd36c71bf",
-    "source_directory": "Depth-Anything-V2-a561b849ebae10a6f5ef49e26c83cbbcd36c71bf",
-    "license": "Apache-2.0",
-    "source": {
-      "archive": "depth-anything-v2-source.zip",
-      "url": "https://codeload.github.com/DepthAnything/Depth-Anything-V2/zip/a561b849ebae10a6f5ef49e26c83cbbcd36c71bf",
-      "sha256": "0022639D5B23499329CA4FD29A92993E86B52FDFE9AAF21DF683383136E91B65"
-    },
-    "weights": {
-      "archive": "depth_anything_v2_vits.pth",
-      "url": "https://huggingface.co/depth-anything/Depth-Anything-V2-Small/resolve/main/depth_anything_v2_vits.pth",
-      "sha256": "715FADE13BE8F229F8A70CC02066F656F2423A59EFFD0579197BBF57860E1378"
-    },
-    "graph": {
-      "file": "depth-anything-v2-small.onnx",
-      "cache_file": "depth-anything-v2-small-294x518.onnx",
-      "sha256": "028D5697DCC8AB08E5A94F06D71A4C70E4B0594E781C69C6EC939F16FC7CDCEC",
-      "opset": 17,
-      "shape": [
-        1,
-        3,
-        294,
-        518
-      ]
-    },
-    "packed_graph": {
-      "file": "depth-anything-v2-small-nexus.onnx",
-      "legacy_file": "depth-anything-v2-small-xefg.onnx",
-      "sha256": "DF5CCD641D2467F57E7889958AF63A347A7861ABB57105A3989750B8F6C453F0",
-      "microsoft_opset": 1
-    },
-    "export_packages": [
-      "filelock==4.2.4",
-      "fsspec==2026.9.0",
-      "jinja2==3.1.6",
-      "markupsafe==3.0.3",
-      "ml_dtypes==0.7.0",
-      "mpmath==1.3.0",
-      "networkx==3.7",
-      "numpy==2.2.6",
-      "onnx==1.19.1",
-      "opencv-python-headless==4.12.0.88",
-      "pillow==13.0.0",
-      "protobuf==7.36.2",
-      "setuptools==78.1.0",
-      "sympy==1.14.0",
-      "typing_extensions==4.16.0"
-    ],
-    "torch": "2.9.1+cpu",
-    "torchvision": "0.24.1+cpu"
+    ]
   },
   "redistributables": [
     {

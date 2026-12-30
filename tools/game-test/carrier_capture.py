@@ -55,14 +55,21 @@ MONITOR = Path("NR-Nexus/monitor/nexus-presentmon.exe")
 SL_POLICY = ("NativeDLSSG", "ReflexLimitUs", "ReflexLimitRefused", "DriverTargetFps", "DriverIntervalUs",
              "DriverTargetUs", "DriverVSync", "VSyncSupported", "SourceSync", "SourceFlags", "ProxySync",
              "ProxyFlags", "DriverVRR", "DriverIFlip")
+SL_TEXT = ("Stage", "DisabledBy", "RejectedBy")
+SL_RECEIPT = ("NativeDLSSG", "ColorOnly", "Tagged", "Enabled", "Confirmed", "Result", "Status", "SlResult",
+              "Reset", "Reported", "FeatureBound", "RequestedPhases", "Evaluations", "RecordedMask",
+              "Incomplete", "CallbackTimeout", "Disabled", "Rejected", *SL_TEXT)
+SL_GUIDES = ("GuideJitterX4096", "GuideJitterY4096", "GuideMotionJittered", "GuideClipToPrevious", "GuideClip8Q")
 VFG_POLICY = ("OutputGeneration", "Multiplier", "SyncInterval", "PresentFlags", "OutputLimitFps", "OutputLimitOwner")
 
 # The development pipe distinguishes JSON booleans from numeric choices.
 # SR/HDR have separate settings queries. Some FG fields are receipt-only.
 HOT_KEYS = {
     "NRCarrierQueueLimit": (1, 2, "status"),
+    "NRFullscreenMode": (0, 2, "status"),
     "NeuralUplift": (0, 1, "status"),
     "NRUnifiedDLSSSR": (0, 1, "sr"),
+    "NRSceneFeed": (0, 1, "scene_feed"),
     "NRDLSSSRUnifiedRatio": (0, 1, "sr"),
     "NRDLSSSRGlobalRatio": (0, 10000, "sr"),
     "NRVideoSRMode": (0, 2, "sr"),
@@ -102,7 +109,7 @@ def hot_schedule(entries, seconds):
         minimum, maximum, _ = HOT_KEYS[key]
         if not minimum <= value <= maximum or (key == "NRDLSSSRGlobalRatio" and 0 < value < 3333):
             raise ValueError(f"Invalid hot setting value for {key}")
-        if key in ("NeuralUplift", "NRUnifiedDLSSSR", "NRDLSSSRUnifiedRatio"):
+        if key in ("NeuralUplift", "NRUnifiedDLSSSR", "NRSceneFeed", "NRDLSSSRUnifiedRatio"):
             value = bool(value)
         result.append(dict(offset_ms=offset, key=key, value=value))
     return result
@@ -130,7 +137,7 @@ def check_hot_fixture(args, directory, report):
     foreground = read(run / "foreground.json")
     if (marker["status"] != "Running" or Path(marker["entry"]) != runner.ROOT / "tests/cross_api/pipeline.ps1"
             or not runner.acceptance_owner_is_parent(marker["ownerPid"])
-            or request["dev"] is not True or request.get("hot_settings") != args.hot_settings
+            or request["dev"] is not True or request.get("hot_settings", []) != args.hot_settings
             or request.get("observe_rebind", False) is not getattr(args, "observe_rebind", False)
             or request["capture_seconds"] != args.seconds or Path(report["source"]["path"]) != run / "source_app.exe"
             or any(foreground[k] != report["source"][k] for k in ("pid", "created", "hwnd"))):
@@ -666,15 +673,21 @@ def status(output, mode):
     result["fg"]["settings"] = {k: v for k, v in state.get("settings", {}).items()
                                 if re.search("FG|VSync|Limiter|LimitFps|OutputFps", k, re.I)}
     result["observations"] = {}
-    for action, fields in (("status", ("video_sr", "present_sr", "sr", "driver")), ("hdr_status", ("hdr",))):
+    for action, fields in (("status", ("video_sr", "present_sr", "sr", "driver")),
+                           ("hdr_status", ("hdr",)), ("scene_feed", ("scene_feed",))):
         try:
-            reply = client.sr_output_marker(action)
+            reply = client.scene_feed("read") if action == "scene_feed" else client.sr_output_marker(action)
         except (TimeoutError, OSError) as error:
             result["observations"][action] = dict(ok=False, reason=str(error))
             continue
         result["observations"][action] = {k: reply.get(k) for k in ("ok", "code", "reason")}
         if reply.get("ok") is True:
+            if action == "scene_feed" and not isinstance(reply.get("scene_feed"), dict):
+                result["observations"][action].update(ok=False, reason="missing_scene_feed")
+                continue
             result.update({k: reply.get(k) for k in fields})
+            if action == "status" and "settings" in reply:
+                result["sr_settings"] = reply["settings"]
     return result
 
 
@@ -891,6 +904,11 @@ class HotSchedule:
             if reply.get("ok") is not True or reply.get("status") != "observed":
                 raise RuntimeError(f"Hot setting {method} query failed: {reply.get('reason')}")
             settings = reply["settings"]
+        elif method == "scene_feed":
+            reply = self.client.scene_feed("read", deadline=deadline)
+            if reply.get("ok") is not True or reply.get("status") != "complete":
+                raise RuntimeError(f"Hot setting scene query failed: {reply.get('reason')}")
+            settings = reply["scene_feed"]["requested"]
         # Standalone VFG/XeFG knobs are intentionally excluded from status.
         # A cached copy of the set receipt is not an independent readback.
         actual = settings.get(key)
@@ -1085,7 +1103,11 @@ def output_segments(path, report, rows):
 SOURCE_PROBES = ("BridgeInputRelay", "BridgeInputStatus")
 
 
-def decode(path, receipt, pid, *, source_pid=None):
+LAYER_PROBES = frozenset(("SceneLayerStagedProbe", "StandaloneXeFGGuideSource",
+                          "StandaloneXeFGGuideAccepted", "StandaloneFsrGenerate"))
+
+
+def decode(path, receipt, pid, *, source_pid=None, phase_sample=False):
     """Read raw QPC events. Only the source bridge may supply pump receipts."""
     if source_pid is not None and (not positive(source_pid) or source_pid == pid):
         raise ValueError("Expected a separate source process")
@@ -1099,6 +1121,9 @@ def decode(path, receipt, pid, *, source_pid=None):
               "Relay", "Owner", "SourceThread", "RemovalQpc",
               "pIDXGISwapChain", "Flags", "PhysicalSwapChain", "OutputLimitWaitCount", "HResult",
               *SL_POLICY, *VFG_POLICY, *reflex_timing._HOST}
+    # The extra submission details are diagnostic, independent of the
+    # optional image sample and of the PCL / DXGI join.
+    details = set(SL_RECEIPT + SL_GUIDES) - fields - frayxel_trace.FIELDS
     xml = ET.iterparse(path, events=("start", "end"))
     _, root = next(xml)
     for action, element in xml:
@@ -1123,6 +1148,18 @@ def decode(path, receipt, pid, *, source_pid=None):
             name = name.replace("ReflexStats", "PCLStats")
             if name not in ("PCLStatsInput", "PCLStatsEvent", "PCLStatsEventV3"):
                 continue
+        elif provider == fg_timing.VFG_PROVIDER and (name == "SceneConsumer" or name in LAYER_PROBES):
+            # Diagnostic only. Keep names as text and validate the sequence
+            # and output together, independently of the PCL/DXGI join.
+            timestamp = system.find(tag + "TimeCreated")
+            try:
+                qpc = integer(timestamp.get("RawTime")) if timestamp is not None else None
+            except ValueError:
+                continue
+            if positive(qpc):
+                props = {e.get("Name"): (e.text or "").strip() for e in element.findall(f"{tag}EventData/{tag}Data")}
+                events.append(dict(name=name, provider=provider, pid=event_pid, qpc=qpc, properties=props))
+            continue
         elif provider == fg_timing.VFG_PROVIDER:
             if name not in frayxel_trace.EVENTS and name not in (
                     "StreamlineCarrierPing", "StreamlineLatencyPing", "StandaloneXeFGStreamline",
@@ -1139,10 +1176,18 @@ def decode(path, receipt, pid, *, source_pid=None):
         properties = {}
         for entry in element.findall(f"{tag}EventData/{tag}Data"):
             key = entry.get("Name")
-            if key in fields or (key in frayxel_trace.FIELDS and (
+            detail = name == "StandaloneXeFGStreamline" and key in details
+            if detail or key in fields or (key in frayxel_trace.FIELDS and (
                     name in frayxel_trace.EVENTS or name == "StandaloneXeFGStreamline")):
                 value = (entry.text or "").strip()
-                properties[key] = int(value.lower() == "true") if value.lower() in ("true", "false") else integer(value)
+                if detail and key in SL_TEXT:
+                    properties[key] = value
+                    continue
+                try:
+                    properties[key] = int(value.lower() == "true") if value.lower() in ("true", "false") else integer(value)
+                except ValueError:
+                    if not detail:
+                        raise
         if provider == PCL and name != "PCLStatsInput" and not {"Marker", "FrameID"} <= properties.keys():
             raise ValueError("Unrecognized PCL event")
         if name == "StandaloneXeFGStreamline" and "Token" not in properties:
@@ -1295,6 +1340,114 @@ def software_probe_timings(result, events, source, roles):
                              for name in names})
 
 
+def sequence_summary(counts):
+    ranges = []
+    for sequence in sorted(counts):
+        if ranges and sequence == ranges[-1][1] + 1:
+            ranges[-1][1] = sequence
+        else:
+            ranges.append([sequence, sequence])
+    return dict(events=sum(counts.values()), unique_frames=len(counts), sequence_ranges=ranges)
+
+
+def scene_consumers(records):
+    """Count committed reads and distinct base frames in each consumer's own sequence domain."""
+    groups = defaultdict(lambda: defaultdict(Counter))
+    rejected = 0
+    for fields in records:
+        try:
+            output, device, view, generation, epoch, sequence = (
+                fg_timing.etw_int(fields.get(key)) for key in
+                ("Output", "OutputDevice", "OutputView", "OutputGeneration", "Epoch", "Sequence"))
+        except ValueError:
+            rejected += 1
+            continue
+        consumer, motion, depth = (fields.get(key) for key in ("Consumer", "Motion", "Depth"))
+        if (not all(n == 0 or positive(n) for n in (output, device, view))
+                or not all(positive(n) for n in (generation, epoch, sequence)) or not (consumer and motion and depth)):
+            rejected += 1
+            continue
+        groups[output, device, view, generation, epoch, consumer][motion, depth][sequence] += 1
+
+    readers = []
+    for (output, device, view, generation, epoch, consumer), sources in sorted(groups.items()):
+        pairs = []
+        seen = set()
+        for (motion, depth), counts in sorted(sources.items()):
+            seen.update(counts)
+            pairs.append(dict(motion=motion, depth=depth, **sequence_summary(counts)))
+        readers.append(dict(output=output, device=device, view=view, generation=generation, epoch=epoch,
+                            consumer=consumer, events=sum(p["events"] for p in pairs), unique_frames=len(seen),
+                            sources=pairs))
+    return dict(available=bool(readers), rejected=rejected, groups=readers)
+
+
+def scene_layers(records):
+    """Correlate optional clean pictures inside a single Carrier display epoch."""
+    def number(fields, key):
+        try:
+            return fg_timing.etw_int(fields.get(key))
+        except ValueError:
+            return None
+
+    def present(value):
+        return bool(value) if value == 0 or positive(value) else None
+
+    handoffs, selected = set(), set()
+    guides = {}
+    frames = defaultdict(lambda: defaultdict(Counter))
+    flags = {"true": True, "false": False, "1": True, "0": False}
+    names = ("nr_edited", "layer_color_changed", "scene_hudless", "scene_edited_hudless",
+             "sr_hudless", "sr_edited_hudless")
+    reasons, deliveries = Counter(), Counter()
+    for task, fields in records:
+        identity = number(fields, "Epoch"), number(fields, "Sequence")
+        version = number(fields, "ColorVersion")
+        if task == "SceneLayerStagedProbe":
+            reasons[fields.get("Reason") or "unknown"] += 1
+            image = number(fields, "Handoff")
+            if image and None not in identity:
+                handoffs.add((*identity, image))
+        elif task == "StandaloneXeFGGuideSource":
+            if version is None:
+                continue
+            images = tuple(number(fields, field) for field in
+                           ("SceneHudless", "SceneEditedHudless", "SrHudless", "SrEditedHudless"))
+            guide = (flags.get(str(fields.get("NrEdited")).lower()),
+                     flags.get(str(fields.get("LayerColorChanged")).lower()), *map(present, images))
+            edit = (*identity, version)
+            if guides.setdefault(edit, guide) != guide:
+                guides[edit] = None
+            if (*identity, images[0]) in handoffs:
+                selected.update((*edit, image) for image in images if image)
+        else:
+            fsr = task == "StandaloneFsrGenerate"
+            source = number(fields, "SourceHudless" if fsr else "InputHudless")
+            layer = number(fields, "Hudless" if fsr else "TaggedHudless")
+            success = not fsr or number(fields, "SdkResult") == 0
+            # A direct address or the same color edit links a particular
+            # handoff. A converted SDK tag alone cannot establish its source.
+            linked = bool(layer and source and ((*identity, source) in handoffs or
+                          (*identity, version, source) in selected))
+            key = ("fsr" if fsr else "xefg", number(fields, "BaseFormat"), number(fields, "HudlessFormat"),
+                   number(fields, "ColorSpace" if fsr else "OutputColorSpace"), bool(layer), linked, success)
+            deliveries[key] += 1
+            epoch, sequence = identity
+            if positive(epoch) and positive(sequence):
+                guide = None if fsr else guides.get((*identity, version))
+                frames[key][epoch, present(source), guide][sequence] += 1
+
+    def delivery(key, events):
+        backend, base, h, space, tagged, linked, ok = key
+        groups = [dict(epoch=epoch, input_hudless=source, guide=dict(zip(names, guide)) if guide else None,
+                       **sequence_summary(counts)) for (epoch, source, guide), counts in frames[key].items()]
+        return dict(backend=backend, base_format=base, layer_format=h, color_space=space,
+                    layer=tagged, linked=linked, sdk_success=ok, events=events, frames=groups)
+
+    return dict(probes=sum(reasons.values()), reasons=dict(reasons), handoffs=len(handoffs),
+                deliveries=[delivery(key, n) for key, n in deliveries.items()])
+
+
 def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
     """Require one successful DXGI call and its unambiguous NPM1 whole-refresh receipt."""
     if isinstance(packets, dict):
@@ -1318,7 +1471,16 @@ def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
     if any(e["pid"] != identity["output_pid"] for e in pcl):
         raise ValueError("Unexpected PCL process")
     inputs, dxgi, source, missing = [], [], [], 0
+    scene, layers = [], []
     for event in events:
+        if event["name"] == "SceneConsumer" or event["name"] in LAYER_PROBES:
+            if (event["pid"] == identity["output_pid"] and event["provider"] == fg_timing.VFG_PROVIDER
+                    and first <= event["qpc"] < last):
+                if event["name"] == "SceneConsumer":
+                    scene.append(event["properties"])
+                else:
+                    layers.append((event["name"], event["properties"]))
+            continue
         if not rows[0]["source_qpc"] <= event["qpc"] < last:
             continue
         if event["name"] in SOURCE_PROBES:
@@ -1360,6 +1522,8 @@ def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
     result["frayxel"] = frayxel_trace.analyze(events, pid=identity["output_pid"], provider=fg_timing.VFG_PROVIDER,
                                               start=first, end=last, display_groups=result["groups"],
                                               hot_settings=hot_settings)
+    result["scene_consumers"] = scene_consumers(scene)
+    result["scene_layers"] = scene_layers(layers)
     result["software_probe"] = software_probe_timings(result, inputs, source, roles)
     # DXGI arguments, SDK policy and actual scans are independent observations.
     def policies(records, keys):
@@ -1368,16 +1532,45 @@ def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
 
     physical = packets[0].chain
     sdk, vfg, presents = [], [], []
+    submissions = defaultdict(list)
     for event in inputs:
         p = event["properties"]
-        if event["name"] == "StandaloneXeFGStreamline" and p.get("Result") == 0 and p.get("Confirmed"):
-            sdk.append(p)
+        if event["name"] == "StandaloneXeFGStreamline":
+            if event["qpc"] >= first:
+                submissions[tuple(p.get(k) for k in SL_RECEIPT)].append(p)
+            if p.get("Result") == 0 and p.get("Confirmed"):
+                sdk.append(p)
         elif (event["name"] == "StandaloneVfgDx12Present" and p.get("HResult") == 0
               and p.get("PhysicalSwapChain") == physical):
             vfg.append(p)
         elif (event["provider"] == "DXGI" and event["id"] == 42 and event["qpc"] in matched
               and p.get("pIDXGISwapChain") == physical):
             presents.append(p)
+    # Only these diagnostics share the SceneConsumer window. The existing
+    # SDK policy and marker correlation keep the earlier input boundary.
+    states = []
+    total = confirmed = guided = 0
+    for key, calls in submissions.items():
+        state = dict(zip(SL_RECEIPT, key), samples=len(calls))
+        total += len(calls)
+        if state["Result"] == 0 and state["Confirmed"] == 1:
+            confirmed += len(calls)
+        else:
+            state["unconfirmed"] = [{k: p.get(k) for k in ("Epoch", "Sequence", "Token")} for p in calls]
+        if state["Tagged"] == 1 and state["ColorOnly"] == 0:
+            guides = []
+            for p in calls:
+                values = {k: p.get(k) for k in SL_GUIDES}
+                if values["GuideClipToPrevious"] != 1:
+                    values["GuideClip8Q"] = None
+                if any(v is not None for v in values.values()):
+                    guides.append(values)
+            if guides:
+                state["guides"] = policies(guides, SL_GUIDES)
+                guided += len(guides)
+        states.append(state)
+    result["streamline_receipts"] = dict(available=bool(total), events=total, confirmed=confirmed,
+                                         guide_samples=guided, states=states)
     waits = [p["OutputLimitWaitCount"] for p in vfg if p.get("OutputLimitWaitCount") is not None]
     # Diagnostic stages only. None of them can substitute for a PCL echo or
     # prove that the source thread removed the forwarded window message.
@@ -1406,7 +1599,7 @@ def analyze_reflex(session, rows, packets, events, pcl, *, hot_settings=()):
     return result
 
 
-def export_reflex(work, receipt, session, rows, packets, *, hot_settings=()):
+def export_reflex(work, receipt, session, rows, packets, *, hot_settings=(), phase=None):
     etl = work / "vfg-display.etl"
     if (not receipt.get("stopped") or receipt.get("etl_sha256") != runner.sha(etl)
             or receipt["pid"] != session["processor_pid"] or receipt["hwnd"] != session["output_window"]
@@ -1420,8 +1613,41 @@ def export_reflex(work, receipt, session, rows, packets, *, hot_settings=()):
                                     size_limit=fg_timing.TRACERPT_XML_LIMIT)
     if code:
         raise subprocess.CalledProcessError(code, command)
-    events, pcl = decode(xml, receipt, session["processor_pid"], source_pid=session["source_pid"])
+    events, pcl = decode(xml, receipt, session["processor_pid"], source_pid=session["source_pid"], phase_sample=bool(phase))
+    if phase:
+        margin = session["frequency"] // 4
+        window = [e for e in events if e["pid"] == session["processor_pid"]
+                  and e["name"] in ("SceneConsumer", "StandaloneXeFGStreamline")
+                  and phase["start"] - margin <= e["qpc"] <= phase["end"] + margin]
+        write_json(work.parent / "phase_events.json", dict(capture_id=phase["capture_id"],
+                   etl_sha256=receipt["etl_sha256"], events=window))
     return analyze_reflex(session, rows, packets, events, pcl, hot_settings=hot_settings)
+
+
+def sample_camera(directory, feed, source, output, child, end, settings):
+    from phase_capture import record_batch
+
+    stop = time.monotonic() + (end - clock()) / feed.hz - .25
+
+    def check():
+        if child.poll() is not None or time.monotonic() >= stop:
+            raise TimeoutError("Phase sample outside the monitored fixture")
+        feed.poll()
+        check_windows(source, output, feed)
+
+    # Aim at the same edge sweep. Only the source CSV stamp and actual QPC joins identify a sample.
+    while True:
+        check()
+        last = max(feed.frames, key=lambda r: r["source_qpc"])
+        remaining = (last["source_qpc"] - clock()) / feed.hz + (801 - last["sequence"]) / 60
+        if remaining <= 0:
+            break
+        time.sleep(min(.05, remaining))
+    if remaining < -.075 or stop - time.monotonic() < 2:
+        raise TimeoutError("Camera sweep not inside the sample interval")
+    client = Client(output["pid"], str(output["created"]), timeout=2)
+    return record_batch(client, output, directory, directory, "carrier_phases", settings,
+                        12, {"x": 384, "y": 222}, [], stop, check, time.sleep)
 
 
 def collect(args, directory, report):
@@ -1448,8 +1674,25 @@ def collect(args, directory, report):
                                     display_epoch=feed.epoch)
         report.update(source=source, output=output, session=feed.session, display_epoch=feed.epoch,
                       diagnostics=str(args.jsonl), dev_before=status(output, args.dev))
-        if report.get("hot_settings"):
+        phase = getattr(args, "phase_sample", False)
+        if phase and (not args.reflex or args.dev != "required" or expected or protected or args.hot_settings):
+            raise ValueError("A phase sample requires the fixed DEV camera fixture and Reflex")
+        if report.get("hot_settings") or phase:
             check_hot_fixture(args, directory, report)
+        if phase:
+            request = read(directory.parent / "request.json")
+            settings = request["configuration"]
+            required = dict(NRIndependentFGBackend=3, NRDLSSMFGModel=1, NRDLSSMFGMultiplier=2,
+                            NRIndependentFG=1, NRMotionEstimator=1)
+            stages = settings.get("NeuralUplift"), settings.get("NRUnifiedDLSSSR")
+            state = report["dev_before"]
+            if ("--camera-phase" not in request["arguments"]
+                    or stages not in ((1, 1), (0, 0)) or settings.get("NRVideoSRMode", 0) != 0
+                    or any(settings.get(k) != v for k, v in required.items())
+                    or state["scene_feed"]["requested"]["NRSceneFeed"] != settings["NRSceneFeed"]
+                    or state["fg"]["streamline"]["installed_model"] != 1):
+                raise ValueError("Expected the fixed 2x XeSS-FG camera fixture")
+            report.update(sample_kind="camera_phases", steady_state=False)
         work = directory / "work"
         write_json(directory / "owner.json", dict(source=source, output=output, session=feed.session))
         with ExitStack() as recording:
@@ -1487,6 +1730,8 @@ def collect(args, directory, report):
                    if report.get("hot_settings") else None)
             wake = hot.events[0]["target_qpc"] if hot else end
             write_json(directory / "ready.json", report)
+            if phase:
+                report["phase_sample"] = sample_camera(directory, feed, source, output, child, end, settings)
             while True:
                 remaining = (wake - clock()) / hz
                 if remaining > 0:
@@ -1540,17 +1785,19 @@ def collect(args, directory, report):
             report["hot_intervals"] = hot_intervals(report, rows, packets)
             report["presentmon"].update(steady_state=False, displayed_content_per_base=None)
     if args.reflex:
-        analysis = export_reflex(work, receipt, feed.session, rows, packets, hot_settings=report.get("hot_settings", ()))
+        analysis = export_reflex(work, receipt, feed.session, rows, packets, hot_settings=report.get("hot_settings", ()),
+                                 phase=report.get("phase_sample"))
         write_json(directory / "reflex.json", analysis)
         if "segments" in analysis:
             report["reflex"] = dict(scope=analysis["scope"], steady_state=False, counts=analysis["counts"],
                                     segments=[{k: part[k] for k in ("identity", "chain", "start_qpc", "end_qpc",
-                                                                    "counts", "receipt_mismatches", "hardware_dxgi")}
+                                                                    "counts", "receipt_mismatches", "hardware_dxgi",
+                                                                    "scene_consumers", "scene_layers")}
                                               for part in analysis["segments"]])
         else:
             report["reflex"] = {key: analysis[key] for key in ("counts", "events", "rejected", "hardware_dxgi", "dxgi_join",
                                                               "receipt_mismatches", "periods", "policy", "probe_route",
-                                                              "software_probe", "frayxel")}
+                                                              "software_probe", "frayxel", "scene_consumers", "scene_layers")}
         observed = analysis["counts"]["linked"] > 0
         report["reflex"].update(available=observed, status="observed_samples" if observed else "insufficient_evidence")
 
@@ -1875,6 +2122,7 @@ def main():
     parser.add_argument("--dev", choices=("optional", "required", "off"), default="optional")
     parser.add_argument("--hot-setting", action="append", dest="hot_settings", default=[],
                         help="Active DEV pipeline only. Repeat seconds:setting=value in increasing order.")
+    parser.add_argument("--phase-sample", action="store_true", help="Read 12 phase groups from the fixed DX11 camera fixture")
     parser.add_argument("--observe-rebind", action="store_true", help="Separate confirmed Carrier output epochs")
     parser.add_argument("--reflex", action="store_true", help="Enable PCL and a separate Reflex ETW trace")
     args = parser.parse_args()

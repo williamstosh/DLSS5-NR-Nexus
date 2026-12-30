@@ -24,7 +24,8 @@ param(
     [ValidateSet('Software','NativeGpu','NativeNgx','CandidateAcceptance')][string]$Mode = 'Software',
     [string]$OutputDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) ('tmp/release-preflight/' + [guid]::NewGuid().ToString('N'))),
     [string]$ReuseAllOutputDirectory,
-    [string]$ResumeFrom,
+    [string[]]$ResumeFrom,
+    [string]$FinalizationSuiteDirectory,
     [string]$BuildProject = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.vcxproj'),
     [string]$ShaderIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.include'),
     [switch]$RefreshChangedAll,
@@ -124,6 +125,8 @@ function Write-IndependentCheckpoint([string]$Directory, [string]$Fingerprint, [
 }
 
 $resumeFg = $null
+$resumeCandidates = @($ResumeFrom | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath($_) } | Select-Object -Unique)
+$ResumeFrom = if ($resumeCandidates.Count) { $resumeCandidates[0] }
 if ($RefreshChangedAll -and (!$ResumeFrom -or $Mode -cne 'Software' -or $ReuseAllOutputDirectory)) {
     throw '-RefreshChangedAll requires a prior Software checkpoint and a new All output.'
 }
@@ -153,6 +156,7 @@ if ($ResumeFrom) {
         }
     }
     if (!$sameSetup) { $resumeFg = $null }
+    if (!$ReuseAllOutputDirectory -and !$RefreshUi -and ($resumeCandidates.Count -gt 1 -or $prior.sourceCommit -cne (& git --no-optional-locks -C $repo rev-parse HEAD).Trim())) { $RefreshChangedAll = $true }
     if ($RefreshUi) {
         if (!$origin -or !$origin['directory'] -or ($ReuseAllOutputDirectory -and
                 [IO.Path]::GetFullPath($ReuseAllOutputDirectory) -ine [IO.Path]::GetFullPath($origin.directory))) {
@@ -188,6 +192,7 @@ $nativeCases = @('stage-chain','stage-resolution','same-stage-resolution','rende
     'native-guide-contract','native-present-decision','present-chain',
     'nr-edit-reuse-contracts','nr-edit-reuse-xefg-contracts')
 $bridgeCases = @('stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution')
+$corePlan = if ($Mode -ceq 'Software') { & (Join-Path $PSScriptRoot 'ci-core.ps1') -PlanOnly }
 $summary = [ordered]@{
     schema='nr-nexus-local-preflight/1'; mode=$Mode; sourceCommit=$source
     workingTreeFiles=@(& git --no-optional-locks -C $repo diff --name-only)
@@ -223,7 +228,7 @@ try {
         @{directory=$all;setup=$setup} | ConvertTo-Json | Set-Content -LiteralPath $originPath -Encoding utf8
         if (-not $ReuseAllOutputDirectory) {
             $arguments = @{Suite=@('all');SoftwareOnly=$true;UiPreview='None';OutputDirectory=$all
-                RetentionMode='Standard';DevControlMode='Off'}
+                RetentionMode='Standard';DevControlMode='Off';OrdinaryAllOnly=$true}
             if ($PythonExecutable) { $arguments.PythonExecutable = $PythonExecutable }
             if ($VulkanIncludeDirectory) { $arguments.VulkanIncludeDirectory = $VulkanIncludeDirectory }
             if ($ResumeFrom -and $sameSetup -and $resumeAll -eq (Join-Path $ResumeFrom 'all')) {
@@ -231,10 +236,11 @@ try {
                 if (Test-Path -LiteralPath $oldMarker -PathType Leaf) {
                     $oldAllStatus = (Get-Content -LiteralPath $oldMarker -Raw | ConvertFrom-Json -AsHashtable).status
                     if ($oldAllStatus -ceq 'Failed' -or ($RefreshChangedAll -and $oldAllStatus -ceq 'Passed')) {
-                        $arguments.ResumeSoftwareAll = $ResumeFrom
+                        $arguments.ResumeSoftwareAll = $resumeCandidates
                     }
                 }
             }
+            if ($resumeCandidates.Count -gt 1 -and !$arguments.ContainsKey('ResumeSoftwareAll')) { $arguments.ResumeSoftwareAll = $resumeCandidates }
             & (Join-Path $PSScriptRoot 'run-tests.ps1') @arguments @compileInputs
         }
         $allState = Get-Content (Join-Path $all 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -244,13 +250,15 @@ try {
         & git --no-optional-locks -C $repo diff --quiet $allState.sourceCommit $source -- tools/run-tests.ps1 tests/test-support.ps1
         if ($LASTEXITCODE -ne 0) { throw 'Suite all runner changed; run a fresh all precheck.' }
         $partialAllSuites = @{}
+        $partialAllProofs = @{}
         $partialAllCheckpoint = $null
         $partialAllOrigin = $null
         $partialAllRecord = Join-Path $all 'resumed-suites.json'
         if (Test-Path -LiteralPath $partialAllRecord -PathType Leaf) {
             $partial = Get-Content -LiteralPath $partialAllRecord -Raw | ConvertFrom-Json -AsHashtable
             $partialAllSuites = $partial.suites
-            $partialAllCheckpoint = $partial.checkpoint
+            $partialAllProofs = $partial['proofs']
+            $partialAllCheckpoint = if ($partial['checkpoints']) { @($partial.checkpoints) } else { @($partial.checkpoint) }
             $partialAllOrigin = Get-ReleaseAllResumeOrigin $partialAllCheckpoint $repo $setup
         }
         $uiOrigin = $null
@@ -309,6 +317,7 @@ try {
         if ($differentUi) { [void]$partialAllSuites.Remove('ui') }
         $verified = @{}
         $checkoutEquivalent = @{}
+        $cleanedFixtureOutputs = @{}
         $pairReaderPath = Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'
         $pairReaderHashes = if ($ReuseAllOutputDirectory) { @(Get-ReleasePairReaderHashes $repo $allState.sourceCommit) } else { @() }
         $partialManifestPaths = @{}
@@ -323,10 +332,12 @@ try {
             if ($suite -cnotmatch '^[a-z][a-z0-9-]*$' -or $suite -cne (Split-Path $dir -Leaf)) {
                 throw "Resumed All suite key differs from its original directory: $suite"
             }
-            $unchangedSource = Read-ReleaseAllPassedSuite $partialAllOrigin $suite $verified
-            if (!$unchangedSource -or $unchangedSource -ine $dir) { throw "Unusable resumed All suite: $dir" }
+            $suiteOrigin = @($partialAllOrigin | Where-Object { (Join-Path $_.path $suite) -ieq $dir } | Select-Object -First 1)
+            if (!$suiteOrigin) { throw "Unusable resumed All suite origin: $dir" }
+            $suiteOrigin = $suiteOrigin[0].Clone(); $suiteOrigin['allowRunnerExecution'] = [bool]$partialAllProofs[$suite].arguments
+            if (!$partialAllProofs -or !$partialAllProofs[$suite] -or $dir -ine (Read-ReleaseAllPassedSuite -Origin $partialAllOrigin -Suite $suite -Verified $verified -Proof $partialAllProofs[$suite] -SelectedPath $dir)) { throw "Resumed All proof differs: $suite" }
             foreach ($manifest in Get-ChildItem -LiteralPath $dir -Filter '*inputs.json' -File -Recurse) {
-                $partialManifestPaths[$manifest.FullName] = Get-ReleaseAllSuiteOrigin $partialAllOrigin $suite
+                $partialManifestPaths[$manifest.FullName] = $suiteOrigin
                 $inputFiles += $manifest
             }
         }
@@ -335,8 +346,20 @@ try {
         foreach ($file in $inputFiles) {
             $data = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json -AsHashtable
             $inputs = if ($data -is [Collections.IDictionary]) { $data['inputs'] } else { $data }
+            if ($partialManifestPaths[$file.FullName]) {
+                if (!(Test-ReleaseAllManifestInputs @($inputs) $verified $partialManifestPaths[$file.FullName] $file.FullName)) { throw "Resumed All inputs changed: $($file.FullName)" }
+                continue
+            }
             foreach ($inputRecord in $inputs) {
                 if (-not $inputRecord.path -or -not $inputRecord.sha256) { throw "Unsupported input record: $($file.Name)" }
+                if (!(Test-Path -LiteralPath $inputRecord.path -PathType Leaf)) {
+                    $manifestOrigin = $partialManifestPaths[$file.FullName]
+                    $inputCommit = if ($manifestOrigin) { $manifestOrigin.commit } else { $allState.sourceCommit }
+                    $cleaned = Get-ReleaseAllCleanedFixtureOutput $file.FullName $inputRecord $inputCommit
+                    if (!$cleaned) { throw "Suite all input missing: $($inputRecord.path)" }
+                    $cleanedFixtureOutputs[$inputRecord.path] = $cleaned
+                    continue
+                }
                 if (-not $verified.ContainsKey($inputRecord.path)) {
                     $verified[$inputRecord.path] = (Get-FileHash -LiteralPath $inputRecord.path).Hash
                 }
@@ -382,7 +405,7 @@ try {
                 }
             }
         }
-        $summary['allEvidence'] = @{directory=$all;sourceCommit=$allState.sourceCommit;reused=[bool]$ReuseAllOutputDirectory;verifiedInputs=$verified.Count;checkoutLineEndingsOnly=@($checkoutEquivalent.Keys);fgDirectory=$fgDirectory;refreshedFg=[bool]$RefreshFg;uiDirectory=$uiDirectory;refreshedUi=[bool]$RefreshUi;uiRefreshOrigin=$uiOrigin;resumedSuites=$partialAllSuites}
+        $summary['allEvidence'] = @{directory=$all;sourceCommit=$allState.sourceCommit;reused=[bool]$ReuseAllOutputDirectory;verifiedInputs=$verified.Count;cleanedFixtureOutputs=@($cleanedFixtureOutputs.Values);checkoutLineEndingsOnly=@($checkoutEquivalent.Keys);fgDirectory=$fgDirectory;refreshedFg=[bool]$RefreshFg;uiDirectory=$uiDirectory;refreshedUi=[bool]$RefreshUi;uiRefreshOrigin=$uiOrigin;resumedSuites=$partialAllSuites}
         $required = @('report','ui','presets','unicode-input','branding','native','sdr-policy','lastgasp',
             'hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask',
             'fg-xefg','fg-native','lifecycle','bridge-motion','stage-plan','edit-reuse-policy',
@@ -400,8 +423,8 @@ try {
                 $reusableSuites[$suite] = $directory
             }
         }
-        foreach ($suite in @('update','update-lifecycle')) {
-            $reusableSuites[$suite] = Join-Path $all $suite
+        foreach ($suite in @($corePlan.suites + 'update' + 'update-lifecycle' | Select-Object -Unique)) {
+            if (!$reusableSuites[$suite]) { $reusableSuites[$suite] = Join-Path $all $suite }
         }
         foreach ($suite in $partialAllSuites.Keys) { $reusableSuites[$suite] = $partialAllSuites[$suite] }
         $vulkan = $checks | Where-Object name -EQ 'all/vulkan-control-mask'
@@ -415,43 +438,39 @@ try {
             throw 'Required default FG Debug Layer/InfoQueue validation is absent; not a passed graphics-state check.'
         }
         $extra = Initialize-TestOutput (Join-Path $OutputDirectory 'independent')
-        $plan = @($nativeCases | ForEach-Object { @{name="fg/$_";log="fg-$_";exe=(Join-Path $fgDirectory 'fg_native_tests.exe');arguments=@("--$_");evidence=$(if ($_ -in @('source-lifecycle','native-reflex-shared-sleep')) {'CPU'} else {'WARP+MOCK'})} })
+        $plan = @(@($nativeCases + $corePlan.fgCases | Select-Object -Unique) | ForEach-Object { @{name="fg/$_";log="fg-$_";exe=(Join-Path $fgDirectory 'fg_native_tests.exe');arguments=@("--$_");evidence=$(if ($_ -in @('source-lifecycle','native-reflex-shared-sleep')) {'CPU'} else {'WARP+MOCK'})} })
         $plan += @($bridgeCases | ForEach-Object { @{name="bridge/$_";log="bridge-$_";exe=(Join-Path $bridgeDirectory 'd3d11_bridge_motion_tests.exe');arguments=@('--warp',"--$_");evidence='WARP+MOCK'} })
         foreach ($case in $plan) { $checks.Add(@{name=$case.name;status='NotRun';reason='not reached';evidence=$case.evidence}) }
         $reusableCases = @{}
         $runnerHashes = @((Get-FileHash -LiteralPath $PSCommandPath).Hash,
             (Get-FileHash -LiteralPath (Join-Path $repo 'tests/test-support.ps1')).Hash)
-        $priorRunnerHashes = @()
-        if ($ResumeFrom -and $sameSetup -and $all -eq $resumeAll -and $prior.sourceCommit -cmatch '^[0-9a-f]{40}$') {
-            $previousScript = @(& git --no-optional-locks -C $repo show "$($prior.sourceCommit):tools/run-release-preflight.ps1")
-            if ($LASTEXITCODE -eq 0 -and $previousScript.Count) {
-                # The runner SHA is a coarse guard. Recover old fingerprints
-                # only when the actual independent plan and invocation are unchanged.
-                $oldText = ($previousScript -join "`n") + "`n"
-                $nowText = [IO.File]::ReadAllText($PSCommandPath).Replace("`r`n","`n")
-                $marker = '        $runtimeIdentity = [ordered]@{'
-                $oldStart = $oldText.LastIndexOf($marker)
-                $oldCore = $oldText.Substring($oldStart, $oldText.LastIndexOf('        $extraOutcome =')-$oldStart)
-                $nowStart = $nowText.LastIndexOf($marker)
-                $nowCore = $nowText.Substring($nowStart, $nowText.LastIndexOf('        $extraOutcome =')-$nowStart)
-                $start = '        $extra = Initialize-TestOutput'
-                $end = '        $runnerHashes ='
-                function Get-IndependentPlan([string]$Text) {
-                    $from = $Text.IndexOf($start); $to = $Text.IndexOf($end, $from)
-                    return $Text.Substring($from, $to-$from)
+        # The case fingerprint binds exact executable/manifest bytes, argv and
+        # environment. Recover each predecessor's actual runner hash, rather
+        # than invalidating a completed case because orchestration changed.
+        $priorRunners = @(foreach ($checkpointRoot in $resumeCandidates) {
+            try {
+                $resultFile = Join-Path $checkpointRoot 'result.json'
+                $record = if (Test-Path -LiteralPath $resultFile -PathType Leaf) {
+                    Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json -AsHashtable
+                } else {
+                    # An interrupted aggregate can still contain completed
+                    # individual checkpoints with exact fingerprint/log hashes.
+                    $state = Get-Content -LiteralPath (Join-Path $checkpointRoot 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+                    if ([IO.Path]::GetFileName($state.entry) -cne 'run-release-preflight.ps1' -or
+                        !(Test-Path -LiteralPath (Join-Path $checkpointRoot 'all-origin.json') -PathType Leaf)) { continue }
+                    @{sourceCommit=$state.sourceCommit;mode='Software';checks=@();entrySha256=$null}
                 }
-                $first = $nowCore.IndexOf('                if (!$checkpoint -and $priorRunnerHashes.Count) {')
-                $next = $nowCore.IndexOf("`n                if ("+'$checkpoint'+') {', $first)
-                $normalized = $nowCore.Remove($first, $next-$first+1)
-                if (($normalized -ceq $oldCore) -and (Get-IndependentPlan $oldText) -ceq (Get-IndependentPlan $nowText)) {
-                    $priorResultBody = Get-Content -LiteralPath (Join-Path $ResumeFrom 'result.json') -Raw | ConvertFrom-Json -AsHashtable
-                    $originalSha = [string]$priorResultBody.entrySha256
-                    $priorRunnerHashes = @($oldText,$oldText.Replace("`n","`r`n") | ForEach-Object {
-                        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_)))
-                    } | Where-Object { $_ -ceq $originalSha })
+                if ($record.sourceCommit -cnotmatch '^[0-9a-f]{40}$' -or $record.mode -cne 'Software') { continue }
+                & git --no-optional-locks -C $repo merge-base --is-ancestor $record.sourceCommit $source
+                if ($LASTEXITCODE -ne 0) { continue }
+                $body = Get-ReleaseAllCommitBlob $repo $record.sourceCommit 'tools/run-release-preflight.ps1'
+                $text = [Text.Encoding]::UTF8.GetString($body).Replace("`r`n","`n")
+                $hashes = @($text,$text.Replace("`n","`r`n") | ForEach-Object { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_))) })
+                foreach ($hash in @($hashes | Select-Object -Unique)) {
+                    if (!$record.entrySha256 -or $hash -ceq $record.entrySha256) { @{root=$checkpointRoot;hash=$hash;checks=$record.checks} }
                 }
-            }
-        }
+            } catch { Write-Host "Ignoring incomplete independent checkpoint: $checkpointRoot" }
+        })
         $runtimeIdentity = [ordered]@{
             os=[Environment]::OSVersion.VersionString
             architecture=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
@@ -480,28 +499,47 @@ try {
                 $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
                     [Text.Encoding]::UTF8.GetBytes($identityJson)))
                 $record['executableSha256'] = $caseInputs[$case.exe][0]
-                $oldCase = if ($ResumeFrom) { Join-Path $ResumeFrom "independent/$($case.log)" }
-                $checkpoint = Read-IndependentCheckpoint $oldCase $fingerprint
-                if (!$checkpoint -and $priorRunnerHashes.Count) {
-                    $priorFingerprints = @(foreach ($oldHash in $priorRunnerHashes) {
-                        $oldIdentity = ConvertTo-Json -InputObject @($case.name,$case.arguments,
-                            @($oldHash,$runnerHashes[1]),$runtimeIdentity,$caseInputs[$case.exe]) -Compress -Depth 5
-                        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($oldIdentity)))
-                    })
-                    foreach ($priorFingerprint in $priorFingerprints) {
-                        $checkpoint = Read-IndependentCheckpoint $oldCase $priorFingerprint
-                        if ($checkpoint) { break }
+                $record['inputsSha256'] = $caseInputs[$case.exe][1]
+                $record['arguments'] = $case.arguments
+                $caseName = $case.name.Substring($case.name.IndexOf('/')+1)
+                $suiteDir = Split-Path -Parent $case.exe
+                $suiteIdentity = (Get-Content -LiteralPath (Join-Path $suiteDir 'result.json') -Raw | ConvertFrom-Json -AsHashtable).buildIdentity
+                $existingLog = Join-Path $suiteDir $(if ($case.name.StartsWith('bridge/')) { "warp-$caseName.stdout.log" } else { "$caseName.stdout.log" })
+                if ($suiteIdentity.cases -ccontains $caseName -and $suiteIdentity.mode -ceq 'Off' -and $suiteIdentity.softwareOnly -and (Test-Path -LiteralPath $existingLog -PathType Leaf)) {
+                    $record.logs = $suiteDir; $record['stdout'] = $existingLog; $record['stdoutSha256'] = (Get-FileHash -LiteralPath $existingLog).Hash; $record['directSuiteLog'] = $true
+                    $record['sourceCommit'] = $suiteIdentity.source.commit; $record['reusedFrom'] = $suiteDir
+                    Complete-TestOutput $caseOutput
+                    $record.status = 'Passed'; [void]$record.Remove('reason')
+                    if ($case.name.StartsWith('fg/')) { $reusableCases[$caseName] = $record }
+                    continue
+                }
+                $checkpoint = $null
+                foreach ($priorRunner in $priorRunners) {
+                    $oldCase = Join-Path $priorRunner.root "independent/$($case.log)"
+                    $priorCase = @($priorRunner.checks | Where-Object { $_.name -ceq $case.name -and $_.status -ceq 'Passed' })
+                    if ($priorCase.Count -eq 1 -and $priorCase[0]['checkpointIdentity'] -and $priorCase[0].executableSha256 -ceq $caseInputs[$case.exe][0] -and $priorCase[0].inputsSha256 -ceq $caseInputs[$case.exe][1] -and (ConvertTo-Json -InputObject @($priorCase[0].arguments) -Compress) -ceq (ConvertTo-Json -InputObject @($case.arguments) -Compress)) {
+                        $linkedCase = $priorCase[0].logs
+                        $linkedRoot = Split-Path -Parent (Split-Path -Parent $linkedCase)
+                        $linkedRunner = @($priorRunners | Where-Object root -IEQ $linkedRoot | Select-Object -First 1)
+                        if ($linkedRunner) { $oldCase = $linkedCase; $priorRunner = $linkedRunner[0] }
                     }
+                    $oldIdentity = ConvertTo-Json -InputObject @($case.name,$case.arguments,
+                        @($priorRunner.hash,$runnerHashes[1]),$runtimeIdentity,$caseInputs[$case.exe]) -Compress -Depth 5
+                    $oldFingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($oldIdentity)))
+                    $checkpoint = Read-IndependentCheckpoint $oldCase $oldFingerprint
+                    if ($checkpoint) { break }
                 }
                 if ($checkpoint) {
-                    foreach ($name in @('test.stdout.log','test.stderr.log')) {
-                        Copy-Item -LiteralPath (Join-Path $oldCase $name) -Destination (Join-Path $caseOutput $name)
-                    }
+                    $record.logs = $oldCase
                     $record['reusedFrom'] = $oldCase
+                    $record['sourceCommit'] = $checkpoint.sourceCommit
+                    $record['checkpointIdentity'] = $checkpoint.identity
                 } else {
                     Invoke-TestProcess $case.exe $caseOutput 'test' $case.arguments -TimeoutMilliseconds 180000
+                    Write-IndependentCheckpoint $caseOutput $fingerprint $source
+                    $record['sourceCommit'] = $source
+                    $record['checkpointIdentity'] = $fingerprint
                 }
-                Write-IndependentCheckpoint $caseOutput $fingerprint $(if ($checkpoint) { $checkpoint.sourceCommit } else { $source })
                 Complete-TestOutput $caseOutput
                 $record.status = 'Passed'; [void]$record.Remove('reason')
                 if ($case.name.StartsWith('fg/')) { $reusableCases[$case.name.Substring(3)] = $record }
@@ -520,20 +558,70 @@ try {
         }
         if ($extraOutcome -eq 'Failed') { throw 'Independent preflight cases failed; see individual results.' }
 
+        function Get-LocalCiFixtureInputs([string]$Entry) {
+            $pending = [Collections.Generic.Queue[string]]::new()
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $pending.Enqueue($Entry)
+            while ($pending.Count) {
+                $file = [IO.Path]::GetFullPath($pending.Dequeue())
+                if (!$file.StartsWith($repo + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) -or
+                    !(Test-Path -LiteralPath $file -PathType Leaf)) { return }
+                if (!$seen.Add($file)) { continue }
+                $text = [IO.File]::ReadAllText($file)
+                foreach ($line in @($text -split "\r?\n" | Where-Object { $_ -match '^\s*\.\s+' })) {
+                    # Literal dot-source closure of these actual test scripts.
+                    if ($line -notmatch '^\s*\.\s+\(Join-Path\s+\$(PSScriptRoot|root|repo)\s+''([^'']+)''\)') { return }
+                    $base = if ($Matches[1] -ieq 'PSScriptRoot') { Split-Path -Parent $file } else { $repo }
+                    $pending.Enqueue((Join-Path $base $Matches[2]))
+                }
+            }
+            @($seen | ForEach-Object { [IO.Path]::GetRelativePath($repo,$_) })
+        }
         foreach ($test in @('evidence','publishing')) {
             $directory = Join-Path $OutputDirectory "ci-$test"
-            & (Join-Path $repo "tests/run-ci-$test-tests.ps1") -OutputDirectory $directory
-            $resultPath = Join-Path $directory 'result.json'
+            $entry = Join-Path $repo "tests/run-ci-$test-tests.ps1"
+            $fixtureInputs = @(Get-LocalCiFixtureInputs $entry)
+            $candidate = $null
+            $candidateSource = $source
+            if ($fixtureInputs.Count) {
+                foreach ($checkpointRoot in $resumeCandidates) {
+                    $old = Join-Path $checkpointRoot "ci-$test"
+                    try {
+                        Assert-TestArtifactPath $old
+                        $state = Get-Content -LiteralPath (Join-Path $old 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+                        $result = Get-Content -LiteralPath (Join-Path $old 'result.json') -Raw | ConvertFrom-Json -AsHashtable
+                        if ($state.status -cne 'Passed' -or $state.entry -ine $entry -or $result.status -cne 'Passed' -or !$result.checks.Count) { continue }
+                        & git --no-optional-locks -C $repo merge-base --is-ancestor $state.sourceCommit $source
+                        if ($LASTEXITCODE -ne 0) { continue }
+                        & git --no-optional-locks -C $repo diff --quiet $state.sourceCommit $source -- @fixtureInputs
+                        if ($LASTEXITCODE -eq 0) { $candidate=$old; $candidateSource=$state.sourceCommit;break }
+                    } catch { continue }
+                }
+            }
+            if (!$candidate) {
+                & $entry -OutputDirectory $directory
+                $candidate = $directory
+            }
+            $resultPath = Join-Path $candidate 'result.json'
             $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json -AsHashtable
             if ($result.status -cne 'Passed') { throw "Local CI $test tests did not pass." }
-            $checks.Add(@{name="ci/$test";status='Passed';sourceCommit=$source;evidence=$resultPath
-                evidenceSha256=(Get-FileHash -LiteralPath $resultPath).Hash})
+            $checks.Add(@{name="ci/$test";status='Passed';sourceCommit=$candidateSource;evidence=$resultPath
+                evidenceSha256=(Get-FileHash -LiteralPath $resultPath).Hash;fixtureInputs=$fixtureInputs})
         }
         $core = Join-Path $OutputDirectory 'ci-core'
+        # The just-verified complete All may itself be an older orchestration
+        # source. Carry its actual origin as well as every reused child origin.
+        $coreAllCheckpoints = @($partialAllCheckpoint)
+        $currentAllCheckpoint = Split-Path -Parent $all
+        $currentAllOriginFile = Join-Path $currentAllCheckpoint 'all-origin.json'
+        if ((Test-Path -LiteralPath $currentAllOriginFile -PathType Leaf) -and
+            (Get-Content -LiteralPath $currentAllOriginFile -Raw | ConvertFrom-Json).directory -ieq $all) {
+            $coreAllCheckpoints = @(@($currentAllCheckpoint) + $coreAllCheckpoints | Where-Object { $_ } | Select-Object -Unique)
+        }
         & (Join-Path $PSScriptRoot 'ci-core.ps1') -OutputDirectory $core -ReusableSuites $reusableSuites `
             -ReusableIndependentCases $reusableCases -UiRefreshOriginCommit $(if ($uiOrigin) { $uiOrigin.commit }) `
-            -PartialAllCheckpoint $partialAllCheckpoint -PartialAllSetup $setup `
-            -RefreshChangedInputs:$RefreshChangedAll -ResumeFrom $(if ($ResumeFrom) { Join-Path $ResumeFrom "ci-core" }) @compileInputs
+            -PartialAllCheckpoint $coreAllCheckpoints -VerifiedAllDirectory $all -VerifiedAllCommit $allState.sourceCommit -PartialAllSetup $setup -PartialAllProofs $partialAllProofs `
+            -RefreshChangedInputs:$RefreshChangedAll -FinalizationSuiteDirectory $FinalizationSuiteDirectory -ResumeFrom @($resumeCandidates | ForEach-Object { Join-Path $_ "ci-core" }) -PythonExecutable $PythonExecutable -VulkanIncludeDirectory $VulkanIncludeDirectory @compileInputs
         $corePath = Join-Path $core 'result.json'
         $coreResult = Get-Content -LiteralPath $corePath -Raw | ConvertFrom-Json -AsHashtable
         $tree = (& git --no-optional-locks -C $repo rev-parse 'HEAD^{tree}').Trim()

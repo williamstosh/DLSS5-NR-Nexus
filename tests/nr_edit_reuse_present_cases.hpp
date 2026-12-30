@@ -333,7 +333,11 @@ struct ParkedExecute {
 #include "nr_edit_reuse_present_native_cases.hpp"
 #endif
 
-int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_only) {
+#include "scene_ordinary_depth_dx12_cases.hpp"
+#include "ordinary_sr_guides_dx12_cases.hpp"
+
+int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_only,
+                                   bool ordinary_depth, bool ordinary_sr_guides) {
   using namespace nr_edit_reuse_present_cases;
   ComPtr<ID3D12InfoQueue> info;
   try {
@@ -369,7 +373,6 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     native::hook_point = native::kHookPresent;
     native::present_pre_fg = 0;
     native::present_frames = 1;
-    native::present_guides = native::kPresentGuidesRequired;
     native::stack_passes = 1;
     native::nr_follow_input_res = false;
     native::nr_resolution_scale = 1.f;
@@ -387,7 +390,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     native::color_strength = 1.f;
     native::intensity = 1.f;
     native::preset = 2;
-    native::edit_reuse_enabled = true;
+    native::edit_reuse_enabled = !ordinary_depth && !ordinary_sr_guides;
     if (config_fixture) {
       native::present_ui_correction = false;
       native::chroma_clamp_stops = 2.f;
@@ -405,7 +408,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
 #endif
     if (!native_ngx) {
       native::direct_api.module = module;
-      native::direct_api.create = stages::Create;
+      native::direct_api.create = (ordinary_depth || ordinary_sr_guides ? CreateModel : stages::Create);
       native::direct_api.evaluate = trace::EvaluatePresentEdit;
       native::direct_api.release = ReleaseModel;
       native::direct_load_state = native::DirectLoadState::Ready;
@@ -432,7 +435,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     Check(window != nullptr, "Present x2 hidden test window");
     const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window_owner(window, &DestroyWindow);
     Swapchain output(gpu, window, size, native_ngx ? native_height : size);
-    {
+    if (!ordinary_depth && !ordinary_sr_guides) {
       // Preserve the real callback lock order: the host owns its adapter lock
       // and the other thread owns runtime_mutex while entering the same host lock.
       const bool hooks = native::hooks_enabled.exchange(false);
@@ -574,6 +577,25 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       return pixels;
     };
 
+    if (ordinary_depth) {
+      ordinary_depth_dx12_cases::Run(gpu, output, size, back, finish, submit, swap, event, read_back, upload_pixels);
+      if (immediate_messages != nullptr) {
+        Check(SUCCEEDED(immediate_messages->UnregisterMessageCallback(message_cookie)), "Present x2 closes D3D12 validation callback");
+      }
+      if (info != nullptr) {
+        for (UINT64 index = 0; index < info->GetNumStoredMessages(); ++index) {
+          SIZE_T bytes = 0;
+          info->GetMessage(index, nullptr, &bytes);
+          std::vector<uint8_t> storage(bytes);
+          auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+          Check(SUCCEEDED(info->GetMessage(index, message, &bytes)), "read the Present x2 debug-layer message");
+          Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, message->pDescription);
+        }
+      }
+      std::cout << "PASS WARP+MOCK ordinary DX12 scene depth, private receipt, WARMING, NR binding and swapchain write, invalidation and restart\n";
+      return 0;
+    }
+
     const float jitter_x = (native_ngx ? 0.f : .25f);
     const float jitter_y = (native_ngx ? 0.f : -.25f);
     Pixel game_pixel = GAME_PIXEL;
@@ -655,8 +677,10 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       }
       Check(NVSDK_NGX_SUCCEED(result) && sr_handle != nullptr, "Present x2 wrapped game SR Create");
     };
-    const auto evaluate_sr = [&](bool reset, bool jitter, bool jitter_x_present = true, bool c_export = false) {
-      if (!native_ngx) {
+    const auto evaluate_sr = [&](bool reset, bool jitter, bool jitter_x_present = true, bool c_export = false,
+                                 ID3D12GraphicsCommandList* game_list = nullptr) {
+      auto* const commands = (game_list != nullptr ? game_list : gpu.list.Get());
+      if (!native_ngx && commands == gpu.list.Get()) {
         upload(color.Get(), game_pixel, NATIVE_INPUT_STATE);
       }
       auto parameters = base;
@@ -671,16 +695,57 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       NVSDK_NGX_Result result;
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
       if (native_ngx) {
-        result = native::HookedEvaluateFeatureSlot<Runtime::SR_SLOT>(gpu.list.Get(), sr_handle, evaluate_parameters, nullptr);
+        result = native::HookedEvaluateFeatureSlot<Runtime::SR_SLOT>(commands, sr_handle, evaluate_parameters, nullptr);
       } else
 #endif
       {
         result = c_export
-            ? native::HookedEvaluateFeatureCSlot<0>(gpu.list.Get(), sr_handle, evaluate_parameters, nullptr)
-            : native::HookedEvaluateFeatureSlot<0>(gpu.list.Get(), sr_handle, evaluate_parameters, nullptr);
+            ? native::HookedEvaluateFeatureCSlot<0>(commands, sr_handle, evaluate_parameters, nullptr)
+            : native::HookedEvaluateFeatureSlot<0>(commands, sr_handle, evaluate_parameters, nullptr);
       }
       Check(NVSDK_NGX_SUCCEED(result), "Present x2 wrapped game SR Evaluate succeeds");
     };
+    if (ordinary_sr_guides) {
+      create_source();
+      const auto other_view = std::tuple{color, motion, depth, sr_output, base, sr_handle};
+      create_source();
+      const auto evaluate_source = [&](ID3D12GraphicsCommandList* commands, bool jitter, bool other_output = false) {
+        if (other_output) base.Set(NVSDK_NGX_Parameter_Output, std::get<3>(other_view).Get());
+        evaluate_sr(false, jitter, jitter, false, commands);
+        if (other_output) base.Set(NVSDK_NGX_Parameter_Output, sr_output.Get());
+      };
+      ordinary_sr_guides_dx12_cases::Run(
+          gpu, output, sr_handle, sr_output.Get(), motion.Get(), depth.Get(), evaluate_source, finish, submit, swap, reopen);
+      reopen();
+      ordinary_sr_guides_dx12_cases::DirectViews(gpu, output, base, sr_handle, std::get<4>(other_view),
+          std::get<5>(other_view), finish, submit, swap, reopen);
+      Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeatureSlot<0>(std::get<5>(other_view))), "release the later SR view");
+      Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeatureSlot<0>(sr_handle)), "release the wrapped ordinary SR feature");
+      {
+        const addon::ngx_serial::PresentTurn turn;
+        Check(turn.owns(), "ordinary SR cleanup owns the NGX turn");
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        native::RetirePresentStream(&output);
+        Check(native::ReleasePresentPath(), "release the completed ordinary Present model and guide slots");
+        native::DrainRetiredResources(true);
+      }
+      addon::output_framerate::DestroyPresentOutput(reinterpret_cast<uintptr_t>(&output));
+      if (immediate_messages != nullptr) {
+        Check(SUCCEEDED(immediate_messages->UnregisterMessageCallback(message_cookie)), "close ordinary SR validation callback");
+      }
+      if (info != nullptr) {
+        for (UINT64 index = 0; index < info->GetNumStoredMessages(); ++index) {
+          SIZE_T bytes = 0;
+          info->GetMessage(index, nullptr, &bytes);
+          std::vector<uint8_t> storage(bytes);
+          auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+          Check(SUCCEEDED(info->GetMessage(index, message, &bytes)), "read ordinary SR validation message");
+          Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, message->pDescription);
+        }
+      }
+      std::cout << "PASS WARP+MOCK ordered ordinary DX12 SR guides with and without Scene Feed\n";
+      return 0;
+    }
     const auto record = [&](bool reset = false, bool jitter = true, bool overwrite = false,
                             ID3D12Resource* destination = nullptr, bool jitter_x_present = true) {
       evaluate_sr(reset, jitter, jitter_x_present);
@@ -801,6 +866,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
 
     event();  // Register the real swapchain inventory before the game's first producer.
     {
+      OfflineMenuRuntime menu;
       PresentFxRuntime host(&output);
       const auto key = reinterpret_cast<uintptr_t>(&output);
       addon::output_framerate::RegisterPresentOutput(key,
@@ -1518,7 +1584,20 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     record();
     submit();
     reopen();
+    const auto previous_layer_input = addon::fg::input::route.Requested();
+    addon::fg::input::route.Configure(addon::fg::input::Request::NEXUS);
+    const auto watch_layers = [&] {
+      auto& stream = native::present_streams.at(&output);
+      const bool previous = std::exchange(stream.temporal_fg_layers, true);
+      native::ObserveStandaloneLayers(&output.queue, &output, true);
+      stream.temporal_fg_layers = previous;
+      return native::scene_layers::Lookup(output.get_current_back_buffer().handle);
+    };
+    const auto old_layer = watch_layers();
+    Check(old_layer && old_layer->shape.Width == size, "Nexus watches the application buffer before resize");
     native::OnDestroySwapchain(&output, true);
+    Check(!old_layer->attached.load() && !native::scene_layers::Lookup(old_layer->buffer),
+          "resize retires the layer watch without a native SDK input lease");
     for (auto& buffer : output.buffers) {
       buffer.Reset();
     }
@@ -1530,6 +1609,10 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     }
     Check(SUCCEEDED(resized), "Present x2 real DXGI ResizeBuffers");
     output.BindBuffers();
+    const auto resized_layer = watch_layers();
+    Check(resized_layer && resized_layer != old_layer && resized_layer->shape.Width == size,
+          "the first guided Present watches the replacement DXGI buffers");
+    addon::fg::input::route.Configure(previous_layer_input);
     event();
     no_output(before, stats(), "resized swapchain cannot consume the old producer or edit history");
     Check(native::HookedReleaseFeatureSlot<0>(sr_handle) == NVSDK_NGX_Result_Success, "release original game SR before resize rebind");
@@ -1697,7 +1780,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       std::ofstream ini(present_fixture_ini, std::ios::trunc);
       ini << '[' << native::kConfigSection << "]\nConfigVersion=" << native::kConfigVersion
           << "\nNeuralUplift=1\nEnableHooks=2\nNREditReuse=" << reuse_requested << "\nNRHookPoint=" << native::kHookPresent
-          << "\nNRPasses=1\nNRPreset=2\nNRPresentPreFg=0\nNRPresentGuides=" << native::kPresentGuidesRequired
+          << "\nNRPasses=1\nNRPreset=2\nNRPresentPreFg=0"
           << "\nNRPresentBlockHudlessConfigVersion=1\nNRPresentBlockHudless=1\nNRPresentUICorrection=0"
              "\nNRCodecMode=0\nNRFeedMode=1\nNRNormGovernor=0\nNRLookMode=0\nNRFollowInputRes=0"
              "\nNRAdaptiveEnabled=0\nNRResolutionScale=1\nNREditAccumulationMode=0\nNRControlMaskEnabled=0"
@@ -1942,9 +2025,22 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     }
 
 
+    const auto unregister_output = [](Swapchain* registered_output) {
+      addon::output_framerate::DestroyPresentOutput(reinterpret_cast<uintptr_t>(registered_output));
+    };
     for (const uint32_t mask_case : {0u, 1u, 2u}) {
       const bool depth_mask = mask_case != 0;
       const bool motion_mask = mask_case == 2;
+      // On the depth-only mask turn, also expose the live application
+      // interval. A later writer must still invalidate the SR depth proof.
+      std::unique_ptr<Swapchain, decltype(unregister_output)> registered_race(
+          mask_case == 1 ? &output : nullptr, unregister_output);
+      if (registered_race) {
+        addon::output_framerate::RegisterPresentOutput(reinterpret_cast<uintptr_t>(&output),
+            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get())),
+            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.swapchain.Get())),
+            output.BackbufferIdentities());
+      }
       if (depth_mask) {
         native::control_mask_enabled = true;
         native::control_mask_mode = native::kControlMaskDepthFar;
@@ -1960,6 +2056,22 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
           upload(motion.Get(), std::array<float, 2>{2.f, -3.f}, NATIVE_INPUT_STATE);
         }
         present_closed_frame();
+        if (registered_race) {
+          const auto first = stats();
+          const auto& stream = native::present_streams.at(&output);
+          const auto interval = stream.application_sequence;
+          const auto source = stream.base_frame_clock.frame;
+          event();
+          const auto repeat = stats();
+          Check(stream.application_sequence == interval + 1 && stream.temporal_source_new
+                    && source.kind == native::present_frame_policy::SourceKind::SR && first.base_complete
+                    && native::present_frame_policy::Classify(stream.base_frame_clock, source)
+                        == native::present_frame_policy::Claim::REPEATED
+                    && repeat.calls == first.calls + 1 && repeat.outputs == first.outputs + 1
+                    && repeat.base_complete && repeat.base_claims == first.base_claims && repeat.base_outputs == first.base_outputs
+                    && repeat.consumed_serial == first.consumed_serial && !stream.temporal_delivery.edited,
+                "a new application callback cannot replace the repeated SR source or claim a fresh temporal edit");
+        }
         reopen();
         swap();
       }
@@ -1984,6 +2096,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       submit();
       retire_game_producer();
       const auto before_race = stats();
+      Check(before_race.base_complete, "Every present race starts with a confirmed history for this output");
       const auto& stream = native::present_streams.at(&output);
       const auto& clock = stream.base_frame_clock;
       const auto previous_frame = clock.frame;
@@ -2018,6 +2131,15 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
           Check(guides != std::end(native::present_guide_sets) && guides->base_frame.sealed && guides->base_frame.attempted
                     && guides->base_frame.queue_entry == producer_entry && order->entered.load() == producer_entry,
                 "Every present race starts after successful SR-to-current-BB identification with an exact queue receipt");
+          if (registered_race) {
+            const auto& owner = native::ordinary_present_attempts.at(&output);
+            const auto& application = stream.temporal_source.pair.current;
+            Check(owner.attempt && owner.pre_effects_full_color && owner.output && owner.output == stream.application_output
+                      && stream.temporal_source_new && !stream.temporal_source_pending && stream.temporal_epoch
+                      && application.output == owner.output && application.source.sequence == stream.application_sequence
+                      && application.source.sequence && stream.fg_multiplier == 1,
+                  "a live application frame overlaps the ordered SR copy before the racing writer");
+          }
           std::jthread concurrent_writer([&] {
             ID3D12CommandList* lists[]{writer.Get()};
             native::HookedQueueExecuteCommandLists(gpu.queue.Get(), 1, lists);
@@ -2120,6 +2242,9 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
                 << " complete=" << raced.base_complete << " recovery_outputs=" << recovered.base_outputs - raced.base_outputs
                 << " recovery_reset=" << model_resets.back() << '\n';
       if (depth_mask) {
+        // Retire the interval before the cleanup frame. The next race tests a
+        // stable output and must not inherit this window's history reset.
+        registered_race.reset();
         if (motion_mask) {
           upload(motion.Get(), std::array<float, 2>{0.f, 0.f}, NATIVE_INPUT_STATE);
         }
@@ -2130,10 +2255,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       }
     }
 
-    const auto unregister_output = [](Swapchain* registered_output) {
-      addon::output_framerate::DestroyPresentOutput(reinterpret_cast<uintptr_t>(registered_output));
-    };
-    const std::unique_ptr<Swapchain, decltype(unregister_output)> output_registration(&output, unregister_output);
+    std::unique_ptr<Swapchain, decltype(unregister_output)> output_registration(&output, unregister_output);
     {
       namespace signal_fault = present_stage_resolution_cases;
       ComPtr<ID3D12QueryHeap> execution_query;
@@ -2263,6 +2385,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
         // sample therefore identifies exactly which effect saw NR, including the final reader.
         constexpr auto target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
         constexpr std::array<Pixel, 3> inputs{GAME_PIXEL, OVERWRITE_PIXEL, Pixel{0x3800, 0x3900, 0x3400, 0x3600}};
+        OfflineMenuRuntime menu;
         PresentFxRuntime host(&output);
         Check(native::present_fx::tail_registered.load(), "device initialization registers the late Present callback");
         for (const int position : {-1, 0, 1, 2}) {
@@ -2362,83 +2485,167 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       native::nr_adaptive_selected_levels = 2;
       native::nr_adaptive_limited_residency = false;
       using AdaptiveReceipt = addon::adaptive_resolution::DeliveryReceipt;
-      const auto compatible_frame = [&](std::shared_ptr<AdaptiveReceipt>* receipt = nullptr) {
-        // Guides accompany successful SR. The game writes a separate scene to
-        // BB, so this compatibility frame has no exact SR-to-BB provenance.
-        const auto previous_timing = addon::gpu_timers::internal::next_sequence;
-        evaluate_sr(false, false);
-        upload(back(), game_pixel, PRESENT);
-        submit();
-        event();
-        if (receipt != nullptr) {
-          const auto& segments = addon::gpu_timers::internal::segments;
-          const auto timing = std::ranges::find_if(segments, [&](const auto& segment) {
-            return segment.recorded && segment.measure && segment.sequence > previous_timing
-                && std::strcmp(segment.path, "present") == 0 && segment.adaptive.delivery != nullptr;
-          });
-          Check(timing != std::end(segments), "compatibility Present records an adaptive GPU segment for the actual frame");
-          *receipt = timing->adaptive.delivery;
+      for (const bool with_sdk : {true, false}) {
+        const auto compatible_frame = [&](std::shared_ptr<AdaptiveReceipt>* receipt = nullptr) {
+          // A later color write does not revoke the SDK guides. In both arms
+          // the application clock retains ownership of the delivered color.
+          const auto previous_timing = addon::gpu_timers::internal::next_sequence;
+          if (with_sdk) evaluate_sr(false, false);
+          upload(back(), game_pixel, PRESENT);
+          submit();
+          event();
+          if (receipt != nullptr) {
+            const auto& segments = addon::gpu_timers::internal::segments;
+            const auto timing = std::ranges::find_if(segments, [&](const auto& segment) {
+              return segment.recorded && segment.measure && segment.sequence > previous_timing
+                  && std::strcmp(segment.path, "present") == 0 && segment.adaptive.delivery != nullptr;
+            });
+            Check(timing != std::end(segments), "compatibility Present records an adaptive GPU segment for the actual frame");
+            *receipt = timing->adaptive.delivery;
+          }
+          const auto edited = read_back();
+          swap();
+          return edited;
+        };
+        // Only application color can be claimed, with or without the SR guides.
+        const auto current_application = [&] {
+          const auto& clock = present_stream.base_frame_clock;
+          return clock.complete && clock.frame.kind == native::present_frame_policy::SourceKind::APPLICATION
+              && clock.frame.sequence == present_stream.application_sequence
+              && native::present_frame_policy::SameProducer(clock.frame, present_stream.temporal_source.pair.current.source);
+        };
+        std::shared_ptr<addon::adaptive_resolution::Session> adaptive;
+        for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 24; ++attempt) {
+          compatible_frame();
+          const auto producer = native::features.find(present_stream.Handle(!with_sdk));
+          if (producer == native::features.end()) continue;
+          adaptive = producer->second.adaptive_session;
+          if (adaptive && current_application() && adaptive->TargetReady()
+              && adaptive->status.applied == adaptive->status.upper
+              && adaptive->applied_generation == adaptive->status.generation) break;
         }
-        const auto edited = read_back();
-        swap();
-        return edited;
-      };
-      const auto claim_count = present_stream.base_frame_clock.claims;
-      std::shared_ptr<addon::adaptive_resolution::Session> adaptive;
-      for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 24; ++attempt) {
+        Check(current_application() && present_stream.real_guides == with_sdk && adaptive != nullptr
+                  && adaptive->TargetReady() && adaptive->ladder.count == 2
+                  && adaptive->status.applied == adaptive->status.upper
+                  && adaptive->applied_generation == adaptive->status.generation,
+              "Every present compatibility confirms the upper tier after a complete ordered two-tier preparation");
+        const auto sampled_output = addon::output_framerate::MatchPresentOutput(swapchain_key, back_buffers[0]);
+        const auto output_end = addon::output_framerate::NowNs() - 10'000'000;
+        for (int index = 240; index >= 0; --index) {
+          addon::output_framerate::ObservePresent(sampled_output, output_end - index * int64_t{8'333'334});
+        }
+        Check(addon::output_framerate::Read(sampled_output, output_end).available,
+              "ordinary adaptive trial has an independent valid output window");
         compatible_frame();
-        const auto producer = native::features.find(present_stream.Handle());
-        if (producer == native::features.end()) continue;
-        adaptive = producer->second.adaptive_session;
-        if (adaptive != nullptr && adaptive->TargetReady() && adaptive->applied_generation == adaptive->status.generation) break;
+        const auto upper_generation = adaptive->applied_generation;
+        const auto upper_applied_ns = adaptive->applied_ns;
+        adaptive->previous_level = 0;
+        adaptive->trial = true;
+        adaptive->Request(1, native::SteadyNowNs());
+        const auto low_request = adaptive->status.generation;
+        const auto before_fault = stats();
+        const auto before_fault_stamp = execution_stamp();
+        adaptive->next_measure_ns = 0;
+        signal_fault::fail_signal = true;
+        std::shared_ptr<AdaptiveReceipt> failed_receipt;
+        const auto failed_pixels = compatible_frame(&failed_receipt);
+        Check(!signal_fault::fail_signal && stats().ring_submissions == before_fault.ring_submissions + 1
+                  && *failed_receipt == AdaptiveReceipt::REJECTED
+                  && execution_stamp() > before_fault_stamp && !native::PresentRingComplete()
+                  && failed_pixels != std::vector(size * size, GAME_PIXEL)
+                  && adaptive->TargetReady() && adaptive->status.generation == low_request
+                  && adaptive->applied_generation == upper_generation && adaptive->applied_ns == upper_applied_ns
+                  && adaptive->status.applied == adaptive->status.upper && adaptive->gpu_count == 0
+                  && addon::output_framerate::Read(sampled_output, addon::output_framerate::NowNs()).available
+                  && present_stream.base_frame_clock.claims == before_fault.base_claims
+                  && present_stream.base_frame_clock.outputs == before_fault.base_outputs && !present_stream.base_frame_clock.complete,
+              "failed compatibility Signal retains actual WARP writes and upper confirmation, with no base claim or low-tier sample");
+        adaptive->next_measure_ns = 0;
+        std::shared_ptr<AdaptiveReceipt> recovered_receipt;
+        compatible_frame(&recovered_receipt);
+        Check(adaptive->applied_generation == low_request && adaptive->status.applied == adaptive->ladder.sizes[1]
+                  && *recovered_receipt == AdaptiveReceipt::DELIVERED
+                  && adaptive->applied_ns > upper_applied_ns && model_resets.back() == 1
+                  && native::PresentRingComplete() && current_application()
+                  && present_stream.base_frame_clock.claims == before_fault.base_claims + 1
+                  && present_stream.base_frame_clock.outputs == before_fault.base_outputs + 1,
+              "the next application frame resets locally and confirms the complete low tier only after Signal");
+        const auto confirmed_at = adaptive->applied_ns;
+        compatible_frame();
+        Check(adaptive->applied_ns == confirmed_at && current_application()
+                  && present_stream.base_frame_clock.claims == before_fault.base_claims + 2
+                  && present_stream.base_frame_clock.outputs == before_fault.base_outputs + 2,
+              "subsequent delivery keeps the first confirmation and claims only its application frame");
+        std::cout << (with_sdk ? "ADAPTIVE_DELIVERY_PRESENT_NATIVE" : "ADAPTIVE_DELIVERY_PRESENT")
+                  << " evidence=WARP+MOCK failed_signal_writes=1 recovered_reset=1 failed_claims=0 application_claims=2 sr_claims=0\n";
+        if (with_sdk) {
+          // Run each independent trial from the player's default upper tier.
+          native::nr_adaptive_enabled = false;
+          compatible_frame();
+          native::nr_adaptive_enabled = true;
+          continue;
+        }
+
+        // Keep adaptive enabled through the live fallback -> native -> fallback
+        // round trip. A single contrary frame must not evict either collection.
+        for (const bool next_sdk : {true, false}) {
+          const auto* const previous_handle = present_stream.Handle(next_sdk);
+          const auto* const next_handle = present_stream.Handle(!next_sdk);
+          const auto previous = native::features.at(previous_handle).adaptive_session;
+          const auto cache = native::features.at(previous_handle).adaptive_cache;
+          Check(previous != nullptr && previous->TargetReady() && cache != nullptr && cache->resident
+                    && native::adaptive_resident_session.lock() == previous,
+                "a live Present arm starts the turn with a prepared collection");
+          const auto* const upper = (cache->active == 0 ? native::features.at(previous_handle)
+                                                       : cache->tiers[0].state).slots[0].handle;
+          const auto deliver = [&](bool sdk) {
+            const auto before = stats();
+            if (sdk) evaluate_sr(false, false);
+            const auto edited = compatible_frame();
+            const auto after = stats();
+            if (after.base_outputs == before.base_outputs) return false;
+            Check(after.base_outputs == before.base_outputs + 1 && after.calls > before.calls
+                      && current_application() && present_stream.real_guides == sdk
+                      && edited != std::vector(size * size, GAME_PIXEL),
+                  "the current guides and NR color switch before the adaptive reservation");
+            return true;
+          };
+          Check(deliver(next_sdk) && deliver(!next_sdk)
+                    && native::features.at(previous_handle).adaptive_cache == cache
+                    && native::adaptive_resident_session.lock() == previous && previous->TargetReady(),
+                "a transient availability change keeps the prepared collection");
+          uint32_t deliveries = 0;
+          bool ready = false;
+          bool failed_signal = false;
+          for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 24; ++attempt) {
+            if (!failed_signal && deliveries + 1 == native::kContractDebounceFrames) {
+              signal_fault::fail_signal = true;
+              Check(!deliver(next_sdk) && !signal_fault::fail_signal
+                        && native::adaptive_resident_session.lock() == previous,
+                    "a failed Signal does not count toward retiring the prior reservation");
+              failed_signal = true;
+              continue;
+            }
+            if (!deliver(next_sdk)) continue;
+            if (++deliveries < native::kContractDebounceFrames) {
+              Check(native::adaptive_resident_session.lock() == previous,
+                    "a short run cannot retire the original reservation");
+              continue;
+            }
+            const auto& next = native::features.at(next_handle).adaptive_session;
+            ready = next != nullptr && native::adaptive_resident_session.lock() == next && next->TargetReady()
+                && next->ladder.count == 2 && next->status.applied == next->status.upper
+                && next->applied_generation == next->status.generation;
+            if (ready) break;
+          }
+          const auto& inactive = native::features.at(previous_handle);
+          Check(ready && failed_signal && inactive.adaptive_cache == nullptr
+                    && upper != nullptr && inactive.slots[0].handle == upper,
+                "the new arm prepares both tiers without a toggle and keeps the former upper model warm");
+          std::cout << "ADAPTIVE_PRESENT_HOT_TURN evidence=WARP+MOCK sdk=" << next_sdk
+                    << " transient_retained=1 warm_upper=1 deliveries=" << deliveries << '\n';
+        }
       }
-      Check(adaptive != nullptr && adaptive->TargetReady() && adaptive->ladder.count == 2
-                && adaptive->status.applied == adaptive->status.upper
-                && adaptive->applied_generation == adaptive->status.generation,
-            "Every present compatibility confirms the upper tier after a complete ordered two-tier preparation");
-      const auto sampled_output = addon::output_framerate::MatchPresentOutput(swapchain_key, back_buffers[0]);
-      const auto output_end = addon::output_framerate::NowNs() - 10'000'000;
-      for (int index = 240; index >= 0; --index) {
-        addon::output_framerate::ObservePresent(sampled_output, output_end - index * int64_t{8'333'334});
-      }
-      Check(addon::output_framerate::Read(sampled_output, output_end).available,
-            "ordinary adaptive trial has an independent valid output window");
-      compatible_frame();
-      const auto upper_generation = adaptive->applied_generation;
-      const auto upper_applied_ns = adaptive->applied_ns;
-      adaptive->previous_level = 0;
-      adaptive->trial = true;
-      adaptive->Request(1, native::SteadyNowNs());
-      const auto low_request = adaptive->status.generation;
-      const auto before_fault = stats();
-      const auto before_fault_stamp = execution_stamp();
-      adaptive->next_measure_ns = 0;
-      signal_fault::fail_signal = true;
-      std::shared_ptr<AdaptiveReceipt> failed_receipt;
-      const auto failed_pixels = compatible_frame(&failed_receipt);
-      Check(!signal_fault::fail_signal && stats().ring_submissions == before_fault.ring_submissions + 1
-                && *failed_receipt == AdaptiveReceipt::REJECTED
-                && execution_stamp() > before_fault_stamp && !native::PresentRingComplete()
-                && failed_pixels != std::vector(size * size, GAME_PIXEL)
-                && adaptive->TargetReady() && adaptive->status.generation == low_request
-                && adaptive->applied_generation == upper_generation && adaptive->applied_ns == upper_applied_ns
-                && adaptive->status.applied == adaptive->status.upper && adaptive->gpu_count == 0
-                && addon::output_framerate::Read(sampled_output, addon::output_framerate::NowNs()).available
-                && present_stream.base_frame_clock.claims == claim_count,
-            "failed compatibility Signal retains actual WARP writes and upper confirmation, with no base claim or low-tier sample");
-      adaptive->next_measure_ns = 0;
-      std::shared_ptr<AdaptiveReceipt> recovered_receipt;
-      compatible_frame(&recovered_receipt);
-      Check(adaptive->applied_generation == low_request && adaptive->status.applied == adaptive->ladder.sizes[1]
-                && *recovered_receipt == AdaptiveReceipt::DELIVERED
-                && adaptive->applied_ns > upper_applied_ns && model_resets.back() == 1
-                && native::PresentRingComplete() && present_stream.base_frame_clock.claims == claim_count,
-            "the next unclaimed compatibility frame resets locally and confirms the complete low tier only after Signal");
-      const auto confirmed_at = adaptive->applied_ns;
-      compatible_frame();
-      Check(adaptive->applied_ns == confirmed_at && present_stream.base_frame_clock.claims == claim_count,
-            "subsequent compatibility delivery leaves first confirmation and base claims unchanged");
-      std::cout << "ADAPTIVE_DELIVERY_PRESENT evidence=WARP+MOCK failed_signal_writes=1 recovered_reset=1 base_claim_delta=0\n";
     }
 
     {
@@ -3360,6 +3567,29 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     }
 
     load_present_mode("1");
+    // An independently observed application interval can supply a real
+    // frame. It cannot confer the unrelated SR copy's edit-reuse proof.
+    const auto before_application = stats();
+    evaluate_sr(false, true);
+    upload(back(), OVERWRITE_PIXEL, PRESENT);
+    submit();
+    event();
+    const auto application = stats();
+    const auto& registered_stream = native::present_streams.at(&output);
+    const auto& app_frame = registered_stream.base_frame_clock.frame;
+    std::cout << "PRESENT_APPLICATION_FALLBACK claims=" << application.base_claims - before_application.base_claims
+              << " outputs=" << application.base_outputs - before_application.base_outputs
+              << " complete=" << application.base_complete << " kind=" << static_cast<int>(app_frame.kind)
+              << " reuse=" << app_frame.reuse_edits << " calls=" << application.calls - before_application.calls << std::endl;
+    Check(application.base_claims == before_application.base_claims + 1 && application.base_complete
+              && application.base_outputs == before_application.base_outputs + 1 && application.calls == before_application.calls + 1
+              && app_frame.kind == native::present_frame_policy::SourceKind::APPLICATION && !app_frame.reuse_edits
+              && app_frame.sequence == registered_stream.application_sequence
+              && native::present_frame_policy::SameProducer(app_frame, registered_stream.temporal_source.pair.current.source),
+          "explicit one delivers only the registered application frame without claiming an unrelated SR copy");
+    read_back();
+    swap();
+    output_registration.reset();
     const auto before_unproven = stats();
     evaluate_sr(false, true);
     upload(back(), OVERWRITE_PIXEL, PRESENT);

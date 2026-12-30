@@ -2,8 +2,10 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <share.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -275,6 +277,11 @@ D3D10_FEATURE_LEVEL1 ParseDx10FeatureLevel(std::wstring_view value) {
 }
 
 void CheckDepthScene() {
+  Dx11SceneFields::CheckShaders();
+  Check(DepthScene::Compile(false, false, false, "vs_4_0", false, true)->GetBufferSize() != 0
+        && Dx10DepthScene::CompileFields()->GetBufferSize() != 0, "DX10 MRT shader bytecode");
+  Check(DepthScene::Compile(false, false, false, "vs_5_0", false, true)->GetBufferSize() != 0
+        && Dx12DepthScene::CompileColor(Signal::SDR8, true)->GetBufferSize() != 0, "DX12 MRT shader bytecode");
   const auto level10 = ParseDx10FeatureLevel(L"10.0");
   const auto level101 = ParseDx10FeatureLevel(L"10.1");
   Check(level10 == D3D10_FEATURE_LEVEL_10_0 && level101 == D3D10_FEATURE_LEVEL_10_1
@@ -285,6 +292,11 @@ void CheckDepthScene() {
   Check(DepthScene::Compile()->GetBufferSize() != 0, "depth vertex shader bytecode");
   Check(DepthScene::Compile(true)->GetBufferSize() != 0, "partitioned depth vertex shader bytecode");
   Check(DepthScene::Compile(false, true)->GetBufferSize() != 0, "reversed depth vertex shader bytecode");
+  Check(DepthScene::Compile(false, false, false, "vs_5_0")->GetBufferSize() != 0, "DX12 depth vertex shader bytecode");
+  Check(DepthScene::Compile(false, false, true, "vs_5_0")->GetBufferSize() != 0, "DX12 camera vertex shader bytecode");
+  for (const auto signal : {Signal::SDR8, Signal::HDR10, Signal::SCRGB}) {
+    Check(Dx12DepthScene::CompileColor(signal)->GetBufferSize() != 0, "DX12 depth color shader bytecode");
+  }
   constexpr DepthSchedule reversed{.enabled = true, .samples = 4, .reversed = true};
   Check(reversed.NearDepth() == 0.8 && reversed.FarDepth() == 0.2 && reversed.SampleCount() == 4
             && DepthSchedule{}.SampleCount() == 1, "DX10 MSAA and reversed depth");
@@ -293,6 +305,30 @@ void CheckDepthScene() {
   Check(split.FarDepth() > .995999 && split.FarDepth() < .996001, "complementary far depth");
   constexpr Size SIZE{1280, 720};
   const auto moving = DepthScene::Foreground(Signal::SDR8, SIZE, 100);
+  Check(DepthScene::Compile(false, false, true)->GetBufferSize() != 0, "camera depth vertex shader bytecode");
+  const auto next = DepthScene::Matrices(SIZE, Pattern::Foreground(SIZE, 101, true), false);
+  for (const bool reverse_z : {false, true}) {
+    const auto camera = DepthScene::Matrices(SIZE, moving, reverse_z);
+    const auto z = [&](float distance) { return camera.projection[10] + camera.projection[11] / distance; };
+    const auto shift = (next.view[3] - camera.view[3]) * camera.projection[0] * static_cast<float>(SIZE.width) * .5f;
+    Check(camera.view[3] > 0 && std::abs(shift - 3.f) < .001f
+              && std::abs(z(1.f) - (reverse_z ? .8f : .2f)) < .0001f
+              && std::abs(z(3.f) - (reverse_z ? .2f : .8f)) < .0001f,
+          "camera translation and device depth");
+  }
+  constexpr Size PAN{350, 144};
+  const Pattern pattern;
+  std::vector<uint32_t> a(PAN.width * PAN.height), b(a.size());
+  pattern.Draw(a.data(), PAN.width * 4, PAN, 0, false, true);
+  pattern.Draw(b.data(), PAN.width * 4, PAN, 1, false, true);
+  const auto row = PAN.width * (PAN.height / 2);
+  Check(a[row + 32] == b[row + 35] && a[row + 32] != b[row + 34]
+            && std::equal(a.begin() + row + 120, a.begin() + row + 240, b.begin() + row + 121, b.begin() + row + 241),
+        "camera color near and far displacement");
+  pattern.Draw(a.data(), PAN.width * 4, PAN, 1, false);
+  constexpr auto MARKER = PAN.width * (PAN.height - 20) + (PAN.width - 192) / 2;
+  Check(std::equal(a.begin() + MARKER, a.begin() + MARKER + 192, b.begin() + MARKER, b.begin() + MARKER + 192),
+        "camera frame stamp witness");
   const auto steps = DepthScene::Foreground(Signal::HDR10, SIZE, 100);
   Check(moving.left == 332 && moving.right == 545 && moving.top == 240 && moving.bottom == 480
             && !steps.left && steps.right == 1280 && steps.top == 270 && steps.bottom == 450,
@@ -494,6 +530,8 @@ int RunSource(int argc, wchar_t** argv) {
     Signal signal = Signal::SDR8;
     MetadataSchedule metadata;
     DepthSchedule depth;
+    bool scene_fields = false;
+    uint32_t scene_cut_at = UINT32_MAX;
     ModeSchedule modes;
     Size exclusive_size{};
     Size size{1280, 720};
@@ -504,7 +542,11 @@ int RunSource(int argc, wchar_t** argv) {
     uint32_t fps = 60;
     uint32_t requested = 0;
     uint32_t seconds = 15;
+    EmbeddedFsr2::Mode fsr2;
+    std::wstring fsr2_receipt;
+    std::wstring_view fsr2_snorm, fsr2_direction;
     uint32_t frame_limit = 0;
+    uint32_t camera_phase = UINT32_MAX;
     uint32_t switch_at = 0;
     uint32_t resize_at = UINT32_MAX;
     uint32_t resize_restore_at = UINT32_MAX;
@@ -544,6 +586,38 @@ int RunSource(int argc, wchar_t** argv) {
         else if (name == L"hdr10") signal = Signal::HDR10;
         else if (name == L"scrgb") signal = Signal::SCRGB;
         else throw std::runtime_error("--signal sdr8|sdr10|hdr10|scrgb required");
+      } else if (option == L"--embedded-fsr2" || option == L"--fsr2-faults") {
+        Check(!fsr2.enabled, "duplicate embedded FSR2 mode");
+        fsr2.enabled = true;
+        fsr2.faults = option == L"--fsr2-faults";
+      } else if (option == L"--scene-hud") {
+        fsr2.scene_hud = true;
+      } else if (option == L"--fsr2-receipt-probe" && i + 1 < argc) {
+        Check(fsr2_receipt.empty(), "duplicate FSR2 receipt probe");
+        fsr2_receipt = argv[++i];
+        if (fsr2_receipt == L"readonly") fsr2.receipt_probe = EmbeddedFsr2::ReceiptProbe::READ_ONLY;
+        else if (fsr2_receipt == L"disjoint") fsr2.receipt_probe = EmbeddedFsr2::ReceiptProbe::DISJOINT;
+        else if (fsr2_receipt == L"overlap") fsr2.receipt_probe = EmbeddedFsr2::ReceiptProbe::OVERLAP;
+        else throw std::runtime_error("--fsr2-receipt-probe readonly|disjoint|overlap required");
+      } else if (option == L"--fsr2-source-switch") {
+        fsr2.source_switch = true;
+      } else if (option == L"--fsr2-depth-direction" && i + 1 < argc) {
+        Check(fsr2_direction.empty(), "duplicate FSR2 depth direction");
+        fsr2_direction = argv[++i];
+        Check(fsr2_direction == L"unknown" || fsr2_direction == L"forward" || fsr2_direction == L"reversed",
+              "unknown FSR2 depth direction");
+        if (fsr2_direction == L"forward") fsr2.depth_direction = EmbeddedFsr2::DepthDirection::FORWARD;
+        if (fsr2_direction == L"reversed") fsr2.depth_direction = EmbeddedFsr2::DepthDirection::REVERSED;
+      } else if (option == L"--fsr2-snorm" && i + 1 < argc) {
+        Check(fsr2_snorm.empty(), "duplicate FSR2 motion layout");
+        fsr2_snorm = argv[++i];
+        const bool packed = fsr2_snorm == L"rgba" || fsr2_snorm == L"rgba-typeless";
+        Check(packed || fsr2_snorm == L"rg" || fsr2_snorm == L"rg-typeless", "unknown FSR2 SNORM layout");
+        fsr2.motion_view = (packed ? DXGI_FORMAT_R16G16B16A16_SNORM : DXGI_FORMAT_R16G16_SNORM);
+        fsr2.motion_resource = fsr2.motion_view;
+        if (fsr2_snorm.ends_with(L"-typeless")) {
+          fsr2.motion_resource = (packed ? DXGI_FORMAT_R16G16B16A16_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS);
+        }
       } else if (option == L"--metadata-change-at") {
         metadata.change = number(1, 0xffffff);
       } else if (option == L"--metadata-clear-at") {
@@ -564,9 +638,27 @@ int RunSource(int argc, wchar_t** argv) {
       } else if (option == L"--use-startup-resize-style") {
         Check(!startup_resize_style, "duplicate --use-startup-resize-style");
         startup_resize_style = true;
+      } else if (option == L"--scene-fields") {
+        Check(!scene_fields, "duplicate --scene-fields");
+        scene_fields = true;
+      } else if (option == L"--scene-cut-at") {
+        Check(scene_cut_at == UINT32_MAX, "duplicate --scene-cut-at");
+        scene_cut_at = number(1, 1000000);
+      } else if (option == L"--scene-motion-snorm") {
+        Check(!depth.snorm_motion, "duplicate --scene-motion-snorm");
+        depth.snorm_motion = true;
+      } else if (option == L"--camera-phase") {
+        Check(camera_phase == UINT32_MAX, "duplicate --camera-phase");
+        camera_phase = number(0, 1);
       } else if (option == L"--depth-scene") {
         Check(!depth.enabled, "duplicate --depth-scene");
         depth.enabled = true;
+      } else if (option == L"--depth-camera") {
+        Check(!depth.camera, "duplicate --depth-camera");
+        depth.camera = true;
+      } else if (option == L"--mapped-depth-camera") {
+        Check(!depth.mapped_camera, "duplicate --mapped-depth-camera");
+        depth.mapped_camera = true;
       } else if (option == L"--depth-samples") {
         Check(!depth.samples, "duplicate --depth-samples");
         depth.samples = number(1, 8);
@@ -679,16 +771,35 @@ int RunSource(int argc, wchar_t** argv) {
     const bool dxgi_api = api == L"dx10" || api == L"dx10.1" || api == L"dx11" || api == L"dx12";
     const bool vk_application = vk_fse == Fse::APPLICATION;
     const bool dx10 = api == L"dx10" || api == L"dx10.1";
+    Check(!scene_fields || ((dxgi_api || api == L"vk") && signal == Signal::SDR8
+                            && (!depth.enabled || dx10 || api == L"dx12") && (!depth.camera || dx10)
+                            && !switch_at && abrupt_at == UINT32_MAX),
+          "--scene-fields requires one DXGI/Vulkan SDR8 window and clean exit, with optional DX10/12 depth or DX10 camera");
+    Check(scene_cut_at == UINT32_MAX || (scene_fields && api == L"dx11") || (fsr2.enabled && api == L"dx12"),
+          "--scene-cut-at needs DX11 --scene-fields or DX12 --embedded-fsr2");
+    fsr2.cut_probe = fsr2.enabled && scene_cut_at != UINT32_MAX;
+    Check(!scene_fields || !dx10 || depth.SampleCount() == 1,
+          "DX10 scene fields share a single-sample color, motion and optional depth pass");
+    Check(!depth.snorm_motion || (scene_fields && api == L"dx12"),
+          "--scene-motion-snorm requires --api dx12 --scene-fields");
     Check(!level10 || api == L"dx10.1", "--dx10-feature-level requires --api dx10.1");
     Check(!auto_resize_client || ((dx10 || api == L"dx11") && !switch_at && !idle_probe),
           "--auto-resize-client requires one DX10, DX10.1 or DX11 window without an idle probe");
     const bool depth9 = api == L"dx9ex", depth_gl = api == L"gl";
-    Check(!depth.enabled || ((dx10 || api == L"dx11" || depth9 || depth_gl) && !switch_at && abrupt_at == UINT32_MAX),
-          "--depth-scene requires one DX9Ex, DX10/10.1, DX11 or OpenGL source and a clean exit");
-    Check(!depth.samples || (depth.enabled && (dx10 || ((depth9 || depth_gl) && depth.samples == 1))),
+    const bool single_depth = depth9 || depth_gl || api == L"dx12" || api == L"vk";
+    Check(!depth.enabled || ((dx10 || api == L"dx11" || single_depth) && !switch_at && abrupt_at == UINT32_MAX),
+          "--depth-scene requires a single supported source and a clean exit");
+    Check(!depth.mapped_camera || (depth.camera && api == L"dx11"),
+          "--mapped-depth-camera requires DX11 --depth-camera");
+    Check(camera_phase == UINT32_MAX || (depth.camera && api == L"dx11" && !still && !depth.gap_at && fps == 60),
+          "--camera-phase requires the continuous DX11 camera fixture at 60 fps");
+    Check(!depth.camera || (depth.enabled && (dx10 || api == L"dx11" || api == L"dx12" || api == L"vk")
+                            && signal == Signal::SDR8 && !depth.complementary),
+          "--depth-camera requires DX10/10.1, DX11, DX12 or Vulkan --depth-scene with the moving SDR8 pattern");
+    Check(!depth.samples || (depth.enabled && (dx10 || (single_depth && depth.samples == 1))),
           "this source supports only its own depth sample counts");
-    Check(!depth.reversed || (depth.enabled && (dx10 || depth9 || depth_gl)),
-          "--depth-reversed requires a DX9Ex, DX10/10.1 or OpenGL depth scene");
+    Check(!depth.reversed || (depth.enabled && (dx10 || single_depth)),
+          "--depth-reversed requires a DX9Ex, DX10/10.1, DX12, Vulkan or OpenGL depth scene");
     Check(api == L"dx11" || (!depth.viewport_set && !depth.complementary && depth.action == DepthAction::NONE
                                && (!depth.clear_before_present || depth_gl)),
           "viewport, partitions and gap actions require DX11; a closing clear requires DX11 or OpenGL");
@@ -728,6 +839,18 @@ int RunSource(int argc, wchar_t** argv) {
     Check(dxgi_api || api == L"vk" || signal == Signal::SDR8, "wide signal requires DXGI or Vulkan");
     const bool scheduled = metadata.change != UINT32_MAX || metadata.clear != UINT32_MAX;
     Check((!scheduled && !metadata.disabled) || signal == Signal::HDR10, "metadata requires --signal hdr10");
+    const bool embedded_fsr2 = fsr2.enabled;
+    Check(!fsr2.scene_hud || embedded_fsr2, "--scene-hud requires the embedded FSR2 fixture");
+    Check(!fsr2.source_switch || (embedded_fsr2 && !frame_limit),
+          "--fsr2-source-switch requires timed embedded FSR2");
+    Check(fsr2_snorm.empty() || embedded_fsr2, "--fsr2-snorm requires an embedded FSR2 fixture");
+    Check(fsr2_receipt.empty() || (embedded_fsr2 && fsr2.depth_direction != EmbeddedFsr2::DepthDirection::UNKNOWN
+            && !fsr2.source_switch && !fsr2.faults && scene_cut_at == UINT32_MAX && resize_at == UINT32_MAX),
+          "FSR2 receipt probe uses a fixed, depth-verified embedded FSR2 scene");
+    Check(fsr2_direction.empty() || embedded_fsr2, "--fsr2-depth-direction requires an embedded FSR2 fixture");
+    Check(!embedded_fsr2 || (api == L"dx12" && (signal == Signal::SCRGB || signal == Signal::SDR8)
+                             && !depth.enabled && !scene_fields && !still && !switch_at && abrupt_at == UINT32_MAX),
+          "embedded FSR2 requires one animated DX12 scRGB or SDR8 window with its own scene and a clean exit");
     Check(!scheduled || !metadata.disabled, "--no-metadata conflicts with scheduled metadata");
     Check(metadata.change == UINT32_MAX || metadata.change < metadata.clear, "metadata change must precede clear");
     const bool fixed_client = client.width || client.height || client_resize_at != UINT32_MAX;
@@ -780,14 +903,20 @@ int RunSource(int argc, wchar_t** argv) {
     std::unique_ptr<FILE, decltype(&std::fclose)> csv(nullptr, &std::fclose);
     if (csv_path) {
       FILE* opened = nullptr;
-      Check(_wfopen_s(&opened, csv_path, L"wbx") == 0 && opened, "cannot create a new CSV");
+      if (fsr2.source_switch) {
+        // The DEV sampler reads frame zero's QPC while the fixture is running.
+        opened = _wfsopen(csv_path, L"wbx", _SH_DENYWR);
+        Check(opened != nullptr, "cannot create the FSR2 timing CSV");
+      } else {
+        Check(_wfopen_s(&opened, csv_path, L"wbx") == 0 && opened, "cannot create a new CSV");
+      }
       csv.reset(opened);
       const auto* extra = switch_at ? ",hwnd,stamp" : (depth.enabled ? ",depth_generation,depth_bound" : "");
       const auto* action = depth.action != DepthAction::NONE ? ",depth_action,depth_action_qpc,depth_action_return_qpc" : "";
       const auto* viewport = depth.ObserveViewport() ? ",depth_viewport_max,depth_clear_qpc,depth_clear_return_qpc" : "";
       const auto* complement = depth.complementary ? ",depth_complement_min,depth_complement_max" : "";
-      std::fprintf(opened, "frame,width,height,begin_qpc,present_qpc,return_qpc,status%s%s%s%s\n",
-                   extra, action, viewport, complement);
+      std::fprintf(opened, "frame,width,height,begin_qpc,present_qpc,return_qpc,status%s%s%s%s%s\n",
+                   extra, action, viewport, complement, camera_phase == UINT32_MAX ? "" : ",stamp");
     }
 
     if (dpi_unaware) {
@@ -924,25 +1053,28 @@ int RunSource(int argc, wchar_t** argv) {
       if (api == L"gl") return std::make_unique<Gl>(hwnd, sync, depth);
       if (api == L"vk") {
         return std::make_unique<Vulkan>(hwnd, vk_semaphore, requested, sync, signal,
-                                        signal == Signal::HDR10 && !metadata.disabled, vk_fse);
+                                        signal == Signal::HDR10 && !metadata.disabled, vk_fse, depth, scene_fields);
       }
       Check(dxgi_api, "unsupported API");
       // Load the selected local DXGI proxy before d3d10/11's device constructor.
       if (!dxgi) dxgi.reset(LoadLibraryW(L"dxgi.dll"));
       Check(dxgi != nullptr, "DXGI unavailable");
       if (api == L"dx12") {
-        return std::make_unique<Dx12>(hwnd, (fixed_client || initial ? size : Size{}), requested, sync, signal, initial);
+        return std::make_unique<Dx12>(hwnd, (fixed_client || initial ? size : Size{}), requested, sync, signal, initial,
+                                      depth, scene_fields, fsr2);
       }
       auto version = DxgiSource::Api::DX10;
       if (api == L"dx10.1") version = DxgiSource::Api::DX10_1;
       if (api == L"dx11") version = DxgiSource::Api::DX11;
       return std::make_unique<DxgiSource>(hwnd, version, requested, sync, signal, initial, depth,
-                                          level10 ? level10 : D3D10_FEATURE_LEVEL_10_1, auto_resize_client);
+                                          level10 ? level10 : D3D10_FEATURE_LEVEL_10_1, auto_resize_client, scene_fields);
     };
     const auto create_start = Qpc();
     const auto scene_depth = [&](Renderer* source) -> const DepthScene& {
+      if (api == L"dx12") return static_cast<Dx12*>(source)->Depth();
       if (depth9) return static_cast<Dx9*>(source)->Depth();
       if (depth_gl) return static_cast<Gl*>(source)->Depth();
+      if (api == L"vk") return static_cast<Vulkan*>(source)->Depth();
       return static_cast<DxgiSource*>(source)->Depth();
     };
     auto renderer = create_renderer(window.get());
@@ -1005,7 +1137,7 @@ int RunSource(int argc, wchar_t** argv) {
                 api.data(), GetCurrentProcessId(), window_id(window.get()),
                 sizeof(void*) * 8U, size.width, size.height, fps, seconds, frame_limit,
                 static_cast<unsigned>(hidden), static_cast<unsigned>(still), static_cast<unsigned>(borderless),
-                static_cast<unsigned>(api == L"vk" && vk_semaphore), Encoding(signal, api == L"dx10"), hz);
+                static_cast<unsigned>(api == L"vk" && vk_semaphore), Encoding(signal, api == L"dx10" || embedded_fsr2), hz);
     if (dpi_unaware) {
       std::printf(",\"dpi_unaware\":true,\"system_dpi\":%u,\"drawable_width\":%u,\"drawable_height\":%u,"
                   "\"logical_client_width\":%ld,\"logical_client_height\":%ld,\"physical_client_width\":%ld,"
@@ -1027,21 +1159,46 @@ int RunSource(int argc, wchar_t** argv) {
     }
     if (api == L"dx9on12") std::printf(",\"on12_device_visible\":%u", static_cast<unsigned>(on12));
     if (api == L"dx10.1") static_cast<DxgiSource*>(renderer.get())->PrintFeatureLevel();
+    if (scene_fields) {
+      const auto* name = dx10 ? "dx10-mrt" : api == L"vk" ? "vk-mrt" : api == L"dx12" ? "dx12-mrt" : "ue4-taa";
+      std::printf(",\"scene_fields\":\"%s\"", name);
+      if (dx10 || api == L"dx12") {
+        std::printf(",\"scene_motion_dxgi\":%u", static_cast<unsigned>(scene_depth(renderer.get()).motion_format));
+      }
+    }
     if (switch_at) std::printf(",\"switch_at\":%u", switch_at);
     if (auto_resize_client) {
       std::printf(",\"auto_resize_client\":true,\"wm_size_count\":%u,\"resize_window_style\":\"%s\"",
                   follow.notices, startup_resize_style ? "startup" : "current");
       if (resize_restore_at != UINT32_MAX) std::printf(",\"resize_restore_at\":%u", resize_restore_at);
     }
+    if (embedded_fsr2) {
+      if (fsr2.scene_hud) std::printf(",\"scene_hud\":true");
+      if (fsr2.source_switch) std::printf(",\"fsr2_source_switch\":true");
+      std::printf(",\"embedded_fsr2\":true,\"fsr2_faults\":%u,\"fsr2_output_dxgi\":%u", unsigned(fsr2.faults),
+                  unsigned(static_cast<Dx12*>(renderer.get())->Description(size).BufferDesc.Format));
+      if (!fsr2_direction.empty()) std::printf(",\"fsr2_depth_direction\":\"%ls\"", fsr2_direction.data());
+      if (!fsr2_receipt.empty()) std::printf(",\"fsr2_receipt_probe\":\"%ls\"", fsr2_receipt.c_str());
+      if (fsr2.cut_probe) std::printf(",\"fsr2_cut_at\":%u", scene_cut_at);
+      if (!fsr2_snorm.empty()) {
+        std::printf(",\"fsr2_snorm\":\"%ls\",\"fsr2_resource_dxgi\":%u,\"fsr2_view_dxgi\":%u",
+                    fsr2_snorm.data(), unsigned(fsr2.motion_resource), unsigned(fsr2.motion_view));
+      }
+    }
     if (idle_probe) {
       std::printf(",\"idle_probe\":true");
     }
     if (depth.enabled) {
-      std::printf(",\"depth_scene\":\"D24S8\",\"depth_compare\":\"%s\",\"depth_clear\":%u,"
+      std::printf(",\"depth_scene\":\"%s\",\"depth_compare\":\"%s\",\"depth_clear\":%u,"
                   "\"depth_near\":%.9g,\"depth_far\":%.9g,\"depth_gap_at\":%u,\"depth_gap_frames\":%u",
+                  api == L"vk" ? "D32_SFLOAT" : "D24S8",
                   depth.reversed ? "GREATER" : "LESS", depth.reversed ? 0u : 1u,
                   depth.NearDepth(), depth.FarDepth(), depth.gap_at, depth.gap_frames);
-      if (dx10 || depth9 || depth_gl) std::printf(",\"depth_samples\":%u", scene_depth(renderer.get()).samples);
+      if (depth.camera) std::printf(",\"depth_camera\":true");
+      if (depth.mapped_camera) {
+        std::printf(",\"mapped_depth_camera\":true");
+      }
+      if (dx10 || single_depth) std::printf(",\"depth_samples\":%u", scene_depth(renderer.get()).samples);
       if (depth.complementary) std::printf(",\"depth_complementary\":true");
       if (depth.ObserveViewport()) {
         std::printf(",\"depth_clear_before_present\":%u,\"depth_viewport_max\":%.9g",
@@ -1198,6 +1355,7 @@ int RunSource(int argc, wchar_t** argv) {
       idle.directory.resize(slash + 1);
       idle.directory += L"NR-Nexus-Carrier\\";
     }
+    std::array<int64_t, 3> fsr2_begin{};
     const auto start = Qpc();
     auto deadline = start;
     auto previous = start;
@@ -1504,7 +1662,16 @@ int RunSource(int argc, wchar_t** argv) {
       }
       const bool use_secondary = alternate && (phase != 1 || (frame - switch_at) % 2 == 0);
       auto* active = use_secondary ? alternate.get() : renderer.get();
-      const auto stamp = use_secondary ? (frame | 0x800000U) : frame;
+      if (frame == scene_cut_at && !embedded_fsr2) static_cast<DxgiSource*>(active)->CutScene();
+      // Color, camera and depth must advance together. Keep the source Present index independent.
+      const auto stamp = camera_phase != UINT32_MAX ? 2U * frame + camera_phase
+                                                    : (use_secondary ? (frame | 0x800000U) : frame);
+      if (fsr2.source_switch) {
+        const auto segment = static_cast<uint32_t>(3 * (begin - start) / (seconds * hz));
+        if (!fsr2_begin[segment]) fsr2_begin[segment] = begin;
+        static_cast<Dx12*>(active)->SetFsr2Segment(segment);
+      }
+      if (frame == scene_cut_at && embedded_fsr2) static_cast<Dx12*>(active)->CutFsr2History(frame);
       const auto [presenting, done, result, rebuilt] = RenderFrame(*active, pattern, stamp, still, [&](const auto& change) {
         Check(api == L"vk", "unexpected Vulkan surface event");
         if (vk_application) verify_vk_window();
@@ -1513,6 +1680,10 @@ int RunSource(int argc, wchar_t** argv) {
         if (vk_application) verify_vk_window();
         if (!use_secondary) size = client = source->Extent();
       });
+      if (frame == scene_cut_at) {
+        std::printf("{\"event\":\"scene_cut\",\"frame\":%u,\"present_qpc\":%lld,\"return_qpc\":%lld}\n", frame, presenting, done);
+        std::fflush(stdout);
+      }
       const auto rendered = api == L"vk" ? static_cast<Vulkan*>(active)->Extent() : size;
       if (depth.enabled) {
         const auto& actual = scene_depth(active);
@@ -1521,7 +1692,7 @@ int RunSource(int argc, wchar_t** argv) {
                       "\"bound\":%u,\"width\":%u,\"height\":%u,\"present_qpc\":%lld,\"return_qpc\":%lld,\"hr\":%ld",
                       frame, window_id(window.get()), actual.generation, static_cast<unsigned>(actual.bound),
                       rendered.width, rendered.height, presenting, done, result);
-          if (dx10 || depth9 || depth_gl) std::printf(",\"depth_samples\":%u", actual.samples);
+          if (dx10 || single_depth) std::printf(",\"depth_samples\":%u", actual.samples);
           if (depth.action != DepthAction::NONE) {
             std::printf(",\"action\":\"%s\",\"action_qpc\":%lld,\"action_return_qpc\":%lld",
                         DepthActionName(actual.performed), actual.action_qpc, actual.action_return_qpc);
@@ -1598,7 +1769,9 @@ int RunSource(int argc, wchar_t** argv) {
             }
           }
         }
+        if (camera_phase != UINT32_MAX) Check(std::fprintf(csv.get(), ",%u", stamp) > 0, "write phase stamp");
         Check(std::fputc('\n', csv.get()) != EOF, "write CSV line");
+        if (fsr2.source_switch && !frame) Check(std::fflush(csv.get()) == 0, "publish FSR2 start time");
       }
       CheckHr(result, "Present");
       if (result == DXGI_STATUS_OCCLUDED || result == S_PRESENT_OCCLUDED) {
@@ -1628,6 +1801,28 @@ int RunSource(int argc, wchar_t** argv) {
       Check(std::fflush(csv.get()) == 0, "flush CSV");
     }
     const auto last_rendered = size;
+    EmbeddedFsr2::Counts fsr2_counts;
+    if (embedded_fsr2) {
+      fsr2_counts = static_cast<Dx12*>(renderer.get())->FinishFsr2();
+      if (fsr2.source_switch) {
+        constexpr const char* SOURCES[] = {"fsr2", "spatial", "fsr2_restored"};
+        for (size_t i = 0; i < fsr2_begin.size(); ++i) {
+          const auto& segment = fsr2_counts.segments[i];
+          const auto end = i + 1 < fsr2_begin.size() ? fsr2_begin[i + 1] : previous;
+          std::printf("{\"event\":\"fsr2_segment\",\"source\":\"%s\",\"output_allocation\":%u,"
+                      "\"begin_qpc\":%lld,\"end_qpc\":%lld,\"frames\":%u,\"original\":%u,\"changed\":%u}\n",
+                      SOURCES[i], i == 2 ? 2u : 1u, fsr2_begin[i], end,
+                      segment.frames, segment.frames - segment.changed, segment.changed);
+        }
+      }
+    }
+    SceneFieldCounts fields;
+    if (scene_fields) {
+      if (api == L"vk") fields = static_cast<Vulkan*>(renderer.get())->SceneCounts();
+      else if (api == L"dx12") fields = static_cast<Dx12*>(renderer.get())->SceneCounts();
+      else fields = static_cast<DxgiSource*>(renderer.get())->SceneCounts();
+    }
+    const auto camera_frames = depth.camera ? scene_depth(renderer.get()).camera_frames : 0U;
     if (auto_resize_client) {
       follow.owner = nullptr;
       if (!quit && !IsIconic(window.get())) client = WindowView::Read(window.get()).Dimensions();
@@ -1686,11 +1881,33 @@ int RunSource(int argc, wchar_t** argv) {
     if (renderer) {
       renderer->PrintSync();
     }
+    if (scene_fields) {
+      std::printf(",\"scene_fields_frames\":%u,\"scene_fields_resets\":%u", fields.frames, fields.resets);
+    }
     if (depth.enabled) {
       std::printf(",\"depth_draw_frames\":%u,\"depth_generations\":%u", depth_draws, depth_generation);
+      if (depth.camera) std::printf(",\"depth_camera_frames\":%u", camera_frames);
       if (depth.action != DepthAction::NONE) std::printf(",\"depth_action_frames\":%u", depth_actions);
       if (depth.ObserveViewport()) std::printf(",\"depth_closing_clears\":%u", closing_clears);
       if (depth.complementary) std::printf(",\"depth_complementary_frames\":%u", complementary_frames);
+    }
+    if (embedded_fsr2) {
+      std::printf(",\"fsr2_frames\":%u,\"fsr2_original\":%u,\"fsr2_changed\":%u,\"fsr2_wrong_groups\":%u,"
+                  "\"fsr2_wrong_constants\":%u,\"fsr2_resumed\":%u,\"fsr2_resumed_changed\":%u",
+                  fsr2_counts.frames, fsr2_counts.original, fsr2_counts.changed, fsr2_counts.wrong_groups,
+                  fsr2_counts.wrong_constants, fsr2_counts.resumed, fsr2_counts.resumed_changed);
+      if (fsr2.depth_direction != EmbeddedFsr2::DepthDirection::UNKNOWN) {
+        std::printf(",\"fsr2_depth_frames\":%u", fsr2_counts.depth_frames);
+      }
+      if (fsr2.cut_probe) std::printf(",\"fsr2_cut_probe_frames\":%u", fsr2_counts.cut_probe_frames);
+      if (fsr2.scene_hud) std::printf(",\"fsr2_hud_frames\":%u", fsr2_counts.hud_frames);
+      if (!fsr2_receipt.empty()) {
+        std::printf(",\"fsr2_receipt_frames\":%u,\"fsr2_read_only_frames\":%u,\"fsr2_alias_frames\":%u",
+                    fsr2_counts.receipt_frames, fsr2_counts.read_only_frames, fsr2_counts.alias_frames);
+      }
+      if (!fsr2_snorm.empty()) {
+        std::printf(",\"fsr2_snorm_frames\":%u", fsr2_counts.snorm_frames);
+      }
     }
     std::printf(",\"occluded\":%u,\"quit\":%u,\"elapsed_s\":%.6f,\"mean_present_call_ms\":%.5f,",
                 occluded, static_cast<unsigned>(quit),

@@ -29,6 +29,7 @@
 
 #include "brand.h"
 #include "update_release.hpp"
+#include "update_notice.hpp"
 #include "preset_dialog.hpp"
 #include "version.h"
 
@@ -43,6 +44,8 @@ struct Settings {
   bool auto_check = true;
   std::filesystem::path download_directory;
   int64_t next_auto_check_utc = 0;
+  bool auto_database = true;
+  bool notify_updates = true;
 };
 
 struct Snapshot {
@@ -101,7 +104,7 @@ struct TaskResult {
   int64_t retry_after_utc = 0;
 };
 
-enum class TaskKind { CHECK, DOWNLOAD, CHOOSE_DIRECTORY, OPEN_DIRECTORY, OPEN_RELEASE };
+enum class TaskKind { CHECK, DOWNLOAD, CHOOSE_DIRECTORY, OPEN_DIRECTORY, OPEN_RELEASE, OPEN_HISTORY };
 
 class Service {
  public:
@@ -147,10 +150,14 @@ class Service {
     return settings;
   }
 
-  void SetAutoCheck(bool enabled) {
+  void SetAutoCheck(bool enabled) { SetPreference(&Settings::auto_check, enabled); }
+  void SetAutoDatabase(bool enabled) { SetPreference(&Settings::auto_database, enabled); }
+  void SetNotifyUpdates(bool enabled) { SetPreference(&Settings::notify_updates, enabled); }
+
+  void SetPreference(bool Settings::* field, bool enabled) {
     const std::unique_lock lock(state_.mutex);
-    if (state_.snapshot.settings.auto_check != enabled) {
-      state_.snapshot.settings.auto_check = enabled;
+    if (state_.snapshot.settings.*field != enabled) {
+      state_.snapshot.settings.*field = enabled;
       state_.settings_dirty = true;
     }
   }
@@ -213,7 +220,8 @@ class Service {
     auto task = std::make_unique<Task>(Task{.service = this,
                                            .kind = kind,
                                            .now_utc = now_utc,
-                                           .release = snapshot.release});
+                                           .release = snapshot.release,
+                                           .automatic = automatic});
     switch (kind) {
       case TaskKind::CHECK:
         task->etag = state_.etag;
@@ -234,6 +242,8 @@ class Service {
         break;
       case TaskKind::OPEN_RELEASE:
         if (!snapshot.release) return false;
+        break;
+      case TaskKind::OPEN_HISTORY:
         break;
     }
 
@@ -298,6 +308,7 @@ class Service {
     TaskKind kind;
     int64_t now_utc;
     std::shared_ptr<const Release> release;
+    bool automatic = false;
     std::wstring etag;
     std::filesystem::path directory;
     std::filesystem::path fallback_directory;
@@ -364,6 +375,23 @@ class Service {
                     if (result.error.code != Error::NONE) return result;
                     auto release = ParseRelease(body, service.origin_);
                     if (release) {
+                      // Highlights are optional display data, independently of the verified
+                      // download asset. An unavailable or invalid summary never fails the check.
+                      const auto local = ParseVersion(NR_NEXUS_VERSION);
+                      const auto newer = local && CompareVersions(*local, *ParseVersion(release->version)) == CheckState::UPDATE_AVAILABLE;
+                      if (newer && release->highlights_asset) {
+                        const auto& asset = *release->highlights_asset;
+                        const auto summary_deadline = (std::min)(deadline, TransferClock::now() + std::chrono::seconds(5));
+                        const auto summary = OpenResponse(service.origin_, asset.url, true, {}, service.stop_, summary_deadline);
+                        if (summary.error.code == Error::NONE && summary.status == 200) {
+                          std::string json;
+                          const auto error = ReadBody(summary, asset.size, Error::RESPONSE_TOO_LARGE, service.stop_, summary_deadline,
+                              [&](const char* data, DWORD bytes) -> Failure { json.append(data, bytes); return {}; });
+                          if (error.code == Error::NONE && json.size() == asset.size) {
+                            release->highlights = ParseHighlights(json, release->version);
+                          }
+                        }
+                      }
                       result.release = std::make_shared<const Release>(std::move(*release));
                       result.etag = response.Header(WINHTTP_QUERY_ETAG);
                       auto tag = std::wstring_view(result.etag);
@@ -564,12 +592,18 @@ class Service {
                 if (!dialogs::OpenFolder(task->directory, nullptr)) return {.error = {.code = Error::SHELL}};
                 return {};
               }
-              case TaskKind::OPEN_RELEASE: {
-                http::Url parts;
-                if (!TrustedUrl(task->release->html_url, service.origin_, UrlUse::RELEASE_PAGE, &parts)) {
-                  return {.error = {.code = Error::INVALID_URL}};
+              case TaskKind::OPEN_RELEASE:
+              case TaskKind::OPEN_HISTORY: {
+                std::wstring url;
+                if (task->kind == TaskKind::OPEN_RELEASE) {
+                  http::Url parts;
+                  if (!TrustedUrl(task->release->html_url, service.origin_, UrlUse::RELEASE_PAGE, &parts)) {
+                    return {.error = {.code = Error::INVALID_URL}};
+                  }
+                  url.assign(task->release->html_url.begin(), task->release->html_url.end());
+                } else {
+                  url = L"https://github.com/williamstosh/DLSS5-NR-Nexus/releases";
                 }
-                const std::wstring url(task->release->html_url.begin(), task->release->html_url.end());
                 dialogs::internal::Apartment apartment;
                 if (FAILED(apartment.status)) {
                   return {.error = {.code = Error::SHELL, .os_code = static_cast<uint32_t>(apartment.status)}};
@@ -593,32 +627,39 @@ class Service {
       } catch (...) {
         result.error.code = Error::INTERNAL;
       }
-      const std::unique_lock lock(service.state_.mutex);
-      auto& snapshot = service.state_.snapshot;
-      if (result.retry_after_utc > snapshot.retry_after_utc) {
-        snapshot.retry_after_utc = result.retry_after_utc;
+      std::shared_ptr<const Release> notice;
+      {
+        const std::unique_lock lock(service.state_.mutex);
+        auto& snapshot = service.state_.snapshot;
+        if (result.retry_after_utc > snapshot.retry_after_utc) {
+          snapshot.retry_after_utc = result.retry_after_utc;
+        }
+        switch (task->kind) {
+          case TaskKind::CHECK:
+            snapshot.check_error = result.error;
+            if (result.error.code == Error::NONE) {
+              snapshot.release = std::move(result.release);
+              service.state_.etag = std::move(result.etag);
+              snapshot.settings.next_auto_check_utc = task->CurrentUtc() + DAY;
+              service.state_.settings_dirty = true;
+              if (task->automatic && snapshot.settings.notify_updates
+                  && result.check_state == CheckState::UPDATE_AVAILABLE) notice = snapshot.release;
+            }
+            snapshot.check_state = result.check_state;
+            snapshot.stale = result.error.code != Error::NONE && snapshot.release != nullptr;
+            break;
+          case TaskKind::DOWNLOAD:
+            snapshot.download_error = result.error;
+            snapshot.download_state = (result.error.code == Error::NONE ? DownloadState::COMPLETED : DownloadState::FAILED);
+            snapshot.completed_path = std::move(result.path);
+            break;
+          default:
+            snapshot.action_error = result.error;
+            break;
+        }
       }
-      switch (task->kind) {
-        case TaskKind::CHECK:
-          snapshot.check_error = result.error;
-          if (result.error.code == Error::NONE) {
-            snapshot.release = std::move(result.release);
-            service.state_.etag = std::move(result.etag);
-            snapshot.settings.next_auto_check_utc = task->CurrentUtc() + DAY;
-            service.state_.settings_dirty = true;
-          }
-          snapshot.check_state = result.check_state;
-          snapshot.stale = result.error.code != Error::NONE && snapshot.release != nullptr;
-          break;
-        case TaskKind::DOWNLOAD:
-          snapshot.download_error = result.error;
-          snapshot.download_state = (result.error.code == Error::NONE ? DownloadState::COMPLETED : DownloadState::FAILED);
-          snapshot.completed_path = std::move(result.path);
-          break;
-        default:
-          snapshot.action_error = result.error;
-          break;
-      }
+      // Notification delivery must not serialize menu or settings reads.
+      if (notice) PublishNotice(NoticeKind::PLUGIN, notice->version);
     }
     FreeLibraryAndExitThread(module, 0);
   }
@@ -630,10 +671,16 @@ inline Service service;
 
 inline void Configure(const Settings& settings, const std::filesystem::path& addon_directory) {
   internal::service.Configure(settings, addon_directory);
+  notify_enabled.store(internal::service.GetSnapshot().settings.notify_updates, std::memory_order_relaxed);
 }
 inline Snapshot GetSnapshot() { return internal::service.GetSnapshot(); }
 inline std::optional<Settings> TakeSettingsUpdate() { return internal::service.TakeSettingsUpdate(); }
 inline void SetAutoCheck(bool enabled) { internal::service.SetAutoCheck(enabled); }
+inline void SetAutoDatabase(bool enabled) { internal::service.SetAutoDatabase(enabled); }
+inline void SetNotifyUpdates(bool enabled) {
+  internal::service.SetNotifyUpdates(enabled);
+  notify_enabled.store(enabled, std::memory_order_relaxed);
+}
 inline bool SetDownloadDirectory(const std::filesystem::path& path) { return internal::service.SetDownloadDirectory(path); }
 inline bool OnStartup(int64_t now_utc = UtcNow()) { return internal::service.Start(internal::TaskKind::CHECK, now_utc, true); }
 inline bool StartCheck(int64_t now_utc = UtcNow()) { return internal::service.Start(internal::TaskKind::CHECK, now_utc); }
@@ -641,6 +688,7 @@ inline bool StartDownload() { return internal::service.Start(internal::TaskKind:
 inline bool ChooseDirectory() { return internal::service.Start(internal::TaskKind::CHOOSE_DIRECTORY); }
 inline bool OpenDirectory(bool completed) { return internal::service.Start(internal::TaskKind::OPEN_DIRECTORY, UtcNow(), false, completed); }
 inline bool OpenRelease() { return internal::service.Start(internal::TaskKind::OPEN_RELEASE); }
+inline bool OpenHistory() { return internal::service.Start(internal::TaskKind::OPEN_HISTORY); }
 inline void OnHostUnload() { internal::service.OnHostUnload(); }
 inline void Shutdown() noexcept { internal::service.Shutdown(); }
 

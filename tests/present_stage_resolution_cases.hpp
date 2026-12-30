@@ -770,6 +770,100 @@ int Run(bool hardware, bool brightness_only = false) {
     }
 
     if (!hardware && !brightness_only) {
+      // A direct Take test misses the model-only calls before the real color
+      // pass and the private adaptive recording that can follow that pass.
+      namespace rate = addon::output_framerate;
+      auto color = texture(DXGI_FORMAT_R8G8B8A8_UNORM);
+      const auto* key = static_cast<const void*>(std::addressof(color));
+      auto& stream = native::present_streams[key];
+      const auto chain = reinterpret_cast<uintptr_t>(key);
+      const auto back = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get()));
+      const auto queue = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.queue.Get()));
+      const std::array buffers{back};
+      rate::RegisterPresentOutput(chain, reinterpret_cast<uintptr_t>(gpu.device.Get()), chain, buffers);
+      const auto output = rate::MatchPresentOutput(chain, back);
+      stream.application_output = output;
+      const auto previous_hook = native::hook_point.exchange(native::kHookRender);
+      const auto previous_passes = native::stack_passes.exchange(1);
+      const auto previous_scale = native::nr_resolution_scale.exchange(addon::profiles::kLiteResolutionScale);
+      const auto previous_auto = native::lite_automatic_requested.exchange(true);
+      const auto previous_codec = native::codec_mode.exchange(0);
+      const auto previous_adaptive = native::nr_adaptive_enabled.exchange(false);
+      native::FeatureState contract;
+      contract.input_width = contract.input_height = 16;
+      contract.has_motion_scale_x = contract.has_motion_scale_y = true;
+      contract.motion_scale_x = contract.motion_scale_y = 1.f;
+      native::PresentTarget target;
+      target.domain = addon::present_restore_scope::Domain::FINAL_PRESENT;
+      target.output_state = D3D12_RESOURCE_STATE_COMMON;
+      target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
+      target.capture_display = true;
+      native::SnapshotPresentRestoreConfiguration(&target);
+      target.swapchain_identity = chain;
+      target.adaptive_output = output;
+      pair::stamps = {0x3a00, 0x3a00};
+      const auto deliver = [&] {
+        pair::evaluations.clear();
+        gpu.Write(color.Get(), 96);
+        const auto original = Capture(gpu, color.Get(), D3D12_RESOURCE_STATE_COMMON);
+        gpu.Submit();
+        const addon::fg::xefg::OrdinaryPresentAttempt attempt{chain, ++native::ordinary_present_attempt_serial};
+        target.ordinary_attempt = target.lite_attempt = attempt;
+        auto& owner = native::ordinary_present_attempts[key];
+        owner = {.attempt = attempt, .monitor_configuration = native::configuration_generation.load(),
+                 .output = output, .swapchain = chain, .backbuffer = back, .queue = queue,
+                 .event_access = {.allowed = true}, .pre_effects_full_color = true};
+        native::ordinary_present_event_attempts.push_back(attempt);
+        Check(native::BeginLiteTurn(stream, key), "Lite opens the next ordinary interval without Before SR");
+        auto& block = native::FillPresentBlock(&stream, color.Get(), motion.Get(), depth.Get(), contract, 16, 16, 1.f, 0, true);
+        auto* slot = &native::present_ring.slots[(native::present_ring.submitted + 1) % native::kPresentRing];
+        const bool submitted = native::SubmitPresentGroup(gpu.queue.Get(), nullptr, slot, stream, block, nullptr, target, true, {});
+        const auto written = Capture(gpu, color.Get(), D3D12_RESOURCE_STATE_COMMON);
+        gpu.Submit();
+        const bool delivered = submitted && owner.receipt.executed && owner.receipt.output_ready && owner.receipt.group_complete;
+        if (delivered) {
+          Check(!native::TakeLitePresent(attempt) && !pair::evaluations.empty()
+                    && pair::evaluations.front().input.width == 8 && pair::evaluations.front().input.height == 8,
+                "only the Lite color pass consumes the attempt and uses half the output dimensions");
+          const auto before = original.Pixels();
+          const auto after = written.Pixels();
+          Check(before.size() == 16 * 16 * 4 && before.size() == after.size() && before != after, "Lite writes an actual RGB edit");
+          for (size_t i = 3; i < after.size(); i += 4) Check(before[i] == after[i], "Lite preserves source alpha");
+        }
+        native::EndOrdinaryPresentAttempt(attempt);
+        return delivered;
+      };
+      uint32_t deliveries = 0;
+      for (uint32_t i = 0; i < 8 && deliveries < 2; ++i) deliveries += deliver();
+      Check(deliveries == 2 && native::nr_resolution_scale.load() == addon::profiles::kLiteResolutionScale,
+            "Lite delivers on cold initialization and a later interval without changing Before SR settings");
+      const auto previous_levels = native::nr_adaptive_selected_levels.exchange(2);
+      const auto previous_limited = native::nr_adaptive_limited_residency.exchange(false);
+      native::nr_adaptive_enabled.store(true);
+      bool ready = false;
+      for (uint32_t i = 0; i < 24 && !ready; ++i) {
+        if (!deliver()) continue;
+        const auto& session = native::features.at(stream.Handle(true)).adaptive_session;
+        ready = session && session->ladder.count == 2 && session->TargetReady();
+      }
+      Check(ready, "Lite adaptive standby prepares inside the consumed attempt");
+      native::nr_adaptive_enabled.store(previous_adaptive);
+      native::nr_adaptive_selected_levels.store(previous_levels);
+      native::nr_adaptive_limited_residency.store(previous_limited);
+      native::lite_automatic_requested.store(previous_auto);
+      native::nr_resolution_scale.store(previous_scale);
+      native::stack_passes.store(previous_passes);
+      native::hook_point.store(previous_hook);
+      native::codec_mode.store(previous_codec);
+      native::RetirePresentStream(key);
+      rate::DestroyPresentOutput(chain);
+      Check(native::ReleasePresentRing(), "retire Lite command lists");
+      native::DrainRetiredResources(true);
+      Check(native::EnsurePresentRing(gpu.device.Get()), "restore the ordinary Present ring");
+      std::cout << "PASS Lite ordinary DX12 WARP+MOCK prepared_color=1 repeat_interval=1 half_grid=1 standby=1\n";
+    }
+
+    if (!hardware && !brightness_only) {
       // Follow the ordinary Present producer's full B into the same mock
       // reader, after the real producer queue submitted the color write.
       namespace policy = addon::internal::present_frame_policy;
@@ -869,6 +963,7 @@ int Run(bool hardware, bool brightness_only = false) {
         delivery.guides.motion = mv.Get();
         delivery.guides.depth = z.Get();
         delivery.guides.motion_ready = delivery.guides.depth_ready = true;
+        delivery.raster_jitter_uv = std::array{.25f / width, -.375f / height};
         backend::WindowFrameDx12 input{.final_color = color.Get(),
             .color_state = D3D12_RESOURCE_STATE_COMMON, .producer_fence = delivery.fence.Get(),
             .producer_value = delivery.value, .enabled = false};
@@ -877,6 +972,9 @@ int Run(bool hardware, bool brightness_only = false) {
                   && input.source_epoch == stream.temporal_epoch && input.source_sequence == attempt
                   && input.color_version == 1 && input.motion == mv.Get() && input.depth == z.Get(),
               "the independent input carries exact source identity and full native guides with edited B");
+        Check(std::abs(input.jitter_x - .25f) < .00001f && std::abs(input.jitter_y + .375f) < .00001f
+                  && backend::fsr_prepare::JitterPixels({}, width, height) == std::array{0.f, 0.f},
+              "the current FSR Prepare raster receives real phase and unavailable phase has a zero fallback");
         Check(SUCCEEDED(gpu.queue->Wait(input.producer_fence, input.producer_value)),
               "mock independent consumer orders its first read after the genuine color writer");
         gpu.Transition(input.final_color, input.color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);

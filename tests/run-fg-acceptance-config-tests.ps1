@@ -5,7 +5,7 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
-foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrTestColorSettings','Get-NrEditReuseSettings','Set-WitcherFpsLimit','Get-WitcherSrSettings','Set-WitcherGameSettings','Restore-WitcherGameSettings','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
+foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrTestColorSettings','Get-NrEditReuseSettings','Set-WitcherFpsLimit','Get-WitcherSrSettings','Set-WitcherGameSettings','Restore-WitcherGameSettings','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Assert-WitcherOptiRoute','Get-WitcherDlssReadback','Copy-ControlMaskGpuEvidence')) {
     $definition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     if ($null -eq $definition) { throw "Missing production transform: $name" }
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -89,7 +89,8 @@ if ($restored.conflicts.Count -ne 1 -or $restored.conflicts[0] -cne 'XESSQuality
 $srStatements = $ast.EndBlock.Statements | Where-Object { $_.Extent.Text -match '\$taskSrOverrides' -and
     $_.Extent.StartOffset -lt $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst]}, $true).Extent.StartOffset }
 $srParameters = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -in
-    @('SrProvider','SrOnly','UnifiedSr','SrPreset','SrQuality','SrRatioPercent','SrUnifiedRatio','AddonAbsentControl','StandaloneXeFg3x',
+    @('GameDlssG','GameDlssRR','PassThroughOptiScalerFg','DisableOptiScalerFg','CleanEnvironment','ControlMaskCase','XeFGUiComposition',
+      'SrProvider','SrOnly','SceneFeed','UnifiedSr','SrMode','SrPreset','SrQuality','SrRatioPercent','SrUnifiedRatio','AddonAbsentControl','StandaloneXeFg3x',
       'RestoreInstallation','InstallOnly','NrHookPoint','NrPasses','NvidiaVfgSdkDirectory','StartNrDisabled') }
 $bindSr = [scriptblock]::Create('param(' + ($srParameters.Extent.Text -join ',') + ")`n" +
     ($srStatements.Extent.Text -join "`n") + "`nreturn `$taskSrOverrides")
@@ -97,6 +98,12 @@ if ((& $bindSr -SrOnly).Count -ne 0) { throw 'Default SR test changed Nexus sett
 $overrides = & $bindSr -SrOnly -SrProvider XeSS -UnifiedSr -SrPreset 11 -SrQuality 3
 if ($overrides.Count -ne 3 -or $overrides.NRUnifiedDLSSSR -ne 1 -or $overrides.NRDLSSSRPreset -ne 11 -or
         $overrides.NRDLSSSRQuality -ne 3) { throw 'Nexus SR config mapping failed' }
+$feed = & $bindSr -SrOnly -SceneFeed -UnifiedSr:$false -SrMode 0
+if ($feed.Count -ne 3 -or $feed.NRSceneFeed -ne 1 -or $feed.NRUnifiedDLSSSR -ne 0 -or
+        $feed.NRDLSSSRMode -ne 0) { throw 'Explicit Scene Feed or game mode overrides lost' }
+$mode = & $bindSr -SrOnly -SceneFeed:$false -SrMode 7 -SrQuality 3
+if ($mode.Count -ne 3 -or $mode.NRSceneFeed -ne 0 -or $mode.NRDLSSSRMode -ne 7 -or
+        $mode.NRDLSSSRQuality -ne 3) { throw 'Scene Feed mode must remain separate from the ratio editor' }
 $balanced = & $bindSr -SrOnly -UnifiedSr -SrQuality 2 -SrRatioPercent 66.67
 if ($balanced.Count -ne 4 -or $balanced.NRDLSSSRRatioBalanced -ne 6667 -or
         $balanced.NRDLSSSRUnifiedRatio -ne 0) { throw 'Per-mode SR ratio changed unrelated settings' }
@@ -112,12 +119,86 @@ foreach ($invalidRatio in @(@{SrRatioPercent=55},@{SrRatioPercent=33.32;SrQualit
     try { & $bindSr -SrOnly @invalidRatio | Out-Null } catch { $rejected = $true }
     if (-not $rejected) { throw 'Ambiguous or invalid render ratio accepted' }
 }
+$gameFgSession = @{RestoreInstallation=$true; UnifiedSr=$true; SrProvider='DLSS'; GameDlssG='On'}
+$gameFgOverrides = & $bindSr @gameFgSession
+if ($gameFgOverrides.Count -ne 3 -or $gameFgOverrides.UiMonitorVisible -ne 0 -or $gameFgOverrides.NRUnifiedDLSSSR -ne 1 -or
+        $gameFgOverrides.NRIndependentFG -ne 0 -or (& $bindSr @gameFgSession -SrPreset 100).NRDLSSSRPreset -ne 100) {
+    throw 'Game FG must isolate independent FG and only change the SR preset when requested'
+}
+foreach ($override in @(@{GameDlssG='Auto'},@{GameDlssG='Off';UnifiedSr=$false},@{SrOnly=$true},@{SrProvider='XeSS'},
+        @{RestoreInstallation=$false},@{InstallOnly=$true},@{StandaloneXeFg3x=$true},@{NvidiaVfgSdkDirectory='synthetic'},
+        @{AddonAbsentControl=$true},@{DisableOptiScalerFg=$true},@{ControlMaskCase='T1'},@{CleanEnvironment=$true},
+        @{XeFGUiComposition=0},@{SrPreset=99},@{GameDlssRR='Auto'})) {
+    $invalid = $gameFgSession.Clone()
+    foreach ($entry in $override.GetEnumerator()) { $invalid[$entry.Key] = $entry.Value }
+    $rejected = $false
+    try { & $bindSr @invalid | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Incompatible game DLSS-G session accepted' }
+}
+$gameFgSession.GameDlssG = 'Off'
+$off = & $bindSr @gameFgSession -GameDlssRR Off -PassThroughOptiScalerFg
+if ($off.NRIndependentFG -ne 0 -or $off.NRUnifiedDLSSSR -ne 1) { throw 'DLSS-G Off lost SR isolation' }
+$gameText = $srFixture + "EnableRT=true`r`n"
+$nexusText = "[RenoDX.DLSS5]`r`nNRUnifiedDLSSSR=1`r`nNRIndependentFG=0`r`nUiMonitorVisible=0`r`n[Other]`r`nPrivate=omit`r`n"
+$optiText = "[FrameGen]`r`nEnabled = false`r`nFGInput = NoFG`r`nFGOutput = NoFG`r`n"
+foreach ($arm in 'On','Off') {
+    $plan = Get-WitcherSrSettings DLSS '' $false $arm
+    $edited = Set-WitcherGameSettings $gameText $plan
+    $mode = [int]($arm -eq 'On')
+    $expected = $gameText.Replace('DLSSGMode=1',"DLSSGMode=$mode").Replace('XessFrameGeneration=true','XessFrameGeneration=false').
+        Replace('FSRFramegen=1','FSRFramegen=0').Replace('AAMode=1','AAMode=6').Replace('DLSSQuality=0','DLSSQuality=1')
+    if ($edited -cne $expected -or $plan.Contains('EnableDLSSRR')) { throw 'Game FG comparison changed RR or unrelated settings' }
+    $restored = Restore-WitcherGameSettings $gameText $edited $plan
+    if ($restored.conflicts.Count -or $restored.text -cne $gameText) { throw 'DLSS-G round-trip failed' }
+    foreach ($present in $false,$true) {
+        Assert-WitcherOptiRoute $present $present
+        $rejected = $false
+        try { Assert-WitcherOptiRoute $present (-not $present) } catch { $rejected = $true }
+        if (-not $rejected) { throw 'OptiScaler.ini presence and explicit pass-through must match' }
+        $opti = if ($present) { $optiText }
+        $readback = Get-WitcherDlssReadback $edited $nexusText $plan $gameFgOverrides $opti
+        if ($readback.source -cne 'prelaunch_config_readback' -or $readback.nexus_settings.Count -ne 3 -or
+                $readback.nexus_settings.UiMonitorVisible -cne '0' -or
+                $readback.game_settings.EnableDLSSRR -cne 'true' -or $readback.game_settings.EnableRT -cne 'true' -or
+                $readback.game_settings.DLSSGMode -cne [string]$mode -or
+                $readback.optiscaler_fg -cne $(if ($present) { 'NoFG' } else { 'config_absent' })) {
+            throw 'Invalid or overly broad staged configuration readback'
+        }
+    }
+}
+foreach ($rr in 'On','Off') {
+    $rrPlan = Get-WitcherSrSettings DLSS '' $false 'On' $rr
+    if ($rrPlan.EnableDLSSRR -cne ($rr -eq 'On').ToString().ToLowerInvariant()) { throw 'Explicit game RR override lost' }
+}
+$missing = Get-WitcherDlssReadback ($edited.Replace('EnableRT=true','').Replace('EnableDLSSRR=true','')) $nexusText $plan $gameFgOverrides $null
+if ($missing.game_settings.EnableRT -ne 'unknown' -or $missing.game_settings.EnableDLSSRR -ne 'unknown') { throw 'Missing RR/RT evidence inferred' }
+foreach ($case in @(
+    @($edited.Replace('DLSSGMode=0','DLSSGMode=1'),$nexusText,$optiText),
+    @($edited,$nexusText.Replace('NRIndependentFG=0','NRIndependentFG=2'),$optiText),
+    @($edited,$nexusText.Replace('UiMonitorVisible=0','UiMonitorVisible=1'),$optiText),
+    @($edited,($nexusText + $nexusText),$optiText),
+    @($edited,$nexusText,$optiText.Replace('FGInput = NoFG','FGInput = DLSSG'))
+)) {
+    $rejected = $false
+    try { Get-WitcherDlssReadback $case[0] $case[1] $plan $gameFgOverrides $case[2] | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Accepted mismatched staged settings' }
+}
 $xeFgSession = @{SrOnly=$true; StandaloneXeFg3x=$true; RestoreInstallation=$true; NrHookPoint=2; NrPasses=1}
 $native = & $bindSr @xeFgSession -SrProvider FSR -UnifiedSr
-if ($native.NRUnifiedDLSSSR -ne 1 -or $native.NeuralUplift -ne 1 -or $native.NRPresentGuides -ne 0 -or
+if ($native.NRUnifiedDLSSSR -ne 1 -or $native.NeuralUplift -ne 1 -or $native.Contains('NRPresentGuides') -or
         $native.NRIndependentFG -ne 2 -or $native.NRIndependentFGBackend -ne 1 -or $native.NRIndependentXeFGFrames -ne 2 -or
-        $native.NRIndependentXeFGDynamic -ne 0 -or $native.NRTemporalGuideEstimation -ne 0) {
-    throw 'Native-only XeFG must use the fixed 3x backend with Present guides and no estimators'
+        $native.NRIndependentXeFGDynamic -ne 0 -or $native.Contains('NRSceneFeed') -or
+        $native.Contains('NRTemporalGuideEstimation')) {
+    throw 'Standalone XeFG must select fixed 3x without overriding guide selection'
+}
+$vfg = $ast.Find({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and
+    $node.Clauses[0].Item1.Extent.Text -eq '$NvidiaVfgSdkDirectory' -and
+    $node.Extent.Text.Contains('$taskModelSettings.NRIndependentVFGSdkDirectory')}, $true)
+if (-not $vfg) { throw 'Missing VFG model settings' }
+$vfgKeys = $vfg.FindAll({param($node) $node -is [Management.Automation.Language.AssignmentStatementAst]}, $true).
+    ForEach({ $_.Left.Extent.Text })
+if ($vfgKeys -contains '$taskModelSettings.NRTemporalGuideEstimation' -or $vfgKeys -contains '$taskModelSettings.NRSceneFeed') {
+    throw 'Standalone VFG must preserve guide selection'
 }
 foreach ($override in @(@{NrHookPoint=0},@{NrPasses=2},@{InstallOnly=$true},@{RestoreInstallation=$false},
         @{StartNrDisabled=$true},@{NvidiaVfgSdkDirectory='synthetic'},@{SrOnly=$false})) {
@@ -125,9 +206,10 @@ foreach ($override in @(@{NrHookPoint=0},@{NrPasses=2},@{InstallOnly=$true},@{Re
     foreach ($entry in $override.GetEnumerator()) { $invalid[$entry.Key] = $entry.Value }
     $rejected = $false
     try { & $bindSr @invalid | Out-Null } catch { $rejected = $true }
-    if (-not $rejected) { throw 'Incompatible native XeFG session accepted' }
+    if (-not $rejected) { throw 'Incompatible standalone XeFG session accepted' }
 }
-foreach ($invalid in @(@{SrProvider='FSR'}, @{UnifiedSr=$true}, @{SrOnly=$true; SrPreset=9},
+foreach ($invalid in @(@{SrProvider='FSR'}, @{UnifiedSr=$true}, @{SrOnly=$true; SrPreset=9}, @{SrOnly=$true; GameDlssRR='On'},
+        @{SceneFeed=$false}, @{SrMode=0}, @{SrOnly=$true; SrMode=8},
         @{SrOnly=$true; SrQuality=8}, @{SrOnly=$true; UnifiedSr=$true; AddonAbsentControl=$true})) {
     $rejected = $false
     try { & $bindSr @invalid | Out-Null } catch { $rejected = $true }

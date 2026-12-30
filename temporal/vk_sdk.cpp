@@ -2,6 +2,11 @@
 #include "vk_sdk.hpp"
 #include "../temporal_fg_api.hpp"
 
+extern "C" __declspec(dllexport) void NexusTemporalSetPhysicalDiagnosticObserverVk(
+    const renodx::addons::dlss5::temporal_backend::vulkan::PhysicalDiagnosticObserver* observer) noexcept {
+  renodx::addons::dlss5::temporal_backend::vulkan::sdk::physical_diagnostic_observer.store(observer, std::memory_order_release);
+}
+
 extern "C" __declspec(dllexport) bool NexusTemporalQueryVulkanSdk(
     renodx::addons::dlss5::temporal_backend::vulkan::SdkApi* output) noexcept {
   namespace vk = renodx::addons::dlss5::temporal_backend::vulkan;

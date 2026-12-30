@@ -10,7 +10,10 @@ from PIL import Image, ImageStat
 
 
 CLIENT_SIZE = (3840, 2160)
+SMALL_CLIENT_SIZE = (1920, 1080)
 CONTINUE_POINT = (220, 1020)
+SETTINGS_POINT = (270, 1506)
+GRAPHICS_POINT = (1470, 279)
 FSR_ROW_POINT = (700, 1410)
 POLL_SECONDS = .22
 # The selected row can match before the menu transition has finished.
@@ -114,6 +117,21 @@ def _thumbnail(frame):
     return frame.convert("L").resize((160, 90), Image.Resampling.LANCZOS)
 
 
+def _reference_frame(capture):
+    # Match every menu against the same 4K regions. Preserve the original client capture for evidence.
+    if capture.size == SMALL_CLIENT_SIZE:
+        return capture.resize(CLIENT_SIZE, Image.Resampling.BILINEAR)
+    return capture
+
+
+def _client_point(point, size):
+    if size == CLIENT_SIZE:
+        return point
+    if size == SMALL_CLIENT_SIZE:
+        return tuple(value // 2 for value in point)
+    raise ValueError("Unexpected Bridge Curse client size")
+
+
 def load_references(directory, *, fsr2=False):
     """Read the named full-client PNGs from the supplied D: directory."""
     root = Path(directory).resolve(strict=True)
@@ -159,7 +177,7 @@ def _owned_foreground(owner, desktop, foreground):
     return windows[0] if len(windows) == 1 else None
 
 
-def _require_save_warning(window, desktop):
+def _require_save_warning(window, desktop, *, allow_pending=False):
     captions = []
     # GetWindowTextW cannot reliably read a control owned by another
     # process. Only query this game's visible dialog children, with a
@@ -184,8 +202,12 @@ def _require_save_warning(window, desktop):
         return True
 
     desktop.u.EnumChildWindows(window["hwnd"], read_caption, 0)
+    # A game dialog can become foreground before its static text is visible.
+    if not captions and allow_pending:
+        return False
     if not any("储存设定档时发生异常" in caption for caption in captions):
-        raise RuntimeError("Foreground dialog does not match the Bridge Curse protected-save warning")
+        raise RuntimeError(f"Foreground dialog does not match the Bridge Curse protected-save warning ({len(captions)} captions)")
+    return True
 
 
 def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=time.monotonic, sleep=time.sleep):
@@ -201,6 +223,7 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
     last, consecutive = "unknown", 0
     scores = {}
     acknowledged_warnings = set()
+    pending_warning = None
     scene_focus_restored = False
     step = None
     receipt = {}
@@ -219,23 +242,24 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
             if active["hwnd"] not in acknowledged_warnings:
                 dialog = output / "bridge-curse-dialog.png"
                 desktop.capture(active, dialog, activate=False)
-                _require_save_warning(active, desktop)
+                if not _require_save_warning(active, desktop, allow_pending=pending_warning is None):
+                    pending_warning = active["hwnd"]
+                    event("bridge_curse_navigation", state="dialog-text-pending", hwnd=pending_warning)
+                    sleep(min(POLL_SECONDS, max(0, until - tick())))
+                    continue
                 dialog.replace(output / "bridge-curse-save-warning.png")
                 desktop.key(active, "ENTER", seconds=.20, activate=False)
                 acknowledged_warnings.add(active["hwnd"])
+                pending_warning = None
                 event("bridge_curse_navigation", state="protected-save-warning", hwnd=active["hwnd"])
             sleep(min(POLL_SECONDS, max(0, until - tick())))
             continue
         stats = desktop.capture(owner, probe, activate=False)
         with Image.open(probe) as capture:
-            # Exclusive 1080p without an upscaler changes the desktop mode.
-            # Match the same reference regions, but keep clicks in client pixels.
             if client_size != capture.size:
                 client_size = capture.size
                 last, consecutive, hovered_at, confirm_at = "unknown", 0, None, None
-            small = client_size == (1920, 1080) and not fsr2
-            frame = capture.resize(CLIENT_SIZE, Image.Resampling.BILINEAR) if small else capture
-            continue_point = tuple(value // 2 for value in CONTINUE_POINT) if small else CONTINUE_POINT
+            frame = _reference_frame(capture)
             stage, scores = _menu_stage(frame, references, step) if step else classify(frame, references)
             if confirm_at is not None and (stage != "main-menu" or not _continue_selected(frame)):
                 confirm_at = None
@@ -253,7 +277,7 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
                 consecutive = 0
                 if stage == "settings-menu":
                     probe.replace(output / "bridge-curse-settings-menu.png")
-                    desktop.click(owner, 1470, 279, activate=False)
+                    desktop.click(owner, *_client_point(GRAPHICS_POINT, client_size), activate=False)
                     step = "graphics-menu"
                 elif stage == "fsr-off" and step == "graphics-menu":
                     receipt["initial"] = "off"
@@ -261,10 +285,11 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
                     # The game renders its own cursor; keyboard navigation may
                     # leave the first graphics row focused. Select the FSR label
                     # directly and still require the focused-row visual receipt.
-                    desktop.park_cursor(owner, client_point=FSR_ROW_POINT, activate=False)
+                    fsr_point = _client_point(FSR_ROW_POINT, client_size)
+                    desktop.park_cursor(owner, client_point=fsr_point, activate=False)
                     if tick() >= until:
                         raise TimeoutError("Bridge Curse FSR navigation expired")
-                    desktop.click(owner, *FSR_ROW_POINT, activate=False)
+                    desktop.click(owner, *fsr_point, activate=False)
                     step = "focus"
                 elif stage == "fsr-off" and step == "focus":
                     probe.replace(output / "bridge-curse-fsr-focused.png")
@@ -279,7 +304,7 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
                     step = "resume-menu"
                 elif stage == "resume-menu":
                     probe.replace(output / "bridge-curse-resume-menu.png")
-                    desktop.park_cursor(owner, client_point=CONTINUE_POINT, activate=False)
+                    desktop.park_cursor(owner, client_point=_client_point(CONTINUE_POINT, client_size), activate=False)
                     step = None
                     until = min(deadline, tick() + 14)
             elif not continued and not content_sent and stage == "content-screen":
@@ -289,13 +314,14 @@ def navigate(owner, output, references, deadline, event, *, fsr2=False, tick=tim
                 until = min(until, tick() + 14)
                 event("bridge_curse_navigation", state=stage, scores=scores)
             elif not continued and stage == "main-menu":
+                continue_point = _client_point(CONTINUE_POINT, client_size)
                 if hovered_at is None:
                     desktop.park_cursor(owner, client_point=continue_point, activate=False)
                     hovered_at = tick()
                 elif tick() - hovered_at >= CONTINUE_HOVER_SECONDS:
                     if fsr2 and not receipt:
                         probe.replace(output / "bridge-curse-before-settings.png")
-                        desktop.click(owner, 270, 1506, activate=False)
+                        desktop.click(owner, *_client_point(SETTINGS_POINT, client_size), activate=False)
                         step = "settings-menu"
                         until = min(deadline, tick() + 26)
                         continue

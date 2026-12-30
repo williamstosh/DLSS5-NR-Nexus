@@ -121,6 +121,10 @@ PROFILES = {
         "app_id": "1446780", "install_dir": "MonsterHunterRise", "exe": "MonsterHunterRise.exe",
         "scenes": ("window", "title-probe"), "installed_mod": "renodx-mhrise.addon64",
     },
+    "re4-dx12": {
+        "app_id": "2050650", "install_dir": "RESIDENT EVIL 4  BIOHAZARD RE4", "exe": "re4.exe",
+        "scenes": ("window", "title-probe", "story-probe", "continue-probe", "checkpoint"),
+    },
     "mafia-de": {
         "app_id": "1030840", "install_dir": "Mafia Definitive Edition",
         "exe": "mafiadefinitiveedition.exe", "direct_steam_environment": True,
@@ -131,6 +135,10 @@ PROFILES = {
     "forest": {
         "app_id": "1326470", "install_dir": "Sons Of The Forest", "exe": "SonsOfTheForest.exe",
         "scenes": ("window", "day-00"),
+    },
+    "the-forest": {
+        "app_id": "242760", "install_dir": "The Forest", "exe": "TheForest.exe",
+        "scenes": ("window",),
     },
     "pal7": {
         "app_id": "1543030", "install_dir": "仙剑奇侠传七",
@@ -476,11 +484,57 @@ def tomb_native_diagnostics(cfg, out, owner, exited):
     return bool(report["dumps"] or report.get("fatal_assert") or report.get("exception"))
 
 
+RE4_CHECKPOINT_IMAGE = "re4-window-after.png"
+RE4_REGIONS = {"checkpoint": [((0, 0, 1280, 720), .8), ((128, 72, 1152, 648), .8)]}
+
+
+def re4_checkpoint(directory):
+    return stray_scene.load_references(directory, regions=RE4_REGIONS, images={"checkpoint": RE4_CHECKPOINT_IMAGE})
+
+
+def re4_title_text(text):
+    visible = re.sub(r"\s+", "", text).casefold()
+    return ("开始游戏" in visible or "startgame" in visible) and "capcom" in visible and "2023" in visible
+
+
+def re4_story_selected(text):
+    visible = re.sub(r"\s+", "", text)
+    return "主线故事" in visible and "佣兵模式" in visible and ("进入主线故事" in visible or "亲身体验这场噩梦" in visible)
+
+
+def re4_continue_selected(text):
+    visible = re.sub(r"\s+", "", text)
+    return "新的游戏" in visible and "从上次存档处继续游戏" in visible
+
+
 def mhr_title_text(text):
     visible = re.sub(r"[^\w]", "", text.casefold())
     name = any(w in visible for w in ("monsterhunterrise", "怪物猎人", "怪物獵人"))
     prompt = any(w in visible for w in ("pressanykey", "pressanybutton", "按任意键", "按任意鍵"))
     return name and prompt
+
+
+def preflight_steam_launch(steam_exe, app_id):
+    """Read-only check before staging or submitting a nonce launch. Never authorizes recovery."""
+    marker = steam_tracking.log_start(steam_exe, "console_log.txt")
+    if not steam_tracking.launch_prompt(marker, app_id):
+        return marker
+    clients = runner.process_inventory(steam_exe)
+    if len(clients) != 1 or Path(clients[0].get("ExecutablePath") or "") != Path(steam_exe):
+        return marker
+    with ExitStack() as handles:
+        client = clients[0]
+        lifetime = desktop.retain_process_lifetime(handles, client["ProcessId"], client["ExecutablePath"])
+        if lifetime:
+            # A response or a later launch can supersede the prompt during the inventory query.
+            marker = steam_tracking.log_start(steam_exe, "console_log.txt")
+            prompt = steam_tracking.launch_prompt(marker, app_id)
+            created, exited = lifetime()
+            started = datetime.fromtimestamp((created - FILETIME_EPOCH) / 10_000_000)
+            if prompt and not exited and started <= prompt["time"] <= datetime.now():
+                raise RuntimeError(f"Steam AppID {app_id} ActionID {prompt['action_id']} is waiting at "
+                                   f"{prompt['task']}. Resolve the existing Steam prompt before retrying.")
+    return marker
 
 
 def preparation_seconds(out, now):
@@ -524,7 +578,7 @@ def _wait_for_launch_process(cfg, out, launch, recovery, bg3_parent):
                 if preparation and (not progress or (preparation["action_id"] is not None
                                                      and progress["action_id"] != preparation["action_id"])):
                     raise RuntimeError("Lost the pending Steam launch action")
-                if not progress or progress["task"] in ("Failed", "Canceled"):
+                if not progress or progress["task"] in ("Failed", "Canceled", "CloudExit"):
                     return None, deadline
                 changed = not preparation or preparation["task"] != progress["task"]
                 if changed:
@@ -967,7 +1021,7 @@ class SteamSession(runner.Session):
         else:
             flag = "-NRNexusGameplayDiag=" + secrets.token_hex(12)
             argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"], flag, *self.cfg["steam_args"]]
-            proof = dict(nonce=flag, steam_console=steam_tracking.log_start(self.cfg["steam"], "console_log.txt"))
+            proof = dict(nonce=flag, steam_console=preflight_steam_launch(self.cfg["steam"], self.cfg["app_id"]))
             if self.cfg.get("luto_launcher"):
                 import luto_steam
                 proof.update(luto_broker=luto_steam.broker(self.cfg),
@@ -1270,6 +1324,77 @@ class SteamSession(runner.Session):
                     scene="title-probe", controller_a_readback=True))
         self.status["functionality"] = "title_and_controller_readback_only"
 
+    def verify_re4_modules(self, paths, phase):
+        binary = Path(self.cfg["executable"]).parent
+        expected = runner.expected_addon_path(self.cfg, MODULES[0])
+        local = [p for p in map(Path, paths) if p.parent == binary and p != expected]
+        proxies = {"dinput8.dll", "d3d12.dll", "xapofx1_5.dll"}
+        unexpected = [str(p) for p in local if p.name.casefold() in proxies
+                      or p.suffix.casefold() in (".addon", ".addon64")]
+        runner.dump(self.out / f"re4-modules-{phase}.json", dict(time=runner.stamp(), pid=self.window["pid"],
+                    unexpected=unexpected, modules=list(map(str, paths))))
+        if not runner.addon_mapping_matches(self.cfg, paths, expected) or unexpected:
+            raise RuntimeError("RE4 add-on isolation changed: " + str(unexpected))
+
+    def re4_title_probe(self):
+        deadline = time.monotonic() + self.cfg["load_timeout"]
+
+        def wait(label, recognized):
+            while time.monotonic() < deadline:
+                if recognized(self.observe(label)["text"]):
+                    self.evidence(label)
+                    return
+                time.sleep(.6)
+            raise TimeoutError(f"RE4 menu was not confirmed: {label}")
+
+        scene = self.cfg["steam_scene"]
+        pad = virtual_controller.BoundController(self.window, Path(self.cfg["controller_path"]), self.out)
+        try:
+            # RE Engine can still be enumerating a newly attached controller
+            # after XInput has already confirmed its first press.
+            pad.attach()
+            wait("re4-title", re4_title_text)
+            pad.press("A")
+            if scene in ("story-probe", "continue-probe", "checkpoint"):
+                wait("re4-main", re4_story_selected)
+                pad.press("A")
+            if scene in ("continue-probe", "checkpoint"):
+                wait("re4-story", re4_continue_selected)
+                pad.press("A")
+        finally:
+            pad.close()
+        record = dict(identity=self.window, scene=scene, controller_a_readback=True)
+        if scene == "checkpoint":
+            reference = re4_checkpoint(self.cfg["reference_dir"])
+            path = self.out / "re4-checkpoint.png"
+            while time.monotonic() < deadline:
+                self.activate()
+                desktop.capture(self.window, path, activate=False)
+                with stray_scene.image(path) as image:
+                    matched, scores = stray_scene.matches("checkpoint", image, reference, regions=RE4_REGIONS)
+                self.event("re4_checkpoint", scores=scores, matched=matched)
+                if matched:
+                    self.status["save_load"] = "re4_continue_checkpoint_visual_match"
+                    record.update(evidence="known_checkpoint", scores=scores, sha256=runner.sha(path),
+                                  reference_sha256=self.cfg["reference_sha256"])
+                    break
+                time.sleep(.5)
+            else:
+                raise TimeoutError("RE4 did not reach the verified checkpoint")
+        runner.dump(self.out / "scene.json", dict(time=runner.stamp(), **record))
+        self.status["functionality"] = "known_checkpoint" if scene == "checkpoint" else "title_and_controller_readback_only"
+
+    def re4_window_evidence(self, phase):
+        windows = bound_windows(self.window)
+        if len(windows) != 1 or windows[0]["hwnd"] != self.window["hwnd"]:
+            raise RuntimeError("RE4 no longer owns a unique capture window")
+        review = self.out / runner.output_lifecycle.CAPTURE_REVIEW
+        review.mkdir(exist_ok=True)
+        path = review / f"re4-window-{phase}.png"
+        metrics = desktop.capture(self.window, path, activate=False)
+        self.event("frame_capture", label=path.stem, pid=self.window["pid"], hwnd=self.window["hwnd"],
+                   metrics=metrics, sha256=runner.sha(path))
+
     def verify_module(self):
         if self.cfg.get("bridge_control"):
             from carrier_guard import verify_control
@@ -1309,7 +1434,10 @@ class SteamSession(runner.Session):
         while time.monotonic() < deadline:
             if not desktop.same_process(self.window):
                 raise RuntimeError("Game exited before module verification")
-            if runner.addon_mapping_matches(self.cfg, desktop.modules(self.window), required):
+            paths = desktop.modules(self.window)
+            if runner.addon_mapping_matches(self.cfg, paths, required):
+                if self.cfg.get("game") == "re4-dx12":
+                    self.verify_re4_modules(paths, "loaded")
                 digest = runner.sha(required)
                 if digest != self.cfg["addon_sha256"]:
                     raise RuntimeError("Installed add-on changed after preflight")
@@ -1341,16 +1469,39 @@ class SteamSession(runner.Session):
         runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="hammerhead-05",
                     slot=5, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
 
+    def forest_config_launcher(self):
+        # Unity's initial configuration dialog is not the rendering window.
+        # Choose only its actual Play button; keep the startup owner and
+        # allow the existing same-process HWND retirement to establish the game.
+        if self.cfg['game'] != 'the-forest' or self.window.get('title') != 'TheForest Configuration':
+            return False
+        self.activate(startup_observation=True)
+        desktop.capture(self.window, self.out / 'unity-launcher.png', activate=False)
+        buttons = desktop.visible_child_buttons(self.window)
+        self.event('unity_launcher_buttons', buttons=buttons)
+        play = [item for item in buttons if item['title'].replace('&', '').strip().casefold() in ('play', 'play!')]
+        if len(play) != 1:
+            raise RuntimeError('The Forest launcher Play button not identified')
+        desktop.click(self.window, play[0]['x'], play[0]['y'], activate=False)
+        return True
+
     def smoke(self):
         # Steam window-only launches may replace the initial HWND before any
         # input. Rebind only the already verified process, using the existing
         # startup observation and load deadline.
         if self.cfg["steam_scene"] in ("window", "benchmark", "gpu-benchmark", "laser-intro"):
             deadline = time.monotonic() + self.cfg["load_timeout"]
+            launcher_hwnd = None
             while time.monotonic() < deadline:
                 if self.refresh_startup_window(require_title=True):
                     try:
                         self.activate(startup_observation=True)
+                        if launcher_hwnd == self.window['hwnd']:
+                            time.sleep(.25)
+                            continue
+                        if self.forest_config_launcher():
+                            launcher_hwnd = self.window['hwnd']
+                            continue
                         break
                     except desktop.WindowDestroyed:
                         pass
@@ -1408,8 +1559,11 @@ class SteamSession(runner.Session):
         else:
             if not self.cfg.get("carrier") or self.carrier is None:
                 self.verify_module()
-            if self.cfg["steam_scene"] == "title-probe":
-                self.mhr_title_probe()
+            if self.cfg["steam_scene"] in ("title-probe", "story-probe", "continue-probe", "checkpoint"):
+                if self.cfg["game"] == "re4-dx12":
+                    self.re4_title_probe()
+                else:
+                    self.mhr_title_probe()
             if self.cfg.get("batman"):
                 self.batman_scene()
                 return
@@ -1426,7 +1580,12 @@ class SteamSession(runner.Session):
                 return
             if self.cfg["steam_scene"] == "benchmark":
                 self.stage_tomb_benchmark()
+            if self.cfg.get("game") == "re4-dx12":
+                self.re4_window_evidence("before")
             self.capture_hold()
+            if self.cfg.get("game") == "re4-dx12" and self.cfg.get("capture_script"):
+                self.re4_window_evidence("after")
+                self.verify_re4_modules(desktop.modules(self.window), "captured")
             if self.cfg.get("hdr_region") and self.cfg["steam_scene"] != "benchmark":
                 self.status["after_capture_region"] = "pending"
                 self.observe_carrier_region("after-capture")
@@ -1440,7 +1599,7 @@ class SteamSession(runner.Session):
             self.status["functionality"] = "laser_intro_requested_render_window_only"
         elif self.cfg["steam_scene"] in ("benchmark", "gpu-benchmark"):
             self.status["functionality"] = "benchmark_requested_render_window_only"
-        elif self.cfg["steam_scene"] != "title-probe":
+        elif self.cfg["steam_scene"] not in ("title-probe", "story-probe", "continue-probe", "checkpoint"):
             self.status["functionality"] = "game_entry_only_or_caller_capture"
 
     def read_client_ocr(self, path):
@@ -5004,6 +5163,9 @@ def carrier_output_order(source, output):
     return "unresolved"
 
 
+PORTAL_NO_MSAA_ARGS = ("+mat_antialias", "1", "+mat_aaquality", "0")
+PORTAL_LASER_ARGS = ("+save_disable", "1", "+sv_autosave", "0", "+save_screenshot", "0",
+                     "+map", "sp_a2_laser_intro")
 PORTAL_PAUSE_ROWS = ("返回游戏", "保存游戏", "读取最近一次的存档", "选项", "退出到主菜单")
 PORTAL_MAIN_ROWS = ("进行单人游戏", "进行双人合作", "社区实验室", "选项", "附加内容", "退出")
 
@@ -5013,11 +5175,12 @@ def verify_portal_leave_scope(cfg, out):
     args = cfg["steam_args"]
     pending = json.loads((out / "startup-pending.json").read_text(encoding="utf-8"))
     level = Path(cfg["install"]) / "portal2/maps/sp_a2_laser_intro.bsp"
+    first = next((i for i, arg in enumerate(args) if arg.startswith("+")), len(args))
+    commands = tuple(args[first:])
+    protected = commands == PORTAL_LASER_ARGS or (
+        cfg["game"] == "portal2" and commands == PORTAL_NO_MSAA_ARGS + PORTAL_LASER_ARGS)
     if (cfg["steam_scene"] != "laser-intro" or pending.get("direct_child") is not True
-            or pending.get("command") != [cfg["executable"], *args]
-            or args[-8:] != ["+save_disable", "1", "+sv_autosave", "0", "+save_screenshot", "0",
-                             "+map", "sp_a2_laser_intro"]
-            or any(arg.startswith("+") for arg in args[:-8])
+            or pending.get("command") != [cfg["executable"], *args] or not protected
             or Path(cfg["portal_map"]["path"]) != level or runner.sha(level) != cfg["portal_map"]["sha256"]):
         raise RuntimeError("Portal 2 leave request is outside the protected map launch")
     verify_portal_configs(cfg, out, for_pause=True)
@@ -5087,6 +5250,12 @@ def portal_exit_target(path, screen, size, out, read):
     if (len(labels) < 3 or labels[0] not in ("PORTAL", "PORTAL2") or labels[1] != "PORTAL2"
             or "".join(screen["text"].split()) != "".join(labels)):
         return None
+    # Full-frame OCR may also report the two buttons, with deskewed boxes.
+    # Require the complete pair and still read the original crop for the target.
+    if labels[-2:] == ["退出", "取消"]:
+        if not portal_button_words(lines[-2:], width, 0, .86 * height, .92 * height):
+            return None
+        lines = lines[:-2]
     question = []
     icon_marks = set()
     for i, row in enumerate(lines):
@@ -5099,10 +5268,13 @@ def portal_exit_target(path, screen, size, out, read):
                 lo, hi = (.07, .20) if i == 0 else (.53, .63)
                 if not (.10 * width < x < right < .33 * width and lo * height < y < bottom < hi * height):
                     return None
-            elif (.14 * width < x < right < .165 * width and .72 * height < y < bottom < .77 * height
+            elif (.14 * width < x < right < .165 * width and .715 * height < y < bottom < .77 * height
                   and len(w["text"]) == 1 and right - x < .008 * width):
-                # OCR can label the stem and right rim differently on successive frames.
+                # OCR can include the upper curve in a bracket-shaped right rim.
+                # The dot and stem still have to match in the original image.
                 mark = "stem" if right < .151 * width else "rim" if x > .155 * width else None
+                if y <= .72 * height and not (mark == "rim" and w["text"] == "〕" and bottom > .74 * height):
+                    return None
                 if not mark or mark in icon_marks:
                     return None
                 icon_marks.add(mark)
@@ -5123,23 +5295,27 @@ def portal_exit_target(path, screen, size, out, read):
     return portal_dialog_buttons(path, size, out, read, contrast=True)
 
 
-def portal_dialog_buttons(path, size, out, read, *, contrast=False):
-    width, height = size
-    # Full-frame OCR omits the small bottom buttons. Read those labels in the
-    # original pixels and derive the click from the observed exit word boxes.
-    box = round(.112 * width), round(.86 * height), round(.248 * width), round(.909 * height)
-    choices = portal_region_ocr(path, size, out, read, "choices", box, contrast=contrast)
-    lines = choices["lines"]
-    if (["".join(line["text"].split()) for line in lines] != ["退出", "取消"]
-            or "".join(choices["text"].split()) != "退出取消"):
-        return None
+def portal_button_words(lines, width, offset_x, top, bottom):
     for row, (lo, hi) in zip(lines, ((.12, .17), (.19, .24))):
         words = row["words"]
         if ([w["text"] for w in words] != list("".join(row["text"].split()))
                 or words[0]["x"] >= words[1]["x"]
-                or any(not (lo * width < box[0] + w["x"] < box[0] + w["x"] + w["width"] < hi * width
-                            and 0 <= w["y"] < w["y"] + w["height"] <= box[3] - box[1]) for w in words)):
-            return None
+                or any(not (lo * width < offset_x + w["x"] < offset_x + w["x"] + w["width"] < hi * width
+                            and top <= w["y"] < w["y"] + w["height"] <= bottom) for w in words)):
+            return False
+    return True
+
+
+def portal_dialog_buttons(path, size, out, read, *, contrast=False):
+    width, height = size
+    # Always derive the click from the observed exit word boxes in the original pixels.
+    box = round(.112 * width), round(.86 * height), round(.248 * width), round(.909 * height)
+    choices = portal_region_ocr(path, size, out, read, "choices", box, contrast=contrast)
+    lines = choices["lines"]
+    if (["".join(line["text"].split()) for line in lines] != ["退出", "取消"]
+            or "".join(choices["text"].split()) != "退出取消"
+            or not portal_button_words(lines, width, box[0], 0, box[3] - box[1])):
+        return None
     first, last = lines[0]["words"]
     return (box[0] + round((first["x"] + last["x"] + last["width"]) / 2),
             box[1] + round((first["y"] + last["y"] + (first["height"] + last["height"]) / 2) / 2))
@@ -5245,26 +5421,31 @@ def portal_main_hover_target(path, size, out, read, layout):
     return label, (round(right + step), round(middle)), step
 
 
-def portal_menu_target(path, screen, size, out=None, read=None, *, main=False, main_layout=None):
-    """Require the whole expected menu and a unique highlighted band on the same client image."""
-    from PIL import Image
-
+def portal_menu_labels(screen, size, *, main=False):
+    width, height = size
     lines = screen["lines"]
     labels = tuple("".join(line["text"].split()) for line in lines)
-    rows = PORTAL_MAIN_ROWS if main else PORTAL_PAUSE_ROWS
-    expected = ((*rows, "机器人自定义"),) if main else (rows, (*rows, "完成"))
-    if (labels[1:] not in expected
-            or labels[0] not in ("PORTAL2", "PORTAL")
+    expected = ((*PORTAL_MAIN_ROWS, "机器人自定义"),) if main else (PORTAL_PAUSE_ROWS, (*PORTAL_PAUSE_ROWS, "完成"))
+    if (labels[1:] not in expected or labels[0].upper() not in ("PORTAL2", "PORTAL")
             or "".join(screen["text"].split()) != "".join(labels)):
         return None
-    width, height = size
-    centers, boxes, right = [], [], 0
     for label, line in zip(labels, lines):
         words = line["words"]
         if ("".join("".join(w["text"].split()) for w in words) != label
                 or any(not (0 <= w["x"] < w["x"] + w["width"] <= width
                             and 0 <= w["y"] < w["y"] + w["height"] <= height) for w in words)):
             return None
+    return labels
+
+
+def portal_menu_selection(path, lines, labels, size, main, main_layout):
+    from PIL import Image
+
+    width, height = size
+    rows = PORTAL_MAIN_ROWS if main else PORTAL_PAUSE_ROWS
+    centers, boxes, right = [], [], 0
+    for label, line in zip(labels, lines):
+        words = line["words"]
         if label not in rows:
             continue
         top = min(w["y"] for w in words)
@@ -5311,6 +5492,38 @@ def portal_menu_target(path, screen, size, out=None, read=None, *, main=False, m
                 return None
             index = selected[0]
     point = round(right + step), round(middle + (len(centers) - 1 - index) * step)
+    if main and main_layout is not None:
+        main_layout.update(size=size, boxes=boxes, centers=centers, right=right, step=step, masks=masks)
+    return rows[index], point, step
+
+
+def portal_menu_target(path, screen, size, out=None, read=None, *, main=False, main_layout=None):
+    """Require the whole expected menu and a unique highlighted band on the same client image."""
+    width, height = size
+    labels = portal_menu_labels(screen, size, main=main)
+    if not labels:
+        return None
+    layout = {} if main_layout is not None else None
+    target = None
+    if labels[0] in ("PORTAL2", "PORTAL"):
+        target = portal_menu_selection(path, screen["lines"], labels, size, main, layout)
+    if not target and not main and out is not None and read is not None:
+        # Whole-screen OCR can deskew the row boxes away from the actual dark band.
+        # Re-read the same complete pause menu, then measure the original pixels.
+        x, y = round(.106 * width), round(.08 * height)
+        right, bottom = round(.312 * width), round(.92 * height)
+        menu = portal_region_ocr(path, size, out, read, "menu", (x, y, right, bottom))
+        local = portal_menu_labels(menu, (right - x, bottom - y))
+        if not local or local[0] not in ("PORTAL2", "PORTAL") or local[1:] != labels[1:]:
+            return None
+        for line in menu["lines"]:
+            for word in line["words"]:
+                word["x"] += x
+                word["y"] += y
+        labels = local
+        target = portal_menu_selection(path, menu["lines"], labels, size, False, None)
+    if not target:
+        return None
     if labels[0] == "PORTAL":
         # Full-frame OCR sometimes misses the separated numeral at 4K.
         # Keep requiring the complete title before authorizing a cursor move.
@@ -5329,8 +5542,8 @@ def portal_menu_target(path, screen, size, out=None, read=None, *, main=False, m
                             and 0 <= w["y"] < w["y"] + w["height"] <= box[3] - box[1]) for w in words)):
             return None
     if main and main_layout is not None:
-        main_layout.update(size=size, boxes=boxes, centers=centers, right=right, step=step, masks=masks)
-    return rows[index], point, step
+        main_layout.update(layout)
+    return target
 
 
 def portal_configs(install, profile):
@@ -5416,7 +5629,7 @@ def configure_portal(cfg, args, install):
         # Source applies these game-local console variables before the map
         # command. The ordinary video configuration is protected above.
         # Device creation/reset and its actual sample count remain evidence.
-        cfg["steam_args"] += ["+mat_antialias", "1", "+mat_aaquality", "0"]
+        cfg["steam_args"].extend(PORTAL_NO_MSAA_ARGS)
     if args.scene == "laser-intro":
         if not cfg.get("portal_profile"):
             raise ValueError("Portal 2 map requires the active Steam profile")
@@ -5433,8 +5646,7 @@ def configure_portal(cfg, args, install):
                 path = slot / (stem + suffix)
                 if not path.exists():
                     cfg["restorable_files"].append(str(path))
-        cfg["steam_args"] += ["+save_disable", "1", "+sv_autosave", "0", "+save_screenshot", "0",
-                              "+map", "sp_a2_laser_intro"]
+        cfg["steam_args"].extend(PORTAL_LASER_ARGS)
 
 
 def configure_legacy(cfg, profile, args):
@@ -5547,8 +5759,8 @@ def resolve_target(args, *, location=None, preview_host=None):
         primary = carrier_guard.BRIDGE32 if args.game in carrier_guard.LEGACY_APIS else carrier_guard.BRIDGE
     external = getattr(args, 'external_addon_path', None)
     if external is not None:
-        if args.game != 'bg3-vulkan' or args.candidate_dir or not external.is_absolute():
-            raise ValueError("External add-on requires a standalone absolute BG3 Vulkan fixture")
+        if args.game not in ('bg3-vulkan', 're4-dx12', 'the-forest') or args.candidate_dir or not external.is_absolute():
+            raise ValueError("External add-on requires an absolute standalone supported game fixture")
         from guard import _plain_path
         external = _plain_path(external, file=True)
         external = external.resolve(strict=True)
@@ -5561,7 +5773,7 @@ def resolve_target(args, *, location=None, preview_host=None):
     expected = {}
     for relative in modules:
         path = (bridge_root or binary) / relative
-        if relative == primary or path.is_file():
+        if (relative == primary and external is None) or path.is_file():
             expected[relative] = runner.sha(path)
             if not bridge_root:
                 protected.append(str(path))
@@ -5591,6 +5803,11 @@ def resolve_target(args, *, location=None, preview_host=None):
                run_timeout=175 + args.capture_seconds)
     if external is not None:
         cfg['external_addon_path'] = str(external)
+    external_fg = getattr(args, 'bg3_external_fg_backend', None)
+    if external_fg is not None:
+        if args.game != 'bg3-vulkan' or external is None:
+            raise ValueError('BG3 external FG backend requires its protected Vulkan fixture')
+        cfg['bg3_external_fg_backend'] = external_fg
     if carrier:
         if bridge_root:
             cfg["bridge_root"] = str(bridge_root)
@@ -5732,20 +5949,44 @@ def resolve_target(args, *, location=None, preview_host=None):
             cfg.update(bg3_save_name=selected, save_path=str(target), save_sha256=digest,
                        navigation_input="keyboard-and-mouse")
         cfg["lock_files"].extend(str(path) for path in saves)
+    if args.game == "re4-dx12":
+        if args.scene == "checkpoint":
+            directory = (args.reference_dir or runner.ROOT / ".local/game-test/re4-reference").resolve(strict=True)
+            reference = directory / RE4_CHECKPOINT_IMAGE
+            re4_checkpoint(directory)
+            cfg.update(reference_dir=str(directory), reference_sha256=runner.sha(reference))
+            cfg["lock_files"].append(str(reference))
+        # The system file can change on startup. Keep actual slots read-only
+        # and observe live Steam metadata without restoring it.
+        cfg["restorable_files"].append(str(binary / "local_config.ini"))
+        roots = sorted(path for path in (steam / "userdata").glob("*/2050650/remote/win64_save")
+                       if path.parents[2].name.isdecimal() and path.is_dir())
+        if not roots:
+            raise ValueError("Expected Resident Evil 4 Steam save directory")
+        for root in roots:
+            system = root / "data00-1.bin"
+            cfg["restorable_files"].append(str(system))
+            cfg["lock_files"].extend(str(p) for p in sorted(root.glob("*")) if p.is_file() and p != system)
+            autosave = root / "data000.bin"
+            if not autosave.exists():
+                cfg["restorable_files"].append(str(autosave))
+            index = root.parents[1] / "remotecache.vdf"
+            if index.is_file():
+                cfg.setdefault("snapshot_files", []).append(str(index))
+    if args.game in ("mhr", "re4-dx12") and args.scene in ("title-probe", "story-probe", "continue-probe", "checkpoint"):
+        if args.input_mode == "keyboard":
+            raise ValueError("The verified title probe uses the virtual controller")
+        helper = (args.controller_path or runner.ROOT / ".local/game-test/xinput-readback.exe").resolve(strict=True)
+        if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+            raise ValueError("Use the qualified local D: XInput helper")
+        cfg.update(controller_path=str(helper), navigation_input="controller")
+        cfg["lock_files"].append(str(helper))
     if args.game == "mhr":
         saves = sorted((steam / "userdata").glob("*/1446780/remote/win64_save/*.bin"))
         if not saves:
             raise ValueError("Expected Monster Hunter Rise Steam save files")
         cfg["lock_files"].extend(str(path) for path in saves)
         cfg.update(startup_timeout=45, load_timeout=65, run_timeout=132 + args.capture_seconds)
-        if args.scene == "title-probe":
-            if args.input_mode == "keyboard":
-                raise ValueError("The verified Monster Hunter Rise title probe uses the virtual controller")
-            helper = (args.controller_path or runner.ROOT / ".local/game-test/xinput-readback.exe").resolve(strict=True)
-            if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
-                raise ValueError("Use the qualified local D: XInput helper")
-            cfg.update(controller_path=str(helper), navigation_input="controller")
-            cfg["lock_files"].append(str(helper))
     if args.game == "mafia-de":
         if args.launch_arg:
             raise ValueError("The verified Mafia direct launch uses its installed EXE without extra arguments")
@@ -5762,6 +6003,13 @@ def resolve_target(args, *, location=None, preview_host=None):
         cfg["restorable_files"].extend(str(path) for path in saves if path.suffix.casefold() == ".cfg")
         cfg["lock_files"].extend(str(path) for path in [*saves, *modules] if path.suffix.casefold() != ".cfg")
         cfg.update(startup_timeout=55, run_timeout=90 + args.capture_seconds)
+    if args.game == "the-forest":
+        # The original game has its own save tree, distinct from the sequel.
+        # A passive window probe needs no save and makes no gameplay changes.
+        source = Path(os.environ["USERPROFILE"]) / "AppData/LocalLow/SKS/TheForest"
+        cfg["lock_files"].extend(str(path) for path in sorted(source.glob("*/SinglePlayer/**/*")) if path.is_file())
+        cfg["lock_files"].extend(str(path) for path in sorted(source.glob("*/Multiplayer/**/*")) if path.is_file())
+        cfg["lock_files"].extend(str(path) for path in sorted(source.glob("PlayerPrefsFile*.dat")) if path.is_file())
     if args.game == "forest":
         import forest_scene
 
@@ -5916,7 +6164,9 @@ def main():
                         help="Allow JC2 150 seconds to exit after a confirmed Yes and controller readback")
     parser.add_argument("--jc2-size-syntax", choices=JC2_SIZE_SYNTAX,
                         help="Compare JC2 launch dimensions using /width or /WidthW and /WidthFS")
-    parser.add_argument("--external-addon-path", type=Path, help="Verify an explicitly configured BG3 Vulkan add-on fixture")
+    parser.add_argument("--external-addon-path", type=Path, help="Verify an external supported game add-on fixture")
+    parser.add_argument("--bg3-external-fg-backend", choices=("amd-fsr", "streamline"),
+                        help="Select FG in the protected BG3 Vulkan external fixture (default Streamline)")
     parser.add_argument("--output-root", type=Path, default=runner.ROOT / "tmp/game-test")
     parser.add_argument("--capture-script", type=Path)
     parser.add_argument("--capture-seconds", type=int, default=0)
@@ -5934,7 +6184,7 @@ def main():
     if bool(args.capture_script) != bool(args.capture_seconds) or not (
             args.capture_seconds == 0 or 10 <= args.capture_seconds <= 360):
         parser.error("Provide --capture-script and --capture-seconds (10-360) together")
-    if args.scene not in ("dead-city", stray_scene.SLOT2_SCENE, "hammerhead-05", "title-probe") and (args.input_mode != "auto" or args.controller_path):
+    if args.scene not in ("dead-city", stray_scene.SLOT2_SCENE, "hammerhead-05", "title-probe", "story-probe", "continue-probe", "checkpoint") and (args.input_mode != "auto" or args.controller_path):
         parser.error("Controller options require a matching game navigation or title-probe scene")
     if args.controller_path and args.input_mode == "keyboard":
         parser.error("--controller-path requires controller or auto input")
@@ -5982,7 +6232,9 @@ def main():
         portal_exit = (args.game in ("portal2", "portal2-vulkan") and cfg.get("portal_map")
                        and cfg.get("portal_configs") and cfg.get("hdr_region") and cfg.get("capture_hold_seconds"))
         if portal_exit or jc2_exit or cfg.get("batman") or (args.game, args.scene) in (
-                ("bg3-vulkan", "continue-save"), ("mhr", "title-probe"), ("luto", "main-title")):
+                ("bg3-vulkan", "continue-save"), ("mhr", "title-probe"),
+                ("re4-dx12", "title-probe"), ("re4-dx12", "story-probe"), ("re4-dx12", "continue-probe"),
+                ("re4-dx12", "checkpoint"), ("luto", "main-title")):
             cfg["ocr_executable"] = runner.prepare_ocr(cfg, output)
         out = output / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3))
         if args.native_game_control:

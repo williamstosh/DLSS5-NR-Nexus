@@ -11,6 +11,7 @@
 #include "frame_vk.hpp"
 #include "policy.hpp"
 #include "../temporal/native_dlaa_vulkan.hpp"
+#include "../ui/layer_view_capture_vk.hpp"
 
 namespace renodx::addons::dlss5::sr {
 namespace vk_runtime {
@@ -20,6 +21,14 @@ namespace owner = renodx::addons::dlss5::internal::vk;
 using Runtime = native_dlaa::RuntimeVk;
 using Context = native_dlaa::ContextVk;
 using Proof = owner::GuideSubmitProof;
+
+inline scene_feed::Demand OriginalGuideDemand() noexcept {
+  if (!nexus::hooks_enabled.load(std::memory_order_acquire) || nexus::shutting_down.load(std::memory_order_acquire)
+      || !nexus::temporal_callbacks_active.load(std::memory_order_acquire) || InsideDirectCall() || SourceScope::current) return {};
+  // Present readiness describes NR-capable windows only. The installed FG
+  // writer can independently consume these same SDK inputs.
+  return {.nr = owner::WantsPresentNrGuides(), .fg = owner::VulkanFgGuidesRequested()};
+}
 
 inline DispatchResult Bypass([[maybe_unused]] const FrameVk& frame, [[maybe_unused]] const char* reason,
                              [[maybe_unused]] uint32_t sdk = 0) noexcept {
@@ -337,6 +346,7 @@ struct Stream {
   Context* dlss = nullptr;
   uint64_t binding = 0;
   std::list<std::unique_ptr<Recording>> recordings;
+  ui::layer_view::CaptureVk layer_view;
   std::shared_ptr<Proof> creation;
   std::shared_ptr<Proof> last;
   std::atomic_bool retired = false;
@@ -394,6 +404,7 @@ inline void Collect(bool shutting_down = false, VkDevice device = VK_NULL_HANDLE
     }
     if (shutting_down) stream.retired = true;
     if (shutting_down && destroying) {
+      stream.layer_view.ReleaseDevice();
       stream.recordings.clear();
     } else {
       std::erase_if(stream.recordings, [](const auto& use) {
@@ -530,7 +541,7 @@ inline DispatchResult RecordVk(const FrameVk& input, const std::shared_ptr<nativ
     if (!runtime->Current()) return Bypass(input, "runtime_retired");
     const auto device = owner::NativeWsiDeviceFor(input.device);
     if ((device && device->SrBlocked()) || (!device && runtime->session_current)) return Bypass(input, "device_retiring");
-    SourceScope source(input.source, settings, static_cast<uint32_t>(input.output.layout), runtime->identity, input.game_mode);
+    SourceScope source(input.source, settings, static_cast<uint32_t>(input.output.layout), runtime->identity, input.game_mode, nullptr, input.size_owner);
     Collect(false, input.device);
     const FeatureKey key{
         .fixed_width = (input.dynamic_resolution ? 0 : input.render_width),
@@ -559,7 +570,7 @@ inline DispatchResult RecordVk(const FrameVk& input, const std::shared_ptr<nativ
             parameters->Set(NVSDK_NGX_Parameter_OutHeight, input.output_height);
             parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue,
                             QualityFromDimensions(input.render_width, input.render_height, input.output_width, input.output_height));
-            ApplySettings(parameters, settings);
+            ApplySettings(parameters, ResolveFrameSettings(settings, input));
           });
       if (created.result != native_dlaa::ResultVk::READY) {
         stream->failed = created.result != native_dlaa::ResultVk::BUSY;
@@ -616,12 +627,110 @@ inline DispatchResult RecordVk(const FrameVk& input, const std::shared_ptr<nativ
       return runtime->api.evaluate(input.command_buffer, dlss->feature, dlss->parameters, nullptr);
     });
     if (NVSDK_NGX_FAILED(result)) return DispatchResult::FAILED;
+    namespace lv = ui::layer_view;
+    if (lv::ObserveWanted(lv::Reader::SR)) {
+      try {
+        // The same VkCommandBuffer and the SDK's temporary read layout
+        // are still held by Images/Recording. Use their actual resolved
+        // image views and active extents, not guessed Present resources.
+        const auto plane = [](const native_dlaa::ImageVk& image, uint32_t x, uint32_t y, uint32_t w, uint32_t h, lv::Origin origin) {
+          return lv::PlaneDetails{reinterpret_cast<uintptr_t>(image.image), static_cast<uint32_t>(image.format),
+              {.x = x, .y = y, .width = w, .height = h}, origin};
+        };
+        const uint32_t mw = input.motion_low_res ? input.render_width : input.output_width;
+        const uint32_t mh = input.motion_low_res ? input.render_height : input.output_height;
+        const auto& actual = images.frame;
+        lv::Details details{.api = lv::Api::VULKAN, .consumer = lv::Reader::SR,
+            .device = reinterpret_cast<uintptr_t>(input.device), .context = input.context,
+            .color = reinterpret_cast<uintptr_t>(actual.color.image),
+            .motion = plane(actual.motion, input.motion.x, input.motion.y, mw, mh,
+                            input.source == Source::TEMPORAL ? lv::Origin::UNKNOWN : lv::Origin::GAME),
+            .depth = plane(actual.depth, input.depth.x, input.depth.y, input.render_width, input.render_height,
+                           input.source == Source::TEMPORAL ? lv::Origin::DISCOVERED : lv::Origin::GAME),
+            .motion_scale_x = actual.motion_scale_x, .motion_scale_y = actual.motion_scale_y,
+            .jitter_x = actual.jitter_x, .jitter_y = actual.jitter_y, .jitter_known = true,
+            .reset = reset || input.reset, .depth_direction_known = true, .depth_near_one = input.depth_inverted,
+            .render_width = input.render_width, .render_height = input.render_height,
+            .output_width = input.output_width, .output_height = input.output_height};
+        lv::StampDetails(details);
+        lv::PublishDetails(details);
+        if (lv::Wanted(lv::Reader::SR)) {
+          lv::Inputs view{.depth = details.depth.region, .motion = details.motion.region,
+              .current = {.x = input.color.x, .y = input.color.y, .width = input.render_width, .height = input.render_height},
+              .motion_to_uv_x = actual.motion_scale_x / mw, .motion_to_uv_y = actual.motion_scale_y / mh,
+              .depth_direction_known = true, .depth_near_one = input.depth_inverted,
+              .picture_encoding = input.hdr ? lv::Encoding::SCRGB : lv::Encoding::SDR};
+          const auto proof = current.proof;
+          lv::Ready ready = [proof](uintptr_t queue) {
+            return proof->latest.load(std::memory_order_acquire) != 0
+                && queue && queue == reinterpret_cast<uintptr_t>(proof->expected);
+          };
+          lv::Retired retired = [proof] { return proof->recording_ended.load(std::memory_order_acquire); };
+          stream->layer_view.Record(images.list, details, view,
+              {{{reinterpret_cast<uintptr_t>(actual.depth.image)},
+                {reinterpret_cast<uintptr_t>(actual.motion.image)},
+                {reinterpret_cast<uintptr_t>(actual.color.image)}}},
+              std::move(ready), std::move(retired), reinterpret_cast<uintptr_t>(proof->expected));
+        }
+      } catch (...) {
+        // No diagnostic allocation changes the accepted SDK result.
+      }
+    }
     stream->failed = false;
     stream->reset = false;
     return DispatchResult::SUCCESS;
   } catch (...) {
     return evaluated ? DispatchResult::FAILED : Bypass(input, "exception");
   }
+}
+
+// A successful call to the original SDK owns its own output. It need not
+// satisfy DLSS input requirements, and grants no permission to copy fields.
+inline void ObserveUpstreamVk(const FrameVk& frame) noexcept {
+  using namespace vk_runtime;
+  const auto& color = frame.output;
+  if (InsideDirectCall() || SourceScope::current
+      || (frame.source != Source::FFX && frame.source != Source::XESS)
+      || !frame.device || !frame.command_buffer || !color.image || !frame.output_width || !frame.output_height
+      || !nexus::SubrectFits(color.x, color.y, frame.output_width, frame.output_height, color.width, color.height)
+      || color.range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || color.range.baseMipLevel || color.range.baseArrayLayer
+      || color.range.levelCount != 1 || color.range.layerCount != 1) return;
+  const nexus::CallbackScope callback;
+  if (!callback) return;
+  nexus::GuardHook([&] {
+    // A successful SDK write survives a settings change until this image
+    // is presented. This path never requests motion or depth.
+    const auto demand = OriginalGuideDemand();
+    const auto target = owner::FindSrTarget(frame.device, color.image, {frame.output_width, frame.output_height}, demand, true, false);
+    if (!target.owner) return;
+    std::shared_lock calls(target.owner->calls);
+    if (!target.owner->accepting || (!target.copy_guides && !nexus::PresentSrRequested()
+                                     && !target.owner->CanPresentDlaa())) return;
+    reshade::api::device* api = nullptr;
+    {
+      std::shared_lock lock(owner::command_lists_mutex);
+      const auto found = owner::command_lists.find(frame.command_buffer);
+      if (found == owner::command_lists.end()) return;
+      api = found->second.device;
+    }
+    if (!api || api->get_native() != reinterpret_cast<uint64_t>(frame.device)) return;
+    const reshade::api::resource image{reinterpret_cast<uint64_t>(color.image)};
+    const auto desc = api->get_resource_desc(image);
+    if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.width != color.width
+        || desc.texture.height != color.height || desc.texture.depth_or_layers != 1 || desc.texture.samples != 1) return;
+    if (color.view && api->get_resource_from_view({reinterpret_cast<uint64_t>(color.view)}).handle != image.handle) return;
+    std::unique_lock lock(target.owner->native_guides_mutex);
+    if (auto* record = owner::TrackSrWrite(target, api, frame.command_buffer, color.image, true)) {
+      record->game_sr = {.source = frame.source, .game_mode = frame.game_mode, .original_sdk = true,
+                         .output_x = color.x, .output_y = color.y};
+      const scene_feed::SrSize size{frame.render_width, frame.render_height, frame.output_width, frame.output_height};
+      if (size.Valid()) record->game_sr.size = size;
+      record->guides.game_reset = frame.reset;
+      if (frame.jitter_declared) {
+        record->guides.DeclareJitter(frame.jitter_x, frame.jitter_y, frame.render_width, frame.render_height);
+      }
+    }
+  });
 }
 
 inline DispatchResult DispatchVk(const FrameVk& frame) noexcept {

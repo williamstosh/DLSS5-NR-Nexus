@@ -19,12 +19,14 @@
 #include <thread>
 
 #include "preset_fields.hpp"
+#include "pipeline_preset.hpp"
 #include "profile_templates.hpp"
 
 namespace {
 namespace look = renodx::addons::dlss5::look;
 namespace profiles = renodx::addons::dlss5::profiles;
 namespace presets = renodx::addons::dlss5::presets;
+namespace pipeline = renodx::addons::dlss5::pipeline_preset;
 namespace fs = std::filesystem;
 using profiles::Json;
 
@@ -45,6 +47,7 @@ bool Validate(std::string_view key, const Json& value) {
   for (unsigned pass = 2; pass <= 4; ++pass) {
     const auto prefix = "NRPass" + std::to_string(pass);
     if (key == prefix + "LookFollowPass1") return value.is_boolean();
+    if (key == prefix + "Stage") return value.is_number_integer() && value >= 0 && value <= 3;
     if (key == prefix + "ResolutionMode") return value.is_number_integer() && value >= 0 && value <= 2;
     if (key == prefix + "ResolutionScale") return value.is_number() && value >= 0.33f && value <= 1;
   }
@@ -53,13 +56,21 @@ bool Validate(std::string_view key, const Json& value) {
   if (key == "NRIntensity") return value.is_number() && value >= 0 && value <= 1;
   if (key == "NRAutoMask" || key == "NRPass2AutoMask" || key == "NRPass2FollowPass1") return value.is_boolean();
   if (key == "NRSkinStructure" || key == "NRPass2Skin") return value.is_number() && value >= -1 && value <= 1;
+  if (key == "NeuralUplift" || key == "NRSceneFeed" || key == "NRUnifiedDLSSSR" || key == "NRDLSSSRUnifiedRatio"
+      || key == "NRPresentUICorrection" || key == "NRAdaptiveEnabled" || key == "NRSkinIndependent") return value.is_boolean();
+  if (key == "NRAdaptiveTargetFPS") return value.is_number() && value >= 30 && value <= 360;
+  if (key == "NRLocalTone" || key == "NRLocalStructure" || key == "NRPass2Intensity"
+      || key == "NRPass2LocalTone" || key == "NRPass2Structure") return value.is_number() && value >= 0 && value <= 2;
   if (!value.is_number_integer()) return false;
   if (key == "NRHookPoint" || key == "NRPresentGuides") return value >= 0 && value <= 2;
+  if (key == "NRNativeDlaa" || key == "NRMotionEstimator" || key == "NRAmdFlowRefinement") return value >= 0 && value <= 1;
   if (key == "NRPasses") return value >= 1 && value <= 4;
   if (key == "NRStyle" || key == "NRPass2Style") return value >= 0 && value <= 2;
-  if (key == "NRPass2Stage") return value >= 0 && value <= 3;
   if (key == "NRPreset" || key == "NRPass2Preset") return value >= 0 && value <= 3;
-  return false;
+  if (key == "NRDLSSSRPreset") return value == 0 || (value >= 10 && value <= 13) || value == 100;
+  const auto* rule = presets::FindRule(key);
+  return rule && rule->category == presets::FieldRule::COMPATIBILITY && profiles::ManagedField(*rule)
+      && value >= rule->minimum && value <= rule->maximum;
 }
 
 std::string Bytes(const fs::path& path) {
@@ -93,6 +104,69 @@ void BadDocument(const fs::path& path, std::string_view text, const profiles::St
   Reject(path, state, "Invalid existing manifest cannot be overwritten");
 }
 
+
+void CheckPipelineSlots(const fs::path& root, Json defaults) {
+  defaults.update({{"NRIndependentFGBackend", 1u}, {"NRIndependentXeFGFrames", 1u}, {"NRDLSSMFGMultiplier", 2u},
+                   {"NRDLSSSRRatioNativeAA", 5000u}, {"NRDLSSSRUnifiedRatio", false}, {"NRDLSSSRGlobalRatio", 5000u},
+                   {"NRAdaptiveTargetFPS", 60.f}, {"NRAmdFlowRefinement", 0u}});
+  for (std::size_t index = 0; index < 3; ++index) {
+    const auto recipe = profiles::Template(index, defaults);
+    Check(recipe.at("NeuralUplift") == true && recipe.at("NRPresentUICorrection") == true
+              && recipe.at("NRPresentFrames") == 1u && recipe.at("NREditAccumulationMode") == 0u
+              && recipe.at("NRAdaptiveEnabled") == false && !recipe.contains("NRAdaptiveTargetFPS"),
+          "Official NR settings preserve the HUD, avoid repeated NR and leave FPS alone");
+    Check(recipe.at("NRSceneFeed") == true && recipe.at("NRMotionEstimator") == 1u
+              && recipe.at("NRNvofPreset") == 0u && recipe.at("NRAmdAnalysisDetail") == 1u,
+          "Official Scene Feed requests NVOF Quality and AMD Fine");
+    Check(recipe.at("NRUnifiedDLSSSR") == true && recipe.at("NRDLSSSRMode") == 0u && recipe.at("NRDLSSSRPreset") == 100u
+              && recipe.at("NRDLSSSRUnifiedRatio") == true && recipe.at("NRDLSSSRGlobalRatio") == 0u
+              && !recipe.contains("NRDLSSSRRatioNativeAA"), "Follow game bypasses dormant ratios without erasing them");
+    Check(recipe.at("NRIndependentFG") == 1u && recipe.at("NRFrameGenerationInput") == 5u
+              && !recipe.contains("NRIndependentFGBackend") && !recipe.contains("NRIndependentXeFGFrames")
+              && !recipe.contains("NRDLSSMFGMultiplier"), "Cold profiles keep the hardware-dependent FG request sparse");
+  }
+  const auto fallback = profiles::Template(0, defaults, {.before_sr = false});
+  Check(fallback.at("NRHookPoint") == 2u && fallback.at("NRResolutionScale") == .5f,
+        "Lite falls back to Present at half resolution without a Before SR path");
+
+  auto old = profiles::EmptyState("old-owner");
+  old.selected = "custom_slot_1";
+  old.last_applied = {{"NRIntensity", .5f}};
+  for (auto& slot : old.slots) {
+    slot.template_version = 4;
+    slot.populated = true;
+    slot.snapshot = {{"NRIntensity", .5f}, {"NRMotionEstimator", 0u}, {"NRPresentGuides", 0u}, {"NRAdaptiveTargetFPS", 120.f}};
+  }
+  old.slots[0].overrides = {{"NRHookPoint", 0u}, {"NRResolutionScale", .8f}};
+  const auto file = root / L"v4-profiles.json";
+  std::string error;
+  Check(profiles::Write(file, &old, 0, Validate, &error), error);
+  profiles::State loaded;
+  Check(profiles::Read(file, Validate, &loaded, &error), error);
+  Check(!profiles::MigrateEditAccumulation(&loaded, defaults, Validate)
+            && profiles::internal::Encode(loaded) == profiles::internal::Encode(old),
+        "Opening v4 does not replay the pre-v4 accumulation migration or change stored settings");
+  for (std::size_t i = 3; i < loaded.slots.size(); ++i) {
+    Check(profiles::Resolve(i, loaded.slots[i], defaults, Validate) == old.slots[i].snapshot,
+          "Old sparse custom Slots do not inherit newly managed requests");
+  }
+  auto& slot = loaded.slots[0];
+  slot.overrides = profiles::OfficialOverrides(slot);
+  const auto chosen = profiles::Resolve(0, slot, defaults, Validate, {.before_sr = false});
+  Check(chosen.at("NRHookPoint") == 0u && chosen.at("NRResolutionScale") == .8f && chosen.at("NRIntensity") == 1.f
+            && chosen.at("NRMotionEstimator") == 0u, "Only explicit v4 choices override the new Lite recipe");
+  profiles::UpdatePicture(slot, chosen);
+  slot.template_version = profiles::TEMPLATE_VERSION;
+  slot.overrides.update({{"NRDLSSSRRatioNativeAA", 5000u}, {"NRDLSSSRUnifiedRatio", false}, {"NRFrameGenerationInput", 0u}});
+  Check(profiles::Write(file, &loaded, loaded.revision, Validate, &error), error);
+  profiles::State saved;
+  Check(profiles::Read(file, Validate, &saved, &error), error);
+  const auto edited = profiles::Resolve(0, saved.slots[0], defaults, Validate);
+  Check(edited.at("NRMotionEstimator") == 0u && edited.at("NRDLSSSRRatioNativeAA") == 5000u
+            && edited.at("NRDLSSSRUnifiedRatio") == false && edited.at("NRFrameGenerationInput") == 0u
+            && saved.slots[3].snapshot == old.slots[3].snapshot,
+        "The mixed v4/v5 manifest preserves explicit settings, including zero, on a second application");
+}
 
 void CheckEditAccumulationMigration(const fs::path& root, const Json& current_defaults) {
   const auto validate_legacy = [](std::string_view key, const Json& value) {
@@ -278,6 +352,7 @@ int wmain(int argc, wchar_t** argv) {
     auto state = profiles::EmptyState("game-1");
     Check(state.revision == 0 && state.owner == "game-1" && state.selected.empty(), "Empty state identity");
     for (std::size_t index = 0; index < 6; ++index) {
+      Check(state.slots[index].template_version == profiles::TEMPLATE_VERSION, "New Slots use the current recipe version");
       Check(state.slots[index].populated == (index < 3), "Official and custom population");
       state.slots[index].name = "Slot " + std::to_string(index);
       if (index < 3) {
@@ -346,6 +421,11 @@ int wmain(int argc, wchar_t** argv) {
                         {"NRPass2AutoMask", false}, {"NRPass2Skin", 0.f}};
     for (unsigned pass = 2; pass <= 4; ++pass) {
       const auto prefix = "NRPass" + std::to_string(pass);
+      const auto* stage = presets::FindRule(prefix + "Stage");
+      Check(stage && profiles::ManagedField(*stage) && stage->category == presets::FieldRule::MULTIPASS
+                && stage->pass == pass && stage->minimum == 0 && stage->maximum == 3,
+            "Each extra layer owns its independent execution position");
+      defaults[prefix + "Stage"] = 0u;
       const auto* mode_rule = presets::FindRule(prefix + "ResolutionMode");
       const auto* scale = presets::FindRule(prefix + "ResolutionScale");
       Check(mode_rule != nullptr && mode_rule->category == presets::FieldRule::MULTIPASS && mode_rule->pass == pass
@@ -356,6 +436,7 @@ int wmain(int argc, wchar_t** argv) {
       defaults[prefix + "ResolutionScale"] = 1.f;
     }
     CheckEditAccumulationMigration(root, defaults);
+    CheckPipelineSlots(root, defaults);
     const auto defaults_before = defaults;
     auto nondefault_styles = defaults;
     nondefault_styles["NRStyle"] = 1u;
@@ -374,20 +455,32 @@ int wmain(int argc, wchar_t** argv) {
     Check(profiles::UsesBalancedPageReset(0) && profiles::UsesBalancedPageReset(1)
               && !profiles::UsesBalancedPageReset(2) && !profiles::UsesBalancedPageReset(3)
               && !profiles::UsesBalancedPageReset(4), "Only Quality and Multi-Pass share the Balanced reset route");
-    for (const auto* key : {"NRHookPoint", "NRPasses", "NRPass2ResolutionMode", "NRPass4Intensity", "NRPresentGuides"}) {
+    for (const auto* key : {"NRHookPoint", "NRPasses", "NRPass2ResolutionMode", "NRPass4Intensity"}) {
       const auto* rule = presets::FindRule(key);
-      Check(rule && profiles::ManagedField(*rule), "Picture profile includes base, passes and guides");
+      Check(rule && profiles::ManagedField(*rule), "Picture profile includes NR and pass settings");
     }
-    for (const auto* key : {"NeuralUplift", "NRDLSSMFGMultiplier", "NRIndependentFGFrayxelHudProtection", "NRHdrBackend", "UiHudOffsetX"}) {
+    for (const auto* key : profiles::MANAGED_PIPELINE_KEYS) {
       const auto* rule = presets::FindRule(key);
-      Check(rule && !profiles::ManagedField(*rule), "Independent preferences do not become saved NR profile fields");
+      Check(rule && profiles::ManagedField(*rule) && !profiles::SlotMetadata(key), "Each pipeline field is registered");
+    }
+    for (const auto* key : {"NRHdrBackend", "UiHudOffsetX", "UiLanguage", "NRVideoSRMode", "NRDLSSSRQuality",
+                            "NRDLSSMFGDynamicTarget", "NRIndependentFGDynamicTargetFps", "NRStreamlineLimiter",
+                            "NRIndependentXeFGHighMultiplierPacing", "NRAdaptiveTargetFPS", "NRPresentGuides",
+                            "NRNativeDlaa", "NRSceneTAA", "NRSceneMotionPolicy", "NRTemporalGuideEstimation"}) {
+      const auto* rule = presets::FindRule(key);
+      Check(rule && !profiles::ManagedField(*rule), "Independent preferences and retired fields stay outside the live profile");
+    }
+    for (const auto* key : profiles::SHARED_MOTION_KEYS) {
+      const auto* rule = presets::FindRule(key);
+      Check(rule && rule->category == presets::FieldRule::COMPATIBILITY && profiles::ManagedField(*rule)
+                && !profiles::SlotMetadata(key), "Explicit motion parameters belong to the active Slot");
     }
     Check(maximum["NRPasses"] == 2u && maximum["NRResolutionScale"] == 1.f
               && maximum["NRPass2ResolutionScale"] == 1.f && balanced["NRPasses"] == 1u
               && balanced["NRPass2ResolutionMode"] == defaults["NRPass2ResolutionMode"]
               && balanced["NRPass2ResolutionScale"] == defaults["NRPass2ResolutionScale"]
-              && balanced["NRPresentGuides"] == 0u,
-          "Standard Balanced resets former Max independent second-pass values and optional guides to the registered recipe");
+              && !balanced.contains("NRPresentGuides"),
+          "Standard Balanced resets former Max independent second-pass values and preserves game guide policy");
     auto explicit_balanced = state.slots[1];
     explicit_balanced.overrides["NRResolutionScale"] = 1.f;
     Check(profiles::Resolve(1, explicit_balanced, defaults, Validate)["NRResolutionScale"] == 1.f,
@@ -407,10 +500,14 @@ int wmain(int argc, wchar_t** argv) {
     for (std::size_t index = 0; index < 3; ++index) {
       const auto candidate = profiles::Template(index, defaults);
       Check(candidate["NRResolutionScale"] == (index == 0 ? 0.75f : index == 2 ? 1.f : 0.67f)
-                && candidate["NRIntensity"] == 0.9, "Only recipe fields override defaults");
-      Check(candidate["NRPresentGuides"] == 0u, "Official recipes explicitly use optional depth and motion");
+                && candidate["NRIntensity"] == 1.f && candidate["NRLocalTone"] == 1.f
+                && candidate["NRLocalStructure"] == 1.f && candidate["NRAutoMask"] == (index == 2),
+            "All recipes request full model strength, with character masking only on Max");
+      Check(!candidate.contains("NRPresentGuides"), "Official recipes leave depth and motion untouched");
       for (unsigned pass = 2; pass <= 4; ++pass) {
         const auto prefix = "NRPass" + std::to_string(pass);
+        Check(candidate.at(prefix + "Stage") == (index == 2 && pass == 2 ? 3u : 0u),
+              "Only Max Pass 2 defaults to Present, all other layers follow the previous pass");
         Check(candidate[prefix + "ResolutionMode"] == (index == 2 && pass == 2 ? 2u : 0u)
                   && candidate[prefix + "ResolutionScale"] == 1.f,
               "Only Max Pass2 overrides inherited resolution; inactive passes retain defaults");
@@ -419,6 +516,123 @@ int wmain(int argc, wchar_t** argv) {
       Check(resolved["NRIntensity"] == state.slots[index].overrides["NRIntensity"], "Official overrides isolated");
     }
     auto updated_defaults = defaults;
+    updated_defaults.erase("NRPresentGuides");
+    for (std::size_t index = 0; index < profiles::SLOT_IDS.size(); ++index) {
+      profiles::Slot slot{.populated = true, .template_version = 4};
+      const auto resolved = profiles::Resolve(index, slot, updated_defaults, Validate);
+      Check(!resolved.contains("NRPresentGuides") && !resolved.contains("NRAdaptiveTargetFPS")
+                && !resolved.contains("NRNativeDlaa"), "Missing archived scene settings are never synthesized");
+      auto& positions = (index < 3 ? slot.overrides : slot.snapshot);
+      positions = {{"NRHookPoint", index % 3}, {"NRPass2Stage", 1u}, {"NRPass3Stage", 2u}, {"NRPass4Stage", 3u}};
+      const auto resolved_positions = profiles::Resolve(index, slot, updated_defaults, Validate);
+      for (const auto& [key, value] : positions.items()) {
+        Check(resolved_positions.at(key) == value, "Each Slot resolves its own root and independent layer positions");
+      }
+      for (auto guides : {0u, 1u, 2u}) {
+        slot.snapshot["NRPresentGuides"] = guides;
+        Check(profiles::Resolve(index, slot, updated_defaults, Validate).at("NRPresentGuides") == guides,
+              "A legacy Slot with explicit depth/motion retains even zero");
+      }
+      slot.snapshot.update({{"NRNativeDlaa", 1u}, {"NRMotionEstimator", 0u}, {"NRAmdFlowRefinement", 1u},
+                            {"NRAdaptiveTargetFPS", 120.f}});
+      auto applied = profiles::Resolve(index, slot, updated_defaults, Validate);
+      Check(applied.at("NRNativeDlaa") == 1u && applied.at("NRAdaptiveTargetFPS") == 120.f,
+            "All six Slots retain their historical metadata");
+      profiles::RemoveSlotMetadata(applied);
+      Check(applied.at("NRMotionEstimator") == 0u && applied.at("NRAmdFlowRefinement") == 1u
+                && !applied.contains("NRNativeDlaa") && !applied.contains("NRPresentGuides")
+                && !applied.contains("NRAdaptiveTargetFPS"), "A legacy estimator applies independently of retired values and FPS");
+      if (index < 3) {
+        slot.overrides["NRPresentGuides"] = 0u;
+        slot.overrides["NRAmdFlowRefinement"] = 0u;
+        const auto explicit_values = profiles::Resolve(index, slot, updated_defaults, Validate);
+        Check(explicit_values.at("NRPresentGuides") == 0u && explicit_values.at("NRAmdFlowRefinement") == 0u,
+              "Explicit legacy overrides take precedence over the saved snapshot");
+        profiles::ResetPictureOverrides(slot);
+        const auto restored = profiles::Resolve(index, slot, updated_defaults, Validate);
+        Check(slot.overrides == Json{{"NRPresentGuides", 0u}} && restored.at("NRPresentGuides") == 0u
+                  && restored.at("NRMotionEstimator") == 1u && !restored.contains("NRAmdFlowRefinement"),
+              "Restoring defaults clears old motion choices and keeps archived overrides");
+        profiles::UpdatePicture(slot, restored);
+        Check(slot.snapshot.at("NRPresentGuides") == 2u && slot.snapshot.at("NRAdaptiveTargetFPS") == 120.f,
+              "Refreshing a recipe keeps the original metadata separate from overrides");
+      }
+    }
+    {
+      using enum pipeline::routes::Support;
+      using pipeline::routes::Algorithm;
+      Check(pipeline::FirstEnable(true, {}) && !pipeline::FirstEnable(false, {}),
+            "Only proven empty installations can use first-enable recommendations");
+      for (const auto key : {"NRIndependentFG", "NRFrameGenerationInput", "NRIndependentFGBackend",
+                             "NRDLSSMFGModel", "NRIndependentXeFGStreamline", "NRDLSSMFGMultiplier",
+                             "NRDLSSMFGDynamic", "NRIndependentXeFGFrames", "NRIndependentXeFGDynamic", "UIPendingFgSelection"}) {
+        Check(!pipeline::FirstEnable(true, {{key, "0"}}), "Explicit zero and pending choices block a first-enable rewrite");
+      }
+      for (std::size_t index = 0; index != 3; ++index) {
+        const auto target = pipeline::OfficialFgSettings(index);
+        Check(target.size() == 5 && target.at("NRIndependentFG") == 1u && target.at("NRFrameGenerationInput") == 5u
+                  && target.at("NRIndependentVFGInferenceBackend") == 1u
+                  && target.at("NRIndependentVFGModel") == (index == 2 ? 2u : 1u)
+                  && target.at("NRIndependentFGFrayxelHudProtection") == 0u,
+              "Official profiles enable Auto FG with optimized DirectML and the requested VFG and Frayxel defaults");
+      }
+      using pipeline::Availability;
+      pipeline::Evidence facts{.adapter = pipeline::Adapter::NVIDIA};
+      for (const auto& [availability, hint] : {
+               std::pair{Availability::UNKNOWN, "Checking game inputs"},
+               std::pair{Availability::INSUFFICIENT, "Waiting for evidence"},
+               std::pair{Availability::ABSENT, "No game motion or depth"},
+               std::pair{Availability::PARTIAL, "Incomplete game inputs"},
+               std::pair{Availability::LOST, "Input lost"}}) {
+        facts.availability = availability;
+        const auto pending = pipeline::Recommend(facts);
+        Check(pending && pending->algorithm == Algorithm::XESS && pending->output.support == UNKNOWN
+                  && pending->output.multiplier == 0 && !pending->dynamic && pipeline::InputHint(facts) == std::string_view(hint)
+                  && pipeline::OfficialFgSettings(1, facts) == pipeline::OfficialFgSettings(1),
+              "Input discovery, loss and incomplete evidence keep XeSS without persisting an unverified writer or rate");
+      }
+      facts.xess.streamline = {SUPPORTED, pipeline::routes::Reason::NONE, 3, SUPPORTED};
+      facts.xess.intel_sdk = {SUPPORTED, pipeline::routes::Reason::NONE, 2, SUPPORTED};
+      const auto automatic_sl = pipeline::OfficialFgSettings(1, facts);
+      Check(automatic_sl.size() == 9 && automatic_sl.at("NRIndependentFGBackend") == 3u
+                && automatic_sl.at("NRDLSSMFGModel") == 1u && automatic_sl.at("NRDLSSMFGDynamic") == 1u
+                && automatic_sl.at("NRDLSSMFGMultiplier") == 3u && !automatic_sl.contains("NRStreamlineLimiter"),
+            "Streamline Auto takes priority even without game guides and leaves the player's limiter untouched");
+      facts.availability = Availability::VALID;
+      Check(!pipeline::InputHint(facts) && pipeline::OfficialFgSettings(1, facts) == automatic_sl,
+            "Recovery clears the input notice without changing algorithm, method or rate");
+      facts.xess.streamline.dynamic = UNSUPPORTED;
+      const auto fixed = pipeline::OfficialFgSettings(0, facts);
+      Check(fixed.at("NRDLSSMFGDynamic") == 0u && fixed.at("NRDLSSMFGMultiplier") == 3u,
+            "A confirmed fixed writer prefers 3x when supported");
+      facts.streamline_max_generated = 1;
+      Check(pipeline::OfficialFgSettings(2, facts).at("NRDLSSMFGMultiplier") == 2u,
+            "The effective limit respects both the device and the model");
+      facts.xess.streamline.support = UNSUPPORTED;
+      const auto intel = pipeline::OfficialFgSettings(1, facts);
+      Check(intel.size() == 8 && intel.at("NRIndependentFGBackend") == 1u
+                && intel.at("NRIndependentXeFGDynamic") == 1u && intel.at("NRIndependentXeFGFrames") == 2u
+                && !intel.contains("NRIndependentXeFGHighMultiplierPacing"),
+            "The independent fallback stores interpolated frames and preserves pacing");
+      facts.xess.intel_sdk = {SUPPORTED, pipeline::routes::Reason::NONE, 1, UNSUPPORTED};
+      const auto intel_fixed = pipeline::OfficialFgSettings(1, facts);
+      Check(intel_fixed.at("NRIndependentXeFGDynamic") == 0u && intel_fixed.at("NRIndependentXeFGFrames") == 1u,
+            "Intel 2x requests exactly one generated frame");
+      facts.game_fg = true;
+      for (std::size_t index = 0; index != 3; ++index) {
+        const auto target = pipeline::OfficialFgSettings(index, facts);
+        Check(!pipeline::Recommend(facts) && !target.contains("NRIndependentFG") && !target.contains("NRIndependentFGBackend")
+                  && !target.contains("NRFrameGenerationInput") && !target.contains("NRIndependentXeFGFrames"),
+              "An existing game protocol keeps ownership and its output settings");
+      }
+      facts.game_fg = false;
+      facts.adapter = pipeline::Adapter::OTHER;
+      facts.vulkan = true;
+      Check(!pipeline::Recommend(facts) && pipeline::OfficialFgSettings(1, facts) == pipeline::OfficialFgSettings(1),
+            "No supported writer leaves only the portable FG preferences");
+      const auto automatic = pipeline::AutomaticSources();
+      Check(automatic == Json{{"NRSceneFeed", true}}, "Restoring Scene Feed leaves SR, FG, and estimator choices untouched");
+    }
     updated_defaults["NRIntensity"] = 0.6;
     auto override_slot = state.slots[0];
     override_slot.overrides["NRPreset"] = 1;
@@ -427,9 +641,9 @@ int wmain(int argc, wchar_t** argv) {
     Check(profiles::Resolve(0, override_slot, updated_defaults, Validate)["NRIntensity"] == 0.1, "Override survives changed registered defaults");
     Check(override_slot.overrides == override_before && defaults == defaults_before, "Resolution does not mutate inputs");
     override_slot.overrides.erase("NRIntensity");
-    Check(profiles::Resolve(0, override_slot, updated_defaults, Validate)["NRIntensity"] == 0.6, "Missing override inherits new default");
+    Check(profiles::Resolve(0, override_slot, updated_defaults, Validate)["NRIntensity"] == 1.f, "Missing override inherits the official strength");
     Check(profiles::Resolve(4, state.slots[4], updated_defaults, Validate) == state.slots[4].snapshot, "Custom snapshot remains independent");
-    Check(profiles::TEMPLATE_VERSION == 4 && profiles::DEVELOPMENT_CANDIDATE, "Independent candidate template version");
+    Check(profiles::TEMPLATE_VERSION == 5 && profiles::DEVELOPMENT_CANDIDATE, "Independent candidate template version");
     auto old_max = state.slots[2];
     old_max.template_version = 1;
     old_max.snapshot = {{"NRHookPoint", 2u}, {"NRPass2Preset", 2u}};

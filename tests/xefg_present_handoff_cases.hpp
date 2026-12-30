@@ -31,6 +31,139 @@ struct ExternalList {
   std::shared_ptr<submission::RecordingStatus> recording;
 };
 
+inline void CheckAutomaticGameInput(const rate::OutputIdentity& receiver, const rate::OutputIdentity& other,
+                                    const std::shared_ptr<adapter::Context>& context) {
+  namespace input = addon::fg::input;
+  using enum input::Source;
+  const auto now = rate::NowNs();
+  const auto read = [&](const rate::OutputIdentity& output) {
+    return native::native_fg_input::ReadAutomaticGameInput(output, now);
+  };
+  const auto blocked = [&](const rate::OutputIdentity& output) {
+    const auto result = read(output);
+    return result.competing && !result.source;
+  };
+  const auto application = rate::FindPresentColorOwnerForRoute(receiver);
+  Check(application && !rate::IsCurrentOutput(application) && receiver.view && other && !other.view,
+        "Auto uses a physical application, its proxy and a second independent swapchain");
+  const auto probe = [&](const rate::OutputIdentity& owner, const rate::OutputIdentity& output) {
+    return native::ProbeGameInput(reinterpret_cast<reshade::api::swapchain*>(owner.swapchain), output, now);
+  };
+  const auto physical = rate::NativeSwapchain(application);
+  const auto chain = rate::NativeSwapchain(other);
+  const auto previous_request = input::route.Requested();
+  input::route.Configure(input::Request::AUTO);
+  const auto previous_policy = adapter::requested.exchange(+[]() noexcept { return false; });
+  Check(!xefg::ReadStatus(receiver) && read(receiver).source == XESS_FG && read(application).source == XESS_FG
+            && !read(other).source && !read(other).competing && !input::route.AutomaticAdmitted(),
+        "Auto observes the game's exact XeFG owner without requesting NR, a handoff or a second writer");
+  Check(input::route.AdoptAutomatic({.source = XESS_FG, .frontend = physical, .window = 1,
+                                    .native_output = physical, .game_owned = true})
+            && probe(application, receiver).observed.source == XESS_FG
+            && input::route.Adopted(physical) == XESS_FG && input::route.Adopted(chain) == NEXUS
+            && input::route.FactorySource() == NEXUS && input::route.ForFrontend(chain) == NEXUS
+            && !probe(other, other).BlocksPrepare(now) && !input::route.Current(),
+        "a game-owned XeFG view leaves the independent writer and factory on the other output untouched");
+  input::route.Detach(physical);
+  context->receiver_changing = true;
+  Check(blocked(receiver), "an unresolved game receiver still excludes an independent writer");
+  context->receiver_changing = false;
+  const auto alternate = rate::RegisterXeFGOutput(receiver.swapchain, receiver.device, 0xA871,
+                                                   rate::NativeSwapchain(application));
+  Check(blocked(application) && blocked(receiver), "two receivers cannot claim the application");
+  rate::ReleaseXeFGOutput(alternate);
+  Check(blocked(alternate), "a retired receiver cannot resolve through the surviving one");
+  constexpr uint32_t viewport = 0xA872;
+  rate::BindNativeOutput(application, viewport);
+  Check(!rate::NativeMode(application) && read(receiver).source == XESS_FG,
+        "a shared Streamline viewport cannot hide the actual XeFG receiver");
+  rate::ObserveNativeOptions(viewport, 1, 1, 2);
+  Check(blocked(receiver), "a native Streamline binding overlapping XeFG blocks both");
+  rate::ReleaseNativeViewport(viewport);
+  {
+    constexpr uintptr_t window = 0xA877, color = 0xA878;
+    const std::array buffers{color};
+    rate::RegisterPresentOutput(window, other.device, 0, buffers);
+    const auto current = rate::MatchPresentOutput(window, color);
+    const auto passive = probe(current, current);
+    Check(current && !current.view && passive.binding.output == current && !passive.binding.native_output
+              && !passive.observed.BlocksIndependent() && !passive.BlocksPrepare(now)
+              && !read(current).BlocksIndependent(),
+          "a present-only registration without a native chain is not a competing writer");
+    rate::BindNativeOutput(current, viewport);
+    Check(!probe(current, current).observed.BlocksIndependent() && !read(current).BlocksIndependent(),
+          "a passive shared viewport does not require a native chain");
+    rate::ObserveNativeOptions(viewport, 1, 1, 2);
+    Check(blocked(current) && probe(current, current).observed.competing && passive.BlocksPrepare(now),
+          "a positive FG option still excludes submission without a native chain");
+    rate::ReleaseNativeViewport(viewport);
+    rate::RegisterPresentOutput(window, other.device, 0, buffers);
+    const auto next = rate::MatchPresentOutput(window, color);
+    Check(next && next != current && blocked(current) && probe(current, current).observed.competing
+              && passive.BlocksPrepare(now) && !probe(next, next).BlocksPrepare(now),
+          "a reused buffer does not authorize the previous registration");
+    rate::DestroyPresentOutput(window);
+    Check(blocked(next) && probe(next, next).observed.competing, "a destroyed registration remains invalid");
+  }
+  const auto before_tag = probe(other, other);
+  rate::BindNativeOutput(other, viewport);
+  const auto tagged = probe(other, other);
+  Check(rate::NativeViewport(other) == viewport && !rate::NativeMode(other) && !tagged.binding.HasCandidate()
+            && !read(other).BlocksIndependent() && !tagged.BlocksPrepare(now) && !before_tag.BlocksPrepare(now),
+        "a shared viewport without FG options neither claims the output nor invalidates independent preparation");
+  rate::ObserveNativeState(rate::BeginNativeState(viewport), true, 0, now);
+  Check(!probe(other, other).BlocksPrepare(now), "a game capability query alone cannot establish a writer");
+  constexpr uintptr_t feature = 0xA876;
+  rate::ObserveNativeEvaluation(other, 2, true, now, feature);
+  Check(tagged.BlocksPrepare(now) && blocked(other) && probe(other, other).BlocksPrepare(now),
+        "a matching successful game FG Evaluate without options still excludes a second writer");
+  rate::ReleaseNativeFeature(feature);
+  const auto released = probe(other, other);
+  Check(!released.BlocksPrepare(now), "releasing the evaluated feature leaves only a passive tag");
+  rate::ObserveNativeOptions(viewport, 1, 1, 2);
+  Check(released.BlocksPrepare(now) && read(other).source == DLSS_G && read(receiver).source == XESS_FG,
+        "actual FG options revoke the pending writer and stay on their own output");
+  Check(input::route.AdoptAutomatic({.source = DLSS_G, .frontend = chain, .window = 2,
+                                    .native_output = chain, .game_owned = true})
+            && probe(other, other).BlocksPrepare(now), "a live game viewport blocks independent submission");
+  rate::ObserveNativeOptions(viewport, 1, 0, 1);
+  Check(input::route.Adopted(chain) == DLSS_G && !probe(other, other).BlocksPrepare(now),
+        "an explicit native Off releases the writer without changing the locked protocol");
+  input::route.Detach(chain);
+  rate::ObserveNativeOptions(viewport, 1, 1, 2);
+  for (bool legacy : {false, true}) {
+    input::route.Configure(NEXUS);
+    const auto before_configure = probe(other, other);
+    const auto epoch = rate::ObserveNativeFsrConfiguration(0xA873, 0xA874, chain, true, legacy, 7);
+    Check(epoch && before_configure.BlocksPrepare(now) && probe(other, other).observed.competing
+              && !probe(application, receiver).observed.competing,
+          "manual Nexus also yields to later FSR configuration on this output alone");
+    input::route.Configure(input::Request::AUTO);
+    Check(blocked(other), "configured FSR competes with a live Streamline binding");
+    rate::ObserveNativeOptions(viewport, 1, 0, 1);
+    Check(blocked(other), "configured FSR owns startup before its first Generate");
+    const auto pending = std::make_shared<submission::PassiveNativeForward>();
+    rate::ObserveNativeFsrGenerate(epoch, 1, now, pending);
+    Check(blocked(other) && pending->Reserve(), "FSR Generate without a queue forward cannot select an owner");
+    pending->Complete(true);
+    Check(read(other).source == (legacy ? FSR_30_FG : FSR_FG)
+              && native::native_fg_input::ReadAutomaticGameInput(other, now + rate::PresenterCadence::STALE_NS + 1).competing,
+          "only a fresh FSR submission confirms its own protocol");
+    const auto source = legacy ? FSR_30_FG : FSR_FG;
+    Check(input::route.AdoptAutomatic({.source = source, .frontend = chain, .window = 2,
+                                      .native_output = chain, .game_owned = true})
+              && probe(other, other).BlocksPrepare(now), "a confirmed game FSR stream retains its own output");
+    rate::ObserveNativeFsrConfiguration(0xA873, 0xA874, chain, false, legacy, 8);
+    Check(!probe(other, other).BlocksPrepare(now) && input::route.Adopted(chain) == source,
+          "explicitly disabled FSR releases the independent path without selecting a new protocol");
+    input::route.Detach(chain);
+    rate::ObserveNativeOptions(viewport, 1, 1, 2);
+  }
+  rate::ReleaseNativeViewport(viewport);
+  adapter::requested.store(previous_policy);
+  input::route.Configure(previous_request);
+}
+
 inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordinary_signal_loss_only = false) {
   using stage_execution_cases::Capture;
   using Pixel = std::array<uint8_t, 4>;
@@ -75,7 +208,6 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
             && back.Get() != other_back.Get(), "handoff uses two distinct actual DXGI backbuffers");
   PresentRingFaceProbe route(&gpu, back.Get(), session.proxy.Get(), PresentRingFaceProbe::Mode::NATIVE_ROUTE);
   PresentRingFaceProbe other_route(&gpu, other_back.Get(), other_swapchain.Get(), PresentRingFaceProbe::Mode::NATIVE_ROUTE);
-  native::present_guides = native::kPresentGuidesOptional;
   native::present_pre_fg = 1;
   for (auto* output : {&route, &other_route}) {
     const auto buffer = static_cast<uintptr_t>(output->get_current_back_buffer().handle);
@@ -318,11 +450,11 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
       const auto stream = native::fg_service::streams.find({false, reinterpret_cast<uintptr_t>(session.handle)});
       if (stream != native::fg_service::streams.end() && model_depth != nullptr && model_motion != nullptr) {
         const auto& role = stream->second.roles[0];
-        neutral_guides = model_depth == role.neutral_depth && model_motion == role.neutral_motion;
+        neutral_guides = model_depth == role.fixed_guides.depth && model_motion == role.fixed_guides.motion;
       }
     } else if (const auto stream = native::present_streams.find(output); stream != native::present_streams.end()
                && model_depth != nullptr && model_motion != nullptr) {
-      neutral_guides = model_depth == stream->second.neutral_depth && model_motion == stream->second.neutral_motion;
+      neutral_guides = model_depth == stream->second.fixed_guides.depth && model_motion == stream->second.fixed_guides.motion;
     }
     const bool pixels_match = consumed == expected_pixels(pixel, edited);
     const bool delivered = evaluations == static_cast<unsigned>(edited)
@@ -481,10 +613,53 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
   const auto calls_before_first = model_calls;
   const auto submissions_before_first = xefg::SubmittedFrames();
   const auto frames_before_first = session.context->application_frame;
-  Check(Hooks::Enable(session.handle, 0) == 0 && Hooks::Enable(session.handle, 1) == 0
-            && session.context->enabled && rate::MatchPresentOutput(reinterpret_cast<uintptr_t>(&route),
-                reinterpret_cast<uintptr_t>(back.Get())) == output_of(session),
-        "actual SDK enable is tied to the current Present output");
+  Check(Hooks::Enable(session.handle, 0) == 0, "the game disables its registered SDK proxy");
+  {
+    namespace input = addon::fg::input;
+    const auto previous_request = input::route.Requested();
+    input::route.Configure(input::Request::AUTO);
+    const auto receiver = output_of(session);
+    const auto now = rate::NowNs();
+    const auto probe = [&] { return native::ProbeGameInput(&route, receiver, now); };
+    auto& context = *session.context;
+    const auto saved_policy = adapter::requested.exchange(+[]() noexcept { return false; });
+    const auto off = probe();
+    adapter::requested.store(saved_policy);
+    Check(receiver.view && off.binding.output == rate::FindPresentColorOwnerForRoute(receiver)
+              && !xefg::ReadStatus(receiver) && !off.observed.BlocksIndependent() && !off.BlocksPrepare(now),
+          "Auto distinguishes this receiver's confirmed Off from an unresolved proxy");
+    const auto access = xefg::QueryOrdinaryPresent(receiver.swapchain, reinterpret_cast<uintptr_t>(back.Get()), receiver);
+    Check(access.requires_off_turn && !access.call && !xefg::CurrentOrdinaryOffPresent(),
+          "Off ownership evidence alone cannot supply an ordinary Present turn");
+    context.ordinary_off_epoch = context.epoch + 1;
+    Check(probe().observed.competing, "an Off receipt from a different epoch is unresolved");
+    context.ordinary_off_epoch = context.epoch;
+    context.receiver_changing = true;
+    Check(probe().observed.competing, "a replacement receiver cannot inherit Off");
+    context.receiver_changing = false;
+    context.bridge_enable_inflight = 1;
+    Check(probe().observed.competing, "an in-flight SetEnabled revokes Off");
+    context.bridge_enable_inflight = 0;
+    context.bridge_enable_ambiguous = true;
+    Check(probe().observed.competing, "overlapping SetEnabled calls cannot prove Off");
+    context.bridge_enable_ambiguous = false;
+    context.bridge_present_fg_on = true;
+    Check(probe().observed.competing, "a positive SDK status contradicts Off");
+    context.bridge_present_fg_on = false;
+    const auto alternate = rate::RegisterXeFGOutput(receiver.swapchain, receiver.device, 0xA875,
+                                                     off.binding.native_output);
+    Check(alternate && probe().observed.competing && off.BlocksPrepare(now),
+          "another receiver invalidates the previously unique Off proof");
+    rate::ReleaseXeFGOutput(alternate);
+    Check(!probe().BlocksPrepare(now) && Hooks::Enable(session.handle, 1) == 0
+              && session.context->enabled && off.BlocksPrepare(now)
+              && rate::MatchPresentOutput(reinterpret_cast<uintptr_t>(&route),
+                  reinterpret_cast<uintptr_t>(back.Get())) == output_of(session),
+          "actual SDK enable revokes Off and is tied to the current Present output");
+    input::route.Configure(previous_request);
+  }
+  CheckAutomaticGameInput(output_of(session), rate::MatchPresentOutput(
+      reinterpret_cast<uintptr_t>(&other_route), reinterpret_cast<uintptr_t>(other_back.Get())), session.context);
   check_waiting("first-enable-before-real-present", session);
   {
     funnel_accounting_tests::Restore test_present_restore;
@@ -1486,6 +1661,7 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
     load_restore.Atomic(&native::pass_stage[0]);
     load_restore.Atomic(&native::depth_mode);
     load_restore.Value(&model_parameter_observer);
+    load_restore.Value(&sdk_status);
     load_restore.Value(&nr_edit_reuse_xefg_cases::consume_sdk_present);
     native::stack_passes = 2;
     native::pass_stage[0] = 0;
@@ -1498,6 +1674,9 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
     struct GuideReceipt {
       ComPtr<ID3D12Resource> depth;
       ComPtr<ID3D12Resource> motion;
+      addon::temporal_guides::Rect depth_view;
+      addon::temporal_guides::Rect motion_view;
+      float scale_x = 0.f, scale_y = 0.f;
       uint32_t create_flags = 0;
       uint32_t model_creation = 0;
       int depth_inverted = -1;
@@ -1525,7 +1704,8 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
     auto& game_resets = native::history_reset_counts[static_cast<size_t>(native::HistoryResetSource::kGameReset)];
     for (const bool sdk_inverted : {false, true}) {
       native::depth_mode = 0;
-      Session load(&gpu, 0, sdk_inverted ? 1u : 0u);
+      // Exercise the independent NDC conversion on the normal-depth arm.
+      Session load(&gpu, 0, sdk_inverted ? 1u : (1u << 3));
       load.context->ui_composition = false;
       load.extent_top = load.extent_left = 0;
       load.extent_height = load.extent_width = size;
@@ -1548,6 +1728,14 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
         GuideReceipt binding;
         binding.depth = native::GetD3D12Resource(block, "DLSSNR.Depth");
         binding.motion = native::GetD3D12Resource(block, "DLSSNR.MVec");
+        binding.depth_view = {native::GetUInt(block, "DLSSNR.DepthSubrectBaseX", UINT32_MAX),
+            native::GetUInt(block, "DLSSNR.DepthSubrectBaseY", UINT32_MAX),
+            native::GetUInt(block, "DLSSNR.DepthSubrectWidth"), native::GetUInt(block, "DLSSNR.DepthSubrectHeight")};
+        binding.motion_view = {native::GetUInt(block, "DLSSNR.MVecSubrectBaseX", UINT32_MAX),
+            native::GetUInt(block, "DLSSNR.MVecSubrectBaseY", UINT32_MAX),
+            native::GetUInt(block, "DLSSNR.MVecSubrectWidth"), native::GetUInt(block, "DLSSNR.MVecSubrectHeight")};
+        binding.scale_x = native::GetFloat(block, "DLSSNR.MVecScaleX");
+        binding.scale_y = native::GetFloat(block, "DLSSNR.MVecScaleY");
         binding.create_flags = model_create_flags.at(model);
         binding.model_creation = *reinterpret_cast<const uint32_t*>(model);
         binding.depth_inverted = native::GetInt(block, "DLSSNR.DepthInverted", -1);
@@ -1569,10 +1757,10 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
                   "the actual model bindings carry the expected scalar depth and two-lane motion formats");
             auto& [depth_copy, motion_copy] = guide_copies.emplace_back(
                 gpu.CreateTextureTransfer(binding.depth.Get()), gpu.CreateTextureTransfer(binding.motion.Get()));
-            const bool real = binding.depth.Get() == depths[1].Get();
-            const auto resting = (real ? present_state : NATIVE_INPUT_STATE);
             for (const auto& [texture, copy] : {std::pair{binding.depth.Get(), &depth_copy},
                                                std::pair{binding.motion.Get(), &motion_copy}}) {
+              const bool tagged = texture == depths[1].Get() || texture == motions[1].Get();
+              const auto resting = (tagged ? present_state : NATIVE_INPUT_STATE);
               gpu.Transition(texture, resting, D3D12_RESOURCE_STATE_COPY_SOURCE);
               gpu.RecordTextureReadback(texture, *copy);
               gpu.Transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, resting);
@@ -1586,6 +1774,13 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
           evaluated[pass].motion_bytes = gpu.ReadTexture(guide_copies[pass].second);
         }
       };
+      constexpr int motion_only = 3;
+      constexpr int depth_only = 4;
+      constexpr int no_constants = 5;
+      constexpr int depth_window = 6;
+      constexpr int motion_window = 7;
+      constexpr int invalid_depth = 8;
+      constexpr int repaired_depth = 9;
       const auto present_load = [&](const char* phase, Pixel pixel, int guides, bool game_reset, bool inspect) {
         produce(load_back.Get(), pixel, -1, false);
         evaluated.clear();
@@ -1596,12 +1791,46 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
         const auto deliveries = xefg::SubmittedFrames();
         const auto resets = game_resets.load();
         const auto frame_before = load.context->application_frame;
-        if (guides == 2) {
+        if (guides >= 2) {
           ++present_id;
-          load.Tag(present_id, DEPTH, low_depth.Get());
-          load.Tag(present_id, MOTION, low_motion.Get());
-          const xefg::abi::Constants constants{.motion_scale_x = 1.f, .motion_scale_y = 1.f, .frame_time_ms = 16.5f};
-          Check(Hooks::Constants(load.handle, present_id, &constants) == 0, "fresh smaller-guide constants");
+          if (guides == depth_window || guides == invalid_depth || guides == repaired_depth) {
+            load.Tag(present_id, DEPTH, depths[0].Get());
+            load.extent_left = 2;
+            load.extent_top = 1;
+            load.extent_height = load.extent_width = guides == depth_window ? size / 2 : size;
+            load.Tag(present_id, DEPTH, depths[1].Get());
+            load.extent_top = load.extent_left = 0;
+            load.extent_height = load.extent_width = size;
+            if (guides == repaired_depth) {
+              sdk_status = -7;
+              load.Tag(present_id, DEPTH, depths[0].Get());
+              sdk_status = 0;
+              load.Tag(present_id, DEPTH, depths[1].Get());
+            }
+          } else if (guides == motion_window) {
+            load.extent_height = load.extent_width = size;
+            load.Tag(present_id, DEPTH, depths[1].Get());
+            load.extent_height = load.extent_width = size / 2;
+          } else if (guides != motion_only) {
+            load.Tag(present_id, DEPTH, guides == 2 ? low_depth.Get() : depths[1].Get());
+          }
+          if (guides != depth_only) {
+            if (guides == motion_window) {
+              load.extent_left = 1;
+              load.extent_top = 3;
+            }
+            load.Tag(present_id, MOTION, guides == 2 ? low_motion.Get() : motions[1].Get());
+            load.extent_top = load.extent_left = 0;
+          }
+          if (guides == depth_window) {
+            sdk_status = -7;
+            load.Tag(present_id, MOTION, motions[0].Get());
+            sdk_status = 0;
+          }
+          if (guides != no_constants) {
+            const xefg::abi::Constants constants{.motion_scale_x = 1.f, .motion_scale_y = 1.f, .frame_time_ms = 16.5f};
+            Check(Hooks::Constants(load.handle, present_id, &constants) == 0, "current guide constants");
+          }
           load.Present(present_id);
         } else {
           sdk_present(&load, guides, game_reset);
@@ -1626,24 +1855,38 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
             && current.guides.size() == 2 && current.pixels == expected_pixels(pixel, true);
       };
       const auto stable = [&](const LoadReceipt& current, Pixel pixel, int reset, uint64_t game_reset) {
-        Check(delivered(current, pixel) && current.creates == 0 && current.game_resets == game_reset
-                  && std::ranges::all_of(current.guides, [&](const auto& binding) { return binding.reset == reset; }),
+        const bool resets_match = std::ranges::all_of(current.guides, [&](const auto& binding) { return binding.reset == reset; });
+        if (!resets_match) {
+          for (size_t pass = 0; pass < current.guides.size(); ++pass) {
+            const auto& binding = current.guides[pass];
+            std::cerr << "XEFG_LOAD_RESET_MISMATCH " << nlohmann::json{
+                {"application_frame", load.context->application_frame}, {"pass", pass + 1},
+                {"model_creation", binding.model_creation}, {"expected", reset}, {"actual", binding.reset},
+                {"real_motion", binding.motion.Get() == motions[1].Get()},
+                {"real_depth", binding.depth.Get() == depths[1].Get()}}.dump() << std::endl;
+          }
+        }
+        Check(delivered(current, pixel) && current.creates == 0 && current.game_resets == game_reset && resets_match,
               "mature two-pass XeFG keeps both models, resets only as expected, and delivers exact current RGBA");
       };
-      const auto verify_guides = [&](const LoadReceipt& use, bool real, bool interpreted_inverted) {
+      const auto verify_guides = [&](const LoadReceipt& use, bool real_motion, bool interpreted_inverted,
+                                     std::optional<bool> has_depth = std::nullopt, bool low_motion_grid = false) {
+        const bool real_depth = has_depth.value_or(real_motion);
         Check(use.guides.size() == 2, "both model evaluations expose their actual consumed guides");
         for (const auto& binding : use.guides) {
-          const float expected_depth = (real ? .75f : (interpreted_inverted ? 0.f : 1.f));
-          const std::array<uint16_t, 2> expected_motion{static_cast<uint16_t>(real ? 0x3c00u : 0u), 0};
-          Check((binding.create_flags & guide_flags) == sdk_flags
+          const float expected_depth = real_depth ? .75f : .5f;
+          const std::array<uint16_t, 2> expected_motion{static_cast<uint16_t>(real_motion ? 0x3c00u : 0u), 0};
+          Check((binding.create_flags & guide_flags) == (sdk_flags | (low_motion_grid ? low_motion_flag : 0u))
                     && binding.depth_inverted == static_cast<int>(interpreted_inverted),
                 "model creation keeps SDK depth and excludes inferred motion bits; Evaluate honors DepthMode");
-          Check((binding.depth.Get() == depths[1].Get()) == real && (binding.motion.Get() == motions[1].Get()) == real
+          Check((binding.depth.Get() == depths[1].Get()) == real_depth
+                    && (binding.motion.Get() == motions[1].Get()) == real_motion
                     && uniform(binding.depth_bytes, expected_depth, size * size)
                     && uniform(binding.motion_bytes, expected_motion, size * size),
-                "WARP readback at SDK consumption proves the bound far-plane depth/zero motion or unchanged real guides");
+                "WARP readback proves real guides or zero motion and a 0.5 plane");
           std::cout << "XEFG_LOAD_BOUND_GUIDE " << nlohmann::json{
-              {"real", real}, {"depth", expected_depth}, {"motion_bits", expected_motion},
+              {"real", real_motion && real_depth}, {"real_motion", real_motion}, {"real_depth", real_depth},
+              {"depth", expected_depth}, {"motion_bits", expected_motion},
               {"create_flags", binding.create_flags}, {"depth_inverted", binding.depth_inverted},
               {"reset", binding.reset}, {"samples_proven", size * size}}.dump() << std::endl;
         }
@@ -1683,6 +1926,60 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
       const auto automatic = present_load("restore-auto-depth-on-same-neutral-pair", scene_b, -1, false, true);
       stable(automatic, scene_b, 1, 0);
       verify_guides(automatic, false, sdk_inverted);
+      for (const auto legacy : {0u, 1u, 2u}) {
+        native::present_guides = legacy;
+        const auto current = present_load("legacy-with-current-sdk-fields", scene_a, 1, false, true);
+        stable(current, scene_a, legacy == 0 ? 1 : 0, 0);
+        Check(load.context->last_handoff_write.has_guides, "legacy values preserve the XeFG handoff");
+        verify_guides(current, true, sdk_inverted);
+      }
+      const auto fallback = present_load("missing-sdk-fields", scene_b, -1, false, true);
+      stable(fallback, scene_b, 1, 0);
+      verify_guides(fallback, false, sdk_inverted);
+
+      const auto partial = [&](const char* phase, int tags, Pixel pixel, int reset) {
+        const auto current = present_load(phase, pixel, tags, false, true);
+        stable(current, pixel, reset, 0);
+        Check(!load.context->last_handoff_write.has_guides, "partial inputs never advertise a complete SDK guide pair");
+        verify_guides(current, tags == motion_only, sdk_inverted, tags == depth_only || tags == no_constants);
+      };
+      partial("motion-only", motion_only, scene_a, 1);
+      partial("motion-only-stable", motion_only, scene_b, 0);
+      const auto restore_depth = present_load("depth-restored", menu, 1, false, true);
+      // Both slots reset on a source change even if the depth grids match.
+      stable(restore_depth, menu, 1, 0);
+      verify_guides(restore_depth, true, sdk_inverted);
+      partial("depth-only", depth_only, scene_b, 1);
+      partial("depth-without-motion-scale", no_constants, scene_a, 0);
+      partial("both-missing-after-depth", -1, scene_b, 1);
+      partial("motion-before-both-missing", motion_only, scene_a, 1);
+      partial("both-missing-after-motion", -1, menu, 1);
+
+      using Rect = addon::temporal_guides::Rect;
+      const auto verify_windows = [&](const LoadReceipt& current, Rect motion, Rect depth) {
+        Check(load.context->last_handoff_write.has_guides && current.guides.size() == 2,
+              "the handoff and both evaluations retain independently tagged guides");
+        const float scale_x = sdk_inverted ? 1.f : motion.width * .5f;
+        const float scale_y = sdk_inverted ? 1.f : motion.height * -.5f;
+        for (const auto& binding : current.guides) {
+          Check(binding.motion.Get() == motions[1].Get() && binding.depth.Get() == depths[1].Get()
+                    && binding.depth_view == depth && binding.motion_view == motion
+                    && binding.scale_x == scale_x && binding.scale_y == scale_y,
+                "actual model views retain both origins and sizes, and NDC conversion uses only the motion raster");
+        }
+      };
+      const auto independent = present_load("depth-window-rejected-motion-replacement", scene_a, depth_window, false, true);
+      stable(independent, scene_a, 1, 0);
+      verify_guides(independent, true, sdk_inverted);
+      verify_windows(independent, {0, 0, size, size}, {2, 1, size / 2, size / 2});
+      const auto unavailable = present_load("accepted-unreadable-depth", scene_b, invalid_depth, false, true);
+      stable(unavailable, scene_b, 1, 0);
+      Check(!load.context->last_handoff_write.has_guides, "invalid depth does not inherit the previous accepted tag");
+      verify_guides(unavailable, true, sdk_inverted, false);
+      const auto repaired = present_load("accepted-retry-of-invalid-depth", menu, repaired_depth, false, true);
+      stable(repaired, menu, 1, 0);
+      verify_guides(repaired, true, sdk_inverted);
+      verify_windows(repaired, {0, 0, size, size}, {0, 0, size, size});
 
       if (!sdk_inverted) {
         const auto game_pixel = expected_pixels(scene_a, false);
@@ -1734,6 +2031,14 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
           }
         }
         Check(new_mature, "the changed creation contract achieves real two-pass delivery");
+        const auto independent_motion = present_load("motion-window-full-depth", scene_b, motion_window, false, true);
+        stable(independent_motion, scene_b, 1, 0);
+        verify_guides(independent_motion, true, sdk_inverted, true, true);
+        verify_windows(independent_motion, {1, 3, size / 2, size / 2}, {0, 0, size, size});
+        const auto continued = present_load("motion-window-full-depth-stable", scene_a, motion_window, false, true);
+        stable(continued, scene_a, 0, 0);
+        verify_guides(continued, true, sdk_inverted, true, true);
+        verify_windows(continued, {1, 3, size / 2, size / 2}, {0, 0, size, size});
       }
       load.CloseSdk();
     }
