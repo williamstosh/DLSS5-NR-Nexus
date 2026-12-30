@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "sdkVersion": "0.8.4",
+  "sdkVersion": "0.9.1",
   "repository": "https://github.com/shiquc/Frayxel-Frame-Generation",
-  "sourceCommit": "ea8e3e5a688866ae757e3d17a2b884f34adbb737",
-  "sourceTree": "6b6fda8422a8221e0c5a903a2592bb155459743e",
+  "sourceCommit": "5845ea0508b26f42474d9262772ceeeba88928e1",
+  "sourceTree": "8f013b0a2d2011290909f5f79333afd7bab57f38",
   "variant": "canonical-known-ReShade-device-identity-hud-local-state-sparse-support-toggle",
   "patchSha256": "f0ba7bf0e32755e1cb8223ab20391099e0c9eb1a2fe2164d4bb77e82dc4234d6",
-  "hudPatchSha256": "843c39a43281e8e7f4c1159063a6f630e69584d7ac89cea9560e0f07439884fb",
+  "hudPatchSha256": "b8148512670b69711ec6993ced186cf1470a345e84956809225db2bb1a2fce11",
   "compiler": {
     "generator": "Visual Studio 17 2022",
     "windowsSdk": "10.0.26100.0",
@@ -43,8 +43,8 @@
     },
     {
       "path": "CMakeLists.txt",
-      "gitBlob": "e773cee8beca2a2ecc7de72dedcf83bd36b3174f",
-      "sha256": "381fa474768d0e20ac03cf5ac2d60557beacbe852819076990f2c06e664d1b3f"
+      "gitBlob": "57691fb40b1b931fb438a87926b339e20ae9f4d9",
+      "sha256": "b117acca25534ab8b23ddf2e5e73e4c8ed6d7abeddef8265bb55e36f860930ec"
     },
     {
       "path": "experiments/native_sdr/CMakeLists.txt",
@@ -98,8 +98,8 @@
     },
     {
       "path": "frayxel/midpoint.hlsl",
-      "gitBlob": "b953568824ef8c8dac4b2cbc8cb40da03bbe9abc",
-      "sha256": "d03fad9fa36a1892cf738d1c198f1fa9e7122795ef7f64effeb41934c0926db3"
+      "gitBlob": "8322c6a938fe3dbbc1d89b0041277bde2c027187",
+      "sha256": "ea0d3e2d4cf6867e9f6a54033bb08309d1251b01d28ddb6bc4394cdee4bd8261"
     },
     {
       "path": "LICENSE",
@@ -108,18 +108,18 @@
     },
     {
       "path": "native/d3d11_batch.h",
-      "gitBlob": "44a47a2e0827b39ef67bf896f1c4365c8f0efdeb",
-      "sha256": "7a193d7e322be34b94b3fb647ecff7de5ebf5ea636107d1a080eb49ceb9347fb"
+      "gitBlob": "ff45fcb6a5d91bf388feeb7769822dd56a527fd2",
+      "sha256": "5f53d2c83478e6a397cf354ffb8b04e9d2ad126c416f9e04222f6cdd27792aff"
     },
     {
       "path": "native/d3d12.cpp",
-      "gitBlob": "7dc51de48df96e49a82d27514f8683480ac9dd96",
-      "sha256": "d8985409cd76dd8a3e09e37781d51b36c44bb0ce9dedae70ba2361162fbf42b5"
+      "gitBlob": "9a3748f810352bf935735efe79e87501522ca100",
+      "sha256": "ef84c2698eb5ce2558d38f05b8e0998eccbc8d0a54751ccc3eabfb90d26289f4"
     },
     {
       "path": "native/dispatch_graph.h",
-      "gitBlob": "44c9d01249fc234c1487112d7a0cd13d81dd65bf",
-      "sha256": "69ba8b76b0a3f90f16b00469f8f875ccd553693ff0549cc32f2bfe9d16441a7c"
+      "gitBlob": "c8a9e85107e98fcef7ad1db22c1e085d62056877",
+      "sha256": "3607847371cd18499cc8bfe799ae5e3962cab9eefac2ade09353bdfd7f466334"
     },
     {
       "path": "native/embed_kernels.cmake",
@@ -133,23 +133,23 @@
     },
     {
       "path": "native/frayxel_rt_d3d11.h",
-      "gitBlob": "5cbc3c6923bb8e869f5031c4d24aa5b8a0e40cd0",
-      "sha256": "9f035323a8a2c9ec5ea9ae397c415ae68d12601540b529a5a9c1cfded9d431b6"
+      "gitBlob": "debbaaa598f12aeaaad7f111bd34ab8ceb9b559b",
+      "sha256": "602add1f66030814d4148d87543924d1ca7f63f3350ed02796be842ed60fa752"
     },
     {
       "path": "native/frayxel_rt_d3d12.h",
-      "gitBlob": "bc3120526edb4871f6870f93b6adc022d61aa944",
-      "sha256": "eb0f964cce790ba5faefdd3d2eebbc546a31816d32f5de7b5570a2f43100543a"
+      "gitBlob": "623033d1561a7fa6fef37e0a8676fb0cd762066a",
+      "sha256": "9e60380fc8b9886d6720090567cec1c412e43bc455fee06ab082006186a2cd2d"
     },
     {
       "path": "native/frayxel_rt_vk.h",
-      "gitBlob": "f07a9b7ebec7b16f1e672a4dc8e00f48cff56b65",
-      "sha256": "d0e983392898e14f51ab291bba8ce3f057cbd29767c6a0668b317d1c1fe653f0"
+      "gitBlob": "c1d49281cb4bc45539ec9fd43c18d6af2e580e6b",
+      "sha256": "ef96e69c812f8b51a0fb8c8ca19fb6a5ec565ca102df6bb3a17a6ba7654dad0a"
     },
     {
       "path": "native/frayxel_rt.h",
-      "gitBlob": "ae0359ff48c1ec384a5a6181df7a0009567063ae",
-      "sha256": "4d41306e4fca6bbe742615405d34dea8dc2fb5da2334c703c0e52190ed3073ae"
+      "gitBlob": "ddc5771d5ad675507714a5a842b549d5e24f73d5",
+      "sha256": "f1325939dc9afb873e6393dd04fe1ec7de179c3bf96e2245e59c86fadf43902e"
     },
     {
       "path": "native/frayxel_vk.h",
@@ -163,8 +163,8 @@
     },
     {
       "path": "native/gpu.cpp",
-      "gitBlob": "c459a913db5ddb51eb44b0cb369fcad511f94deb",
-      "sha256": "bca98d0fd1d1f172e8f688fd71a9d69adf5db617bd2cf0ca76628e3be39f1ebc"
+      "gitBlob": "0f247556bda6029fcb53d267bf5bad9fd8e4a74c",
+      "sha256": "1ba17696322305ebf1cf5447ead793bbe81a8a20cbc07143cc9fa1f3b90d78c7"
     },
     {
       "path": "native/main.cpp",
@@ -178,28 +178,28 @@
     },
     {
       "path": "native/phase_times.h",
-      "gitBlob": "25494c3210be4f36794bdff4e3efd67ef317c3e3",
-      "sha256": "72db5ef0583e45e31c7bb04b140cfff91b40e347ff7b6005cf46ef1eb8b41238"
+      "gitBlob": "8f91727feb81c61f7f650a693027130621e3238b",
+      "sha256": "1bbd70f12b11042ee0cf69f9a7a56404c0f53883882ea3f8d5e49e713cee23f7"
     },
     {
       "path": "native/realtime_d3d11.cpp",
-      "gitBlob": "79f00cad7338bc588d92d3449f76e71f48baaa5b",
-      "sha256": "e740c97fc9dafd99db8ec8014f3866d44b260d45a89fc038cb7500dd9a2a8a2c"
+      "gitBlob": "b3052ba50dc9c422f4bb86de71f59d46f8260f99",
+      "sha256": "a4b9e817ebf4db1cf9624df038b411a319e4b590429e0edc7ee993d54689dc97"
     },
     {
       "path": "native/realtime_d3d12.inl",
-      "gitBlob": "ce23d13c6aa8cb8b47f3f504b998ddd16be788b8",
-      "sha256": "350a9bdd7bb0a08159cbc6687950da4ef175961a7428c46d522d9604925632f9"
+      "gitBlob": "0994bb90f78d65f2c723179c18c13e4644e8ba46",
+      "sha256": "ab14f442f3b35157512000cff38736a9db5ed556a8e791e44999f4bbb9d708b0"
     },
     {
       "path": "native/realtime_native.h",
-      "gitBlob": "ced9c45de402db441943840dbd581c3db847016b",
-      "sha256": "e4037157438b84ec7d7f4ca0688846f1364b790d17c9f9658885fae10303d557"
+      "gitBlob": "523534f9b85473f9bedc8b604cd01a7f20fe22c3",
+      "sha256": "748fe42a6263b3ef13a7d430148784d557a3cec1b87d3ea866ae2f605eece174"
     },
     {
       "path": "native/realtime_vk.inl",
-      "gitBlob": "4e8e0391d111714c18b3c09053b1760d85d10bc2",
-      "sha256": "d017232c6b19f2ae0088fe5920dd47cc2439d72cd2e3e3e9b5afba79c2448d99"
+      "gitBlob": "e581a471f9c4ae2333f48e66785d69229bcb7278",
+      "sha256": "6998c3ce7771f03ea7b56d4c4fec211cbe25507ab2b7e7491d850f8355f29c20"
     },
     {
       "path": "native/scratch.h",
@@ -228,13 +228,13 @@
     },
     {
       "path": "native/vk_resources.h",
-      "gitBlob": "5e728c00670fa4b9fc24baa3261e77fa7db4bfc5",
-      "sha256": "54b1acc58d2c6b020a761013952b3b11493ca4569e759d5b1c70bd13b027e960"
+      "gitBlob": "a91a1e5f598030193e896c8ca8d607a9a521985f",
+      "sha256": "8676d16635cecdcbe0a557d3e0d3874484a7fbb17996ecda2b5365ebf777a58c"
     },
     {
       "path": "native/vk.cpp",
-      "gitBlob": "738bb5be2f0d7d24422ec85b3a6a95cf5bf3a2ea",
-      "sha256": "5b0a719cdf7a449b21af8923de4b37b111ce7398afabed1f9b37bfcc54655fa0"
+      "gitBlob": "d75d8eb68eee587b88e38e919fa8c71361d199f6",
+      "sha256": "16b223be28a6c9ed88116230f69c2a853151385d979c8c03f8a1c0269d4f6678"
     }
   ],
   "hudPatchFiles": [
@@ -245,6 +245,7 @@
     "native/realtime_native.h",
     "native/realtime_d3d12.inl",
     "native/frayxel_rt.h",
-    "native/frayxel_rt_d3d12.h"
+    "native/frayxel_rt_d3d12.h",
+    "native/d3d12.cpp"
   ]
 }

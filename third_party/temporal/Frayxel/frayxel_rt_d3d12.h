@@ -54,6 +54,12 @@ typedef int32_t (*FxRtRecordViews12Fn)(FxRtStream12*, const FxRtInput12*, uint32
 FX12_API int32_t fxRecordViewsD3D12(FxRtStream12*, const FxRtInput12*, uint32_t inputFormat,
     uint32_t outputFormat, const FxRtPhases*, FxRtResult*);
 
+// Check FXRT_CAP_CACHED_FLOW. See the split FLOW contract in frayxel_rt.h.
+typedef int32_t (*FxRtRecordFlow12Fn)(FxRtStream12*, const FxRtInput12*, FxRtResult*);
+FX12_API int32_t fxRecordFlowD3D12(FxRtStream12*, const FxRtInput12*, FxRtResult*);
+typedef int32_t (*FxRtRecordCompose12Fn)(FxRtStream12*, const FxRtInput12*, const FxRtPhases*, FxRtResult*);
+FX12_API int32_t fxRecordComposeD3D12(FxRtStream12*, const FxRtInput12*, const FxRtPhases*, FxRtResult*);
+
 // Optional Nexus extension. Default true. Serialize with record/submitted;
 // a staged, not yet submitted batch returns NOT_READY. History stays valid.
 typedef int32_t (*FxRtSetNexusHudProtection12Fn)(FxRtStream12*, uint32_t enabled);

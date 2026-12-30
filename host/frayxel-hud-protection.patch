@@ -88,8 +88,8 @@
      return residual;
  }
  
-@@ -891,8 +912,552 @@
-     return saturate((evidence - 0.045) * 12) * saturate((stable - 1.4) * 0.82);
+@@ -967,8 +988,552 @@
+     return base + clamp(clamp(light,-cap,cap)*strength,lower,upper);
  }
  #endif
  
@@ -641,7 +641,7 @@
      a = warp(p, false);
      b = warp(p, true);
  #ifndef FX_STANDARD_FLOW
-@@ -976,8 +1541,21 @@
+@@ -1052,8 +1617,21 @@
  #if defined(FX_TIMED_PAIR) || defined(FX_PACK_RGB)
          return endpoint;
  #else
@@ -663,7 +663,7 @@
  #endif
      }
  #endif
-@@ -1047,8 +1625,70 @@
+@@ -1131,8 +1709,70 @@
          alpha /= alpha.x + alpha.y + alpha.z;
          rgb = a.rgb * alpha.x + b.rgb * alpha.y + raw * alpha.z;
      }
@@ -746,28 +746,29 @@
          return color == FX_COLOR_SDR || (color == FX_COLOR_SCRGB && f == Half) ||
                 (color == FX_COLOR_HDR10_PQ && f == RGB10);
      }
-@@ -78,8 +79,9 @@
-     std::vector<Image> images;
-     std::vector<Pass> passes;
+@@ -80,8 +81,10 @@
      std::array<float, 121> weights{};
      bool model;
+     U motion = 0; // final bidirectional field, shared with composition-only slots
+     bool composeOnly;
 +    bool additionalHud;
++    U hudSupport = 0;
  
      // Each realtime slot has its own upload buffer. Only patch the dense
      // fusion passes of an idle slot, never the original fixed settings.
      U phaseRate = 0;
-@@ -101,9 +103,9 @@
- 
-     Graph(U width, U height, Format format, U multiplier, const float *params, Variants variants = {})
+@@ -104,9 +107,9 @@
+     Graph(U width, U height, Format format, U multiplier, const float *params, Variants variants = {},
+           bool composeOnly = false)
          : w(width), h(height), n(multiplier), input(format),
            output(outputFormat(format, variants.bgraOutput)),
--          model(params != nullptr) {
-+          model(params != nullptr), additionalHud(variants.additionalHud) {
+-          model(params != nullptr), composeOnly(composeOnly) {
++          model(params != nullptr), composeOnly(composeOnly), additionalHud(variants.additionalHud) {
          if (std::min(w, h) < 32 || std::max(w, h) > 16384 || n < 2 || n > FX_MAX_FLOW_MULTIPLIER || (model && n != 2))
              throw std::invalid_argument("Invalid size, multiplier or model");
          if (!variants.accepts(format) || (model && variants.color))
              throw std::invalid_argument("Mismatched HDR encoding, format or model");
-@@ -116,8 +118,45 @@
+@@ -119,8 +122,45 @@
          images = {{w, h, input}, {w, h, input}};
          for (U i = 1; i < n; ++i)
              images.push_back({w, h, output});
@@ -813,7 +814,7 @@
  
      void build(Variants v) {
          std::vector<U> levels;
-@@ -133,8 +172,10 @@
+@@ -136,8 +176,10 @@
          } else {
              phaseSingle = half ? "phase_half_single" : "phase_single";
              phasePair = half ? "phase_half_pair" : "phase_paired";
@@ -824,7 +825,7 @@
          auto addLevel = [&](Format format) {
              U id = U(images.size());
              images.push_back({x, y, format});
-@@ -184,8 +225,9 @@
+@@ -187,8 +229,9 @@
          if (v.color) {
              passes.back().name = "hdr_cut";
              passes.back().data.weights[123] = float(v.color);
@@ -834,11 +835,11 @@
          bool wide = v.wide;
  #ifdef FX_AUTO_PAN
          wide |= !v.performance && !v.half && levels.size() == 6;
-@@ -215,8 +257,49 @@
-                               1,
+@@ -219,8 +262,50 @@
                                id + 1});
              prior = id + 1;
          }
+         motion = prior;
 +        U hud = 0;
 +#ifdef FX_PAIR_HUD
 +        if (additionalHud) {
@@ -880,11 +881,12 @@
 +        hud = support;
 +        }
 +#endif
++        hudSupport = hud;
+         if (composeOnly) passes.clear();
          auto fusion = [&](U rate, U i, bool pair) {
              Settings settings{w, h, 0, model ? 0u : 1u};
              if (model) std::copy(weights.begin(), weights.end(), settings.weights);
-             bool timed = 2 * i != rate;
-@@ -234,14 +317,14 @@
+@@ -239,14 +324,14 @@
                  if (!timed) name = half ? "hdr_half_flow" : "hdr_flow";
                  else if (pair) name = half ? "hdr_half_pair" : "hdr_paired";
                  else name = half ? "hdr_half_single" : "hdr_single";
@@ -996,34 +998,58 @@
      if(BUILD_TESTING)
 --- a/native/realtime_native.h
 +++ b/native/realtime_native.h
-@@ -160,9 +160,9 @@
-         // submitted work, even during a resolution/format change.
-         for (U j = 0; j < FXRT_SLOT_COUNT; ++j) {
+@@ -110,9 +110,9 @@
              auto &slot = gpu.fx.slots[j];
-             if (slot && !s->frames[j].snapshot &&
+             // Preserve the producer binding until a resize actually commits.
+             // A failed or cancelled resize can then reuse it at the old budget.
+             if (slot && slot != cached && !frames[j].snapshot &&
 -                (slot->graph.w != desc.w || slot->graph.h != desc.h || slot->graph.input != desc.format))
 +                (slot->graph.w != desc.w || slot->graph.h != desc.h || slot->graph.input != desc.format || slot->graph.additionalHud != gpu.fx.variants.additionalHud))
                  slot.reset();
          }
-         uint64_t available = s->budget ? s->budget - s->bytes() : UINT64_MAX;
-         if (resize) snapshot = gpu.allocate(desc, available);
+     }
+     void release(U i) {
 --- a/native/realtime_d3d12.inl
 +++ b/native/realtime_d3d12.inl
-@@ -163,9 +163,9 @@
+@@ -95,16 +95,21 @@
+         if (motion) {
+             auto *d = fx.device.Get();
+             auto im = p.desc;
+             if (!consumer || consumer->graph.w != im.w || consumer->graph.h != im.h ||
+-                consumer->graph.input != im.format)
++                consumer->graph.input != im.format || consumer->graph.additionalHud != motion->graph.additionalHud) {
++                auto variants = fx.variants;
++                variants.additionalHud = motion->graph.additionalHud;
+                 consumer = std::make_unique<Slot12>(d, im.w, im.h, im.format, fx.n, nullptr,
+-                                                    fx.pipelines, fx.variants, true);
++                                                    fx.pipelines, variants, true);
++            }
+             auto &images = consumer->images;
+             images[0] = p.texture;
+             images[1] = in.current;
+             std::copy_n(in.outputs, FX_MAX_OUTPUTS, images.begin() + 2);
+             images[consumer->graph.motion] = motion->images[motion->graph.motion];
++            if (consumer->graph.hudSupport)
++                images[consumer->graph.hudSupport] = motion->images[motion->graph.hudSupport];
+             consumer->work.bind(d, consumer->graph, images);
+         } else if (fxBindD3D12(&fx, in.slot, p.texture.Get(), in.current, in.outputs, FX_MAX_OUTPUTS, nullptr, 0))
+             throw std::runtime_error(fxErrorD3D12());
+         auto &slot = motion ? *consumer : *fx.slots[in.slot];
+@@ -184,9 +189,9 @@
          sm.HighestShaderModel < D3D_SHADER_MODEL_6_0)
          return rt::fail(FXRT_UNSUPPORTED, "Requires Direct/Compute and shader model 6.0");
      UINT64 hz = 0;
      out->flags = FXRT_CAP_FLOW | FXRT_CAP_SELECT | FXRT_CAP_SCRGB | FXRT_CAP_HDR10_PQ | FXRT_CAP_PHASES |
--                 FXRT_CAP_TYPED_VIEWS;
-+                 FXRT_CAP_TYPED_VIEWS | FXRT_CAP_NEXUS_HUD_PROTECTION;
+-                 FXRT_CAP_CACHED_FLOW | FXRT_CAP_TYPED_VIEWS;
++                 FXRT_CAP_CACHED_FLOW | FXRT_CAP_TYPED_VIEWS | FXRT_CAP_NEXUS_HUD_PROTECTION;
      if (SUCCEEDED(q->GetTimestampFrequency(&hz)) && hz) out->flags |= FXRT_CAP_TIMING;
      D3D12_FEATURE_DATA_FORMAT_SUPPORT luma{dxgiFormats[ByteLuma]};
      if (SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &luma, sizeof(luma))) &&
          (luma.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) &&
-@@ -215,8 +215,17 @@
-     return rt::exception();
+@@ -245,8 +250,17 @@
+                              const FxRtPhases *phases, FxRtResult *out) {
+     return rt::Api<FxRtStream12>::recordCompose(s, in, phases, out);
  }
- } // namespace
  
 +int32_t fxSetNexusHudProtectionD3D12(FxRtStream12 *s, U enabled) {
 +    if (!s || enabled > 1) return rt::fail(FXRT_INVALID, "Expected stream and boolean HUD protection");
@@ -1045,8 +1071,8 @@
         FXRT_CAP_PREPARE = 256u, FXRT_CAP_SCENE_CUT = 512u, FXRT_CAP_SKIP_TIMING = 1024u,
         FXRT_CAP_TYPED_VIEWS = 2048u,
         // Optional SDR output in the input's own BGRA8 format (FXRT_BGRA_OUTPUT).
--       FXRT_CAP_BGRA_OUTPUT = 4096u };
-+       FXRT_CAP_BGRA_OUTPUT = 4096u,
+-       FXRT_CAP_BGRA_OUTPUT = 4096u, FXRT_CAP_CACHED_FLOW = 8192u };
++       FXRT_CAP_BGRA_OUTPUT = 4096u, FXRT_CAP_CACHED_FLOW = 8192u,
 +       // Nexus D3D12 extension; do not consume the next upstream capability bit.
 +       FXRT_CAP_NEXUS_HUD_PROTECTION = 1u << 30 };
  // WIDE_MOTION explicitly requests the long-range search even in performance
@@ -1055,10 +1081,10 @@
         // Select at most one. Recreate the stream on encoding changes.
 --- a/native/frayxel_rt_d3d12.h
 +++ b/native/frayxel_rt_d3d12.h
-@@ -53,8 +53,13 @@
-     uint32_t outputFormat, const FxRtPhases*, FxRtResult*);
- FX12_API int32_t fxRecordViewsD3D12(FxRtStream12*, const FxRtInput12*, uint32_t inputFormat,
-     uint32_t outputFormat, const FxRtPhases*, FxRtResult*);
+@@ -59,8 +59,13 @@
+ FX12_API int32_t fxRecordFlowD3D12(FxRtStream12*, const FxRtInput12*, FxRtResult*);
+ typedef int32_t (*FxRtRecordCompose12Fn)(FxRtStream12*, const FxRtInput12*, const FxRtPhases*, FxRtResult*);
+ FX12_API int32_t fxRecordComposeD3D12(FxRtStream12*, const FxRtInput12*, const FxRtPhases*, FxRtResult*);
  
 +// Optional Nexus extension. Default true. Serialize with record/submitted;
 +// a staged, not yet submitted batch returns NOT_READY. History stays valid.
@@ -1069,3 +1095,44 @@
  #ifdef __cplusplus
  }
  #endif
+--- a/native/d3d12.cpp
++++ b/native/d3d12.cpp
+@@ -141,11 +141,15 @@
+         bool flow = true;
+         if (timer) cmd->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+         cmd->SetComputeRootSignature(root);
+         cmd->SetDescriptorHeaps(1, heap.GetAddressOf());
+-        if (p.composeOnly)
++        if (p.composeOnly) {
+             transition(cmd, images[p.motion].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++            if (p.hudSupport)
++                transition(cmd, images[p.hudSupport].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++        }
+         auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
+         for (size_t i = 0; i < p.passes.size(); ++i) {
+             const auto &pass = p.passes[i];
+             if (!pass.selected(rate, mask)) {
+@@ -170,9 +174,9 @@
+         if (timer) cmd->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+         // Restore every scratch image for the next recording, including
+         // repeated submissions of the same command list.
+         for (U i = p.n + 1; i < images.size(); ++i) {
+-            if (p.composeOnly && i != p.motion) continue;
++            if (p.composeOnly && i != p.motion && i != p.hudSupport) continue;
+             transition(cmd, images[i].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         }
+     }
+@@ -242,9 +246,9 @@
+         throw std::invalid_argument("Unsupported SDR input");
+     Format input = Format(it - dxgiFormats.begin());
+     auto &current = fx->slots[slot];
+     bool resize = !current || current->graph.w != desc.Width || current->graph.h != desc.Height ||
+-                  current->graph.input != input;
++                  current->graph.input != input || current->graph.additionalHud != fx->variants.additionalHud;
+     std::array<Resource, FX_MAX_FLOW_MULTIPLIER + 1> images;
+     images[0] = a;
+     images[1] = b;
+     for (U i = 2; i <= n; ++i) {
