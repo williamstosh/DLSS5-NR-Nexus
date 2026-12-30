@@ -635,7 +635,7 @@ foreach ($item in $Suite) {
             # The frontend is compiled into the lifecycle double. Do not load graphics drivers at startup.
             . (Join-Path $PSScriptRoot 'reshade-package/dx9-headers.ps1')
             $arguments += @("/external:I$(Resolve-BridgeD3D9Headers -Root $SourceRoot)",
-                            "/external:I$HostRoot/src", "/I$ShaderIncludeDirectory")
+                            "/external:I$HostRoot/src", "/I$ShaderIncludeDirectory", "/I$HostRoot/external/json/include")
             $link += @('gdi32.lib','opengl32.lib','d3d11.lib','d3d12.lib','dxgi.lib','version.lib','delayimp.lib',
                 '/DELAYLOAD:opengl32.dll','/DELAYLOAD:d3d11.dll','/DELAYLOAD:d3d12.dll','/DELAYLOAD:dxgi.dll')
         }
