@@ -2,10 +2,10 @@
 
 **1. RHI (recommended) — latest beta channel**
 
-- [Download RHI](https://github.com/RankFTW/RHI/releases/latest). Open **Settings → General → Updates → Get beta updates → On**, then confirm the beta update when offered. See [RHI beta releases](https://github.com/RankFTW/rhi-beta/releases). Stable is also suitable for supported native 64-bit DirectX 11/12 and Vulkan games.
+- [Download RHI](https://github.com/RankFTW/RHI/releases/latest). Open **Settings → General → Updates → Get beta updates → On**, then confirm the beta update when offered. See [RHI beta releases](https://github.com/RankFTW/rhi-beta/releases). Stable 2.9.7.7 or newer also supports automatic Bridge installation.
 - Close the game and select it in RHI. Under **Neural Rendering → Method**, choose **NR Nexus**, keep **NR Nexus Version** on **Latest**, and click **Install Neural Rendering**. RHI installs full Add-on ReShade automatically if needed. Existing RHI installations update in the same place.
 <!-- if bridge -->
-- For supported older APIs and 32-bit games, use [RHI 2.9.7.7 Beta 3](https://github.com/RankFTW/rhi-beta/releases/tag/RHI-2.9.7.7-beta.3) or newer. In the same workflow RHI matches Bridge and prompts for any required converter; compatible existing components may be reused. Stable 2.9.7.6 does not include automatic Bridge installation.
+- For supported older APIs and 32-bit games, use [RHI 2.9.7.7](https://github.com/RankFTW/RHI/releases/tag/RHI-2.9.7.7) or newer. In the same workflow RHI matches Bridge and prompts for any required converter; compatible existing components may be reused. Stable 2.9.7.7 includes automatic Bridge installation.
 <!-- end bridge -->
 - You do not need to download any ZIP or EXE from this release manually.
 
@@ -28,10 +28,10 @@ Highlights JSON is update metadata; players do not need to download it.
 
 **1. RHI（推荐）—— 最新测试版渠道**
 
-- [下载 RHI](https://github.com/RankFTW/RHI/releases/latest)。打开**设置 → 常规 → 更新 → 接收测试版更新 → 开启**，收到测试版更新提示后确认安装。参见 [RHI 测试版发布页](https://github.com/RankFTW/rhi-beta/releases)。稳定版也适用于受支持的原生 64 位 DirectX 11/12 和 Vulkan 游戏。
+- [下载 RHI](https://github.com/RankFTW/RHI/releases/latest)。打开**设置 → 常规 → 更新 → 接收测试版更新 → 开启**，收到测试版更新提示后确认安装。参见 [RHI 测试版发布页](https://github.com/RankFTW/rhi-beta/releases)。稳定版 2.9.7.7 或更新版本同样支持自动 Bridge 安装。
 - 关闭游戏并在 RHI 中选择该游戏。在**神经渲染 → 方案**中选择 **NR Nexus**，将 **NR Nexus 版本**保持为 **Latest**，点击**安装神经渲染**。缺少完整 Add-on 版 ReShade 时由 RHI 自动安装。已通过 RHI 安装的玩家在同一位置更新即可。
 <!-- if bridge -->
-- 受支持的旧图形 API 和 32 位游戏请使用 [RHI 2.9.7.7 Beta 3](https://github.com/RankFTW/rhi-beta/releases/tag/RHI-2.9.7.7-beta.3) 或更新版本。在同一安装流程中 RHI 自动匹配 Bridge，按需提示安装兼容层，可复用已有兼容组件。稳定版 2.9.7.6 尚未包含自动 Bridge 安装。
+- 受支持的旧图形 API 和 32 位游戏请使用 [RHI 2.9.7.7](https://github.com/RankFTW/RHI/releases/tag/RHI-2.9.7.7) 或更新版本。在同一安装流程中 RHI 自动匹配 Bridge，按需提示安装兼容层，可复用已有兼容组件。稳定版 2.9.7.7 已支持自动 Bridge 安装。
 <!-- end bridge -->
 - 无需手动下载本页的 ZIP 或 EXE。
 

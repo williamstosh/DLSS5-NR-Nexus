@@ -89,7 +89,7 @@ Six settings pages, eight themes and 15 languages; embedded ReShade or Ctrl+F12 
 
 | Method | Steps |
 | --- | --- |
-| **RHI (recommended)** | [Download RHI](https://github.com/RankFTW/RHI/releases/latest); enable **Settings → General → Updates → Get beta updates → On** for the [latest beta](https://github.com/RankFTW/rhi-beta/releases). Select your game, **Neural Rendering → Method → NR Nexus**, keep **NR Nexus Version** on **Latest**, then **Install Neural Rendering**. RHI installs ReShade if needed and Beta 3 or newer matches supported Bridge routes. Stable remains suitable for supported native x64 DX11/DX12/Vulkan games. |
+| **RHI (recommended)** | [Download RHI](https://github.com/RankFTW/RHI/releases/latest); enable **Settings → General → Updates → Get beta updates → On** for the [latest beta](https://github.com/RankFTW/rhi-beta/releases). Select your game, **Neural Rendering → Method → NR Nexus**, keep **NR Nexus Version** on **Latest**, then **Install Neural Rendering**. RHI installs ReShade if needed and [RHI 2.9.7.7](https://github.com/RankFTW/RHI/releases/tag/RHI-2.9.7.7) or newer matches supported Bridge routes, including stable releases. |
 | **NR Nexus Manager (NNM)** | [Download the portable Windows x64 EXE](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). NNM discovers your local games, recommends the correct installation route, prepares the required official components, and manages per-game settings before launch. Initial downloads use matching release assets verified against GitHub’s published SHA-256 digest; cached runtimes are reused. No separate PowerShell installation is required. |
 
 Advanced users: [manual installation and Bridge guide](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-install).
@@ -110,7 +110,7 @@ Open ReShade with **Home** (usually), then **Add-ons → NR Nexus**. Start with 
 
 [![Cross-API and 32-bit rendering routes](https://raw.githubusercontent.com/wiki/williamstosh/DLSS5-NR-Nexus/images/releases/v2.3.0/bridge-architecture-en.png)](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#en-legacy-bridge)
 
-Use [RHI Beta 3 or newer](https://github.com/RankFTW/rhi-beta/releases) for supported Bridge routes, or NNM. Advanced users can use the [manual Bridge setup](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-bridge-preview). The manual installer accepts the game EXE, recommends a supported converter if needed, and installs it with the matching Bridge in one operation. For [Source games with DX9 and Vulkan](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-source-renderers), match the install to the renderer you launch. The compatibility table records the tested routes and limits; not every game and early API version has been individually validated.
+Use [RHI 2.9.7.7 or newer](https://github.com/RankFTW/RHI/releases/tag/RHI-2.9.7.7) for supported Bridge routes, or NNM. Advanced users can use the [manual Bridge setup](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-bridge-preview). The manual installer accepts the game EXE, recommends a supported converter if needed, and installs it with the matching Bridge in one operation. For [Source games with DX9 and Vulkan](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-source-renderers), match the install to the renderer you launch. The compatibility table records the tested routes and limits; not every game and early API version has been individually validated.
 
 - [GPU & feature compatibility](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#english)
 - [Game compatibility & community results](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#english)
@@ -225,7 +225,7 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 
 | 方式 | 操作 |
 | --- | --- |
-| **RHI（推荐）** | [下载 RHI](https://github.com/RankFTW/RHI/releases/latest)，开启**设置 → 常规 → 更新 → 接收测试版更新 → 开启**以使用[最新测试版](https://github.com/RankFTW/rhi-beta/releases)。选中游戏，**神经渲染 → 方案 → NR Nexus**，**NR Nexus 版本**保持 **Latest**，点击**安装神经渲染**。RHI 按需自动安装 ReShade，Beta 3 或更新版本可匹配适用 Bridge 路线。稳定版仍适用于受支持的原生 x64 DX11／DX12／Vulkan 游戏。 |
+| **RHI（推荐）** | [下载 RHI](https://github.com/RankFTW/RHI/releases/latest)，开启**设置 → 常规 → 更新 → 接收测试版更新 → 开启**以使用[最新测试版](https://github.com/RankFTW/rhi-beta/releases)。选中游戏，**神经渲染 → 方案 → NR Nexus**，**NR Nexus 版本**保持 **Latest**，点击**安装神经渲染**。RHI 按需自动安装 ReShade，[RHI 2.9.7.7](https://github.com/RankFTW/RHI/releases/tag/RHI-2.9.7.7) 或更新版本可匹配适用 Bridge 路线，稳定版也支持。 |
 | **NR Nexus Manager（NNM）** | [下载独立便携 Windows x64 EXE](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。NNM 识别本机游戏，推荐正确安装路线，准备所需官方组件，并可在启动前管理每款游戏的设置和预设。首次按需下载对应版本资产并按 GitHub 公布的 SHA-256 自动校验，后续复用已核验缓存，无需另外安装 PowerShell。 |
 
 高级用户：[手动安装及 Bridge 指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-install)。
@@ -246,7 +246,7 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 
 [![跨 API 与 32 位渲染接入路线](https://raw.githubusercontent.com/wiki/williamstosh/DLSS5-NR-Nexus/images/releases/v2.3.0/bridge-architecture-zh.png)](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#zh-legacy-bridge)
 
-受支持的 Bridge 路线可使用 [RHI Beta 3 或更新版本](https://github.com/RankFTW/rhi-beta/releases)，也可使用 NNM。高级用户可参照[手动 Bridge 指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-bridge-preview)。手动安装器仅需提供游戏 EXE，按需推荐兼容层，并与配套 Bridge 一次安装。[提供 DX9 和 Vulkan 的 Source 游戏](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-source-renderers)按实际启动的渲染接口安装；兼容性表列出已验证路线与限制，未逐一验证所有游戏和早期 API 小版本。
+受支持的 Bridge 路线可使用 [RHI 2.9.7.7 或更新版本](https://github.com/RankFTW/RHI/releases/tag/RHI-2.9.7.7)，也可使用 NNM。高级用户可参照[手动 Bridge 指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-bridge-preview)。手动安装器仅需提供游戏 EXE，按需推荐兼容层，并与配套 Bridge 一次安装。[提供 DX9 和 Vulkan 的 Source 游戏](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-source-renderers)按实际启动的渲染接口安装；兼容性表列出已验证路线与限制，未逐一验证所有游戏和早期 API 小版本。
 
 - [显卡与功能兼容表](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#简体中文)
 - [游戏兼容表及社区验证结果](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#简体中文)

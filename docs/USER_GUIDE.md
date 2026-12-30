@@ -122,7 +122,7 @@ Support is experimental and varies by game. Open the [runtime monitor](#en-captu
 
 DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain single-sample depth before the game clears it. v3.0.0 does the same automatically on compatible DX9Ex paths.
 
-**RHI installation.** [RHI 2.9.7.7 Beta 3](https://github.com/RankFTW/rhi-beta/releases/tag/RHI-2.9.7.7-beta.3) and newer match supported Bridge and converter routes in the same **Neural Rendering → Method** workflow, prompting for any needed converter and reusing compatible existing components. Stable 2.9.7.6 does not yet include this integration; use the current beta, NNM or the manual steps below. Verify the actual game EXE; no separate API Upgrades step is required for the matched route. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
+**RHI installation.** [RHI 2.9.7.7](https://github.com/RankFTW/RHI/releases/tag/RHI-2.9.7.7) and newer match supported Bridge and converter routes in the same **Neural Rendering → Method** workflow, prompting for any needed converter and reusing compatible existing components. Stable 2.9.7.7 includes this integration; NNM and the manual steps below remain alternatives. Verify the actual game EXE; no separate API Upgrades step is required for the matched route. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
 
 **Manual installation.** Close the game and Carrier, back up existing files and extract the same build's **Full** and **Bridge-Nexus** ZIPs together outside the game folder. Core alone lacks the runtimes. Open PowerShell 7.1+ there and enter the full path to the actual game EXE.
 
@@ -250,15 +250,22 @@ The v2.3.0 modern layout has **Quality**, **Multi-Pass**, **Frame generation**, 
 
 **v3.0.0.** Open **Overview → Pipeline profiles**, or switch using the current profile in the upper-right corner of any modern page. Start with **Balanced**, or choose Lite to reduce NR work. A compatible empty installation starts with Balanced. Upgrading keeps existing settings, including effects you turned off.
 
-| Profile | NR passes and working scale | DLSS SR suggestion | If you select VFG |
-| --- | --- | --- | --- |
-| **Lite** | Model B at 75% before SR. If that pass succeeds and its result reaches this window, NR skips Present for that frame. Otherwise it can run at 50% at Present where supported. | Balanced | Medium |
-| **Balanced** | B at Present at 67% | Quality | Medium |
-| **Max** | A then B at Present, both at 100%. Cinematic then Default, with character masking at 0.80 and 0.50. | Quality | High |
+| Profile | NR model / working scale | NR look | DLSS SR suggestion | FG first choice |
+|---|---|---|---|---|
+| **Lite** | B, one pass, Before SR 75% | Default | Balanced | XeSS-FG |
+| **Balanced** | B, one pass, Present 67% | Default | Quality | XeSS-FG |
+| **Max** | A + B, two Present passes, 100% each | Cinematic + Default | Quality | XeSS-FG |
+| **Custom 1–3** | Per-pass settings | Custom | Custom | Custom |
 
-All three request NR on game frames, automatic HUD preservation, [Scene Feed](#en-scene-feed), [DLSS Super Resolution](#en-unified-sr) and [frame generation](#en-frame-generation). Extra temporal stabilization and adaptive NR sizing start off. FG uses Auto input, with XeSS-FG as the starting algorithm. It keeps a working game FG path. On supported routes Nexus prefers Streamline and automatic multiplication, then 3× or 2× as available. Check the active path in the [runtime monitor](#en-capture) (**F10** by default).
+| Shared behavior | Policy |
+|---|---|
+| Lite | If Before SR does not deliver an effective result, use Present at 50% where supported; avoid duplicate NR in the same frame. |
+| DLSS SR | Explicit manual value or valid game render scale takes priority; the suggested mode is not forced. Recommended models: K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance. |
+| FG | Keep valid native FG; independent FG prefers XeSS-FG, Dynamic where supported, otherwise 3× or 2× as available. |
+| Scene data | Valid native inputs → Scene Feed → optical flow and other fallback estimates; motion and depth are selected independently. |
+| Official profiles | Request NR, SR, FG, Scene Feed and automatic HUD preservation. |
 
-The percentages set the NR working size only. For SR, a manual quality mode or ratio takes priority where supported. Otherwise Nexus keeps the game’s valid render scale. If a native DLSS size query omits the mode and the SDK supports the suggested size, an active official profile (template 5 or later) can request the mode shown above.
+If VFG is selected manually, Lite/Balanced/Max suggest Medium/Medium/High. Max character masking uses 0.80/0.50 in the two passes. The percentages refer to NR working size only. Extra temporal stabilization and adaptive NR sizing start off. Supported routes prefer Streamline; check the actual path in the [runtime monitor](#en-capture) (**F10**).
 
 Choose **Custom 1–3** to [save a setup](#en-presets). Each NR pass can use Before SR, After SR or Present where supported. To restore Lite's automatic placement after changing the stage, pass count or working size, restore the official Lite defaults. Display and HDR preferences, RTX VSR, FPS targets, frame caps, language and shortcuts are independent.
 
@@ -1391,7 +1398,7 @@ v2.3.0 可在**画质 → 源端兼容选项（实验性）→ 游戏深度**选
 
 DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设备上下文，功能级别 10.1 及以上还支持质量级别为 0 的 2×、4×、8× MSAA。DX11 可在游戏清除单采样深度图前保留匹配数据。开发版还支持在兼容的 DX9Ex 路径上自动保留。
 
-**RHI 安装。** [RHI 2.9.7.7 Beta 3](https://github.com/RankFTW/rhi-beta/releases/tag/RHI-2.9.7.7-beta.3) 及更新版本已在同一游戏的**神经渲染 → 方案**安装流程自动匹配受支持的 Bridge 路线，按需提示安装兼容层，可复用已有兼容组件。稳定版 2.9.7.6 尚未包含该集成，可使用当前测试版、NNM 或下方手动步骤。核对实际游戏 EXE，匹配路线无需另外打开 API Upgrades。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
+**RHI 安装。** [RHI 2.9.7.7](https://github.com/RankFTW/RHI/releases/tag/RHI-2.9.7.7) 及更新版本已在同一游戏的**神经渲染 → 方案**安装流程自动匹配受支持的 Bridge 路线，按需提示安装兼容层，可复用已有兼容组件。稳定版 2.9.7.7 已包含该集成；也可使用 NNM 或下方手动步骤。核对实际游戏 EXE，匹配路线无需另外打开 API Upgrades。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
 
 **手动安装。** 退出游戏和 Carrier，备份现有文件。将同一构建的 **Full** 和 **Bridge-Nexus** 两个 ZIP 解压到游戏目录外的同一文件夹。仅有 Core 包会缺少运行库。在该文件夹打开 PowerShell 7.1 或更高版本，按提示输入实际游戏 EXE 的完整路径。
 
@@ -1519,15 +1526,22 @@ v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签
 
 **v3.0.0。** 打开**概览 → 全链路方案**，也可点击任一现代页面右上角的当前方案直接切换。建议先试**均衡**，想降低 NR 开销时选**轻量**。兼容的新安装在没有现有设置时采用均衡。升级保留已有设置，也保留玩家关闭的功能。
 
-| 方案 | NR 层次与工作比例 | DLSS 超分建议 | 手选 VFG 时的模型 |
-| --- | --- | --- | --- |
-| **轻量** | 超分前使用 B，工作比例 75%。该层成功且结果已提交到当前窗口时，本帧不再重复处理。否则可在支持的呈现阶段以 50% 运行。 | 均衡 | 中 |
-| **均衡** | 呈现阶段使用 B，工作比例 67% | 画质 | 中 |
-| **极致** | 呈现阶段依次执行 A 和 B，各 100%。第一层电影感，第二层默认，开启角色遮罩，角色结构分别为 0.80 和 0.50。 | 画质 | 高 |
+| 方案 | NR 模型／工作比例 | NR 风格 | DLSS 超分建议 | FG 首选 |
+|---|---|---|---|---|
+| **轻量** | B 单层，超分前 75% | 默认 | 均衡 | XeSS-FG |
+| **均衡** | B 单层，呈现 67% | 默认 | 画质 | XeSS-FG |
+| **极致** | A+B 双层，呈现各 100% | 电影感＋默认 | 画质 | XeSS-FG |
+| **自定义 1–3** | 逐层自定义 | 自定义 | 自定义 | 自定义 |
 
-三档都请求在游戏帧上运行 NR，自动保留 HUD，开启[场景感知](#zh-scene-feed)、[DLSS 超分](#zh-unified-sr)和[补帧](#zh-frame-generation)。额外的结果时域稳定和 NR 自适应分辨率默认关闭。补帧入口为自动，首选 XeSS-FG，保留已工作的游戏补帧。支持时优先使用 Streamline 和自动倍率，其次按可用能力选 3× 或 2×。打开[运行监视器](#zh-capture)核对实际路径，默认按 **F10**。
+| 共通规则 | 策略 |
+|---|---|
+| 轻量方案 | 超分前未实际交付有效结果时，在支持的路径回退至呈现 50%，避免同帧重复 NR。 |
+| DLSS 超分 | 手动值或游戏有效渲染比例优先，表中档位仅为建议。推荐模型：DLAA／画质／均衡 K，性能 M，超高性能 L。 |
+| 补帧 | 优先保留有效原生补帧；独立补帧首选 XeSS-FG，支持时使用动态倍率，否则按能力使用 3× 或 2×。 |
+| 场景数据 | 有效原生数据 → Scene Feed → 光流等估算兜底，运动与深度独立选择。 |
+| 官方方案 | 请求 NR、SR、FG、Scene Feed 及自动 HUD 保护。 |
 
-百分比只影响 NR 工作尺寸。超分尺寸可控时，手动选择的画质档或比例优先。未手动指定时，保留游戏有效的渲染比例。只有原生 DLSS 查询尺寸时未指定档位，且 SDK 支持建议尺寸，当前启用的官方方案（模板 5 或更新版本）才会自动请求表中的档位。
+手选 VFG 时，轻量／均衡／极致分别建议中／中／高模型。极致两层角色保护参数为 0.80／0.50。百分比仅指 NR 工作尺寸。额外时域稳定和 NR 自适应分辨率默认关闭；支持时优先 Streamline，按 **F10** 在[运行监视器](#zh-capture)核对实际路径。
 
 可以用**自定义 1–3**[保存自己的搭配](#zh-presets)。每层 NR 可独立选择支持的超分前、超分后或呈现。手动指定轻量方案的位置、层数或工作尺寸后，可恢复该槽官方默认值，重新启用自动安排。显示、HDR、RTX VSR、目标帧率、限帧、语言和快捷键独立保留。
 
