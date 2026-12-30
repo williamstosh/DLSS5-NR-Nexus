@@ -3321,6 +3321,17 @@ int main(int argc, char** argv) {
                         && std::ranges::equal(inputs.camera.projection, projection)
                         && inputs.guides_fence == scene_delivery.fence.Get() && inputs.guides_value == scene_delivery.value,
                     "XeFG accepts de-jittered motion without a raw phase and only adopts a verified projection");
+              if (fill && known) {
+                const auto original_depth_source = scene_delivery.native_depth_source;
+                scene_delivery.native_depth_source = 0;
+                inputs.camera = {};
+                native::ResolveStandaloneXeFGInputs(&guided_frame, nullptr, &inputs, nullptr);
+                Check(inputs.camera.available
+                          && std::ranges::equal(inputs.camera.projection,
+                              backend::standalone_xefg_camera::VirtualCamera::Projection(fields.width, fields.height)),
+                    "sparse completion cannot adopt an unrelated depth camera");
+                scene_delivery.native_depth_source = original_depth_source;
+              }
               if (missing_phase) {
                 ++fields.frame.sequence;
                 const auto read = [&] {

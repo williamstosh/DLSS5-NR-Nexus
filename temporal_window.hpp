@@ -5720,7 +5720,14 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       if (!pair.continuous || !pair.previous.source.sequence) return;
       // The fenced DX11 delivery owns the normalized guides. The observer
       // may have retired its originals before the presenter asks for them.
-      if (scene && (!scene->motion || delivery.discovered_motion != scene->discovered_motion)) scene = nullptr;
+      // Sparse completion changes the final motion origin to reconstructed,
+      // not the provenance of the decoded field or its matching depth camera.
+      const bool completed_sparse_scene = scene && scene->coverage && scene->discovered_motion
+          && delivery.reconstructed_motion && delivery.discovered_depth && scene->depth
+          && delivery.native_depth_source == StandaloneDepthIdentity(reinterpret_cast<uint64_t>(scene->depth.Get()));
+      if (scene && (!scene->motion || (delivery.discovered_motion != scene->discovered_motion && !completed_sparse_scene))) {
+        scene = nullptr;
+      }
     }
     // The producer has normalized and fenced D. The original camera DSV
     // can be forward-Z and the DX11 graph can already have retired its view.
