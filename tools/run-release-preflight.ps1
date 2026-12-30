@@ -309,6 +309,7 @@ try {
         if ($differentUi) { [void]$partialAllSuites.Remove('ui') }
         $verified = @{}
         $checkoutEquivalent = @{}
+        $cleanedFixtureOutputs = @{}
         $pairReaderPath = Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'
         $pairReaderHashes = if ($ReuseAllOutputDirectory) { @(Get-ReleasePairReaderHashes $repo $allState.sourceCommit) } else { @() }
         $partialManifestPaths = @{}
@@ -337,6 +338,14 @@ try {
             $inputs = if ($data -is [Collections.IDictionary]) { $data['inputs'] } else { $data }
             foreach ($inputRecord in $inputs) {
                 if (-not $inputRecord.path -or -not $inputRecord.sha256) { throw "Unsupported input record: $($file.Name)" }
+                if (!(Test-Path -LiteralPath $inputRecord.path -PathType Leaf)) {
+                    $manifestOrigin = $partialManifestPaths[$file.FullName]
+                    $inputCommit = if ($manifestOrigin) { $manifestOrigin.commit } else { $allState.sourceCommit }
+                    $cleaned = Get-ReleaseAllCleanedFixtureOutput $file.FullName $inputRecord $inputCommit
+                    if (!$cleaned) { throw "Suite all input missing: $($inputRecord.path)" }
+                    $cleanedFixtureOutputs[$inputRecord.path] = $cleaned
+                    continue
+                }
                 if (-not $verified.ContainsKey($inputRecord.path)) {
                     $verified[$inputRecord.path] = (Get-FileHash -LiteralPath $inputRecord.path).Hash
                 }
@@ -382,7 +391,7 @@ try {
                 }
             }
         }
-        $summary['allEvidence'] = @{directory=$all;sourceCommit=$allState.sourceCommit;reused=[bool]$ReuseAllOutputDirectory;verifiedInputs=$verified.Count;checkoutLineEndingsOnly=@($checkoutEquivalent.Keys);fgDirectory=$fgDirectory;refreshedFg=[bool]$RefreshFg;uiDirectory=$uiDirectory;refreshedUi=[bool]$RefreshUi;uiRefreshOrigin=$uiOrigin;resumedSuites=$partialAllSuites}
+        $summary['allEvidence'] = @{directory=$all;sourceCommit=$allState.sourceCommit;reused=[bool]$ReuseAllOutputDirectory;verifiedInputs=$verified.Count;cleanedFixtureOutputs=@($cleanedFixtureOutputs.Values);checkoutLineEndingsOnly=@($checkoutEquivalent.Keys);fgDirectory=$fgDirectory;refreshedFg=[bool]$RefreshFg;uiDirectory=$uiDirectory;refreshedUi=[bool]$RefreshUi;uiRefreshOrigin=$uiOrigin;resumedSuites=$partialAllSuites}
         $required = @('report','ui','presets','unicode-input','branding','native','sdr-policy','lastgasp',
             'hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask',
             'fg-xefg','fg-native','lifecycle','bridge-motion','stage-plan','edit-reuse-policy',

@@ -151,13 +151,51 @@ function Get-ReleaseAllSuiteOrigin {
     return $Origin
 }
 
+# These fixtures record their produced EXE in the input manifest so the build
+# identity binds the actual tested binary. Standard retention intentionally
+# removes that executable after a successful run. Validate its original receipt
+# rather than requiring the generated output to remain on disk.
+function Get-ReleaseAllCleanedFixtureOutput {
+    param([string]$ManifestPath, [hashtable]$InputRecord, [string]$Commit)
+    if (!$ManifestPath -or [IO.Path]::GetFileName($ManifestPath) -cne 'inputs.json' -or
+        $Commit -cnotmatch '^[0-9a-f]{40}$' -or
+        [string]$InputRecord.sha256 -cnotmatch '^[0-9a-fA-F]{64}$') { return }
+    $directory = Split-Path -Parent $ManifestPath
+    Assert-TestArtifactPath $directory
+    try {
+        $result = Get-Content -LiteralPath (Join-Path $directory 'result.json') -Raw | ConvertFrom-Json -AsHashtable
+        $state = Get-Content -LiteralPath (Join-Path $directory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+        $identity = $result['buildIdentity']
+        if (!$identity -or $result.suite -cne (Split-Path -Leaf $directory) -or
+            $result.build -cne 'passed' -or $result.run -cne 'passed' -or
+            $identity.source.commit -cne $Commit -or $identity.mode -cne 'Off' -or $identity.softwareOnly -ne $true -or
+            (Get-FileHash -LiteralPath $ManifestPath).Hash -ine $identity.inputsSha256 -or
+            $identity.executableSha256 -ine $InputRecord.sha256 -or
+            $state.schema -cne 'nr-nexus-test-output/1' -or
+            [IO.Path]::GetFileName($state.entry) -cne 'run-tests.ps1' -or
+            $state.status -cne 'Passed' -or $state.sourceCommit -cne $Commit -or
+            $state.mode -cne 'Standard' -or $state.keepRawArtifacts -or @($state.cleanupErrors).Count) { return }
+        $name = [string]$identity.executable
+        if (!$name -or [IO.Path]::GetFileName($name) -cne $name -or [IO.Path]::GetExtension($name) -ine '.exe' -or
+            $state.fixtureExecutable -cne $name -or $InputRecord.path -ine (Join-Path $directory $name) -or
+            (Test-Path -LiteralPath $InputRecord.path)) { return }
+        $cleanup = @($state.cleanup | Where-Object { $_.kind -ceq 'fixture-executable' -and $_.path -ceq $name -and $_.bytes -gt 0 })
+        if ($cleanup.Count -ne 1 -or !(Test-ReleaseAllLog $directory 'test.stdout.log')) { return }
+        return @{path=$InputRecord.path;sha256=$identity.executableSha256;sourceCommit=$Commit;bytes=$cleanup[0].bytes;
+            manifestSha256=$identity.inputsSha256;disposition='recorded-generated-fixture-cleanup'}
+    } catch { return }
+}
+
 function Test-ReleaseAllManifestInputs {
-    param([object[]]$Inputs, [hashtable]$Verified, [hashtable]$Origin)
+    param([object[]]$Inputs, [hashtable]$Verified, [hashtable]$Origin, [string]$ManifestPath)
     if (!$Inputs.Count) { return $false }
     foreach ($entry in $Inputs) {
         $path = [string]$entry.path
-        if (![IO.Path]::IsPathFullyQualified($path) -or [string]$entry.sha256 -cnotmatch '^[0-9a-fA-F]{64}$' -or
-            !(Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+        if (![IO.Path]::IsPathFullyQualified($path) -or [string]$entry.sha256 -cnotmatch '^[0-9a-fA-F]{64}$') { return $false }
+        if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+            if ($Origin -and (Get-ReleaseAllCleanedFixtureOutput $ManifestPath $entry $Origin.commit)) { continue }
+            return $false
+        }
         if (!$Verified.ContainsKey($path)) { $Verified[$path] = (Get-FileHash -LiteralPath $path).Hash }
         if ($Verified[$path] -ine $entry.sha256 -and !($Origin -and $path -ieq $Origin.runnerPath -and
             $entry.sha256 -in $Origin.runnerHashes) -and !($Origin -and $path -ieq $Origin.supportPath -and
@@ -267,7 +305,7 @@ function Read-ReleaseAllPassedSuite {
         foreach ($manifest in $manifests) {
             $data = Get-Content -LiteralPath $manifest.FullName -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
             $entries = if ($data -is [Collections.IDictionary]) { $data['inputs'] } else { $data }
-            if (!(Test-ReleaseAllManifestInputs @($entries) $Verified $Origin)) { return }
+            if (!(Test-ReleaseAllManifestInputs @($entries) $Verified $Origin $manifest.FullName)) { return }
         }
         if (!(Test-ReleaseAllRunEvidence $directory $Suite $Origin.commit)) { return }
         return $directory
