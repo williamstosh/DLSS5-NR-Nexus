@@ -3756,6 +3756,8 @@
     "DownloadDirectory": { "catalogs": ["ini"], "purpose": "Player-selected release ZIP directory, independent of image presets." },
     "NextAutoCheckUtc": { "catalogs": ["ini"], "purpose": "Persisted startup check cooldown in complete UTC Unix seconds." },
     "NRIndependentVFGSdkDirectory": { "catalogs": ["ini"], "purpose": "Optional override of the bundled NVIDIA Maxine SDK root." },
+    "UiMonitorCustom": { "catalogs": ["ini"], "purpose": "Restore the player-selected custom monitor display mode without changing rendering or measured data." },
+    "UiMonitorLayoutId": { "catalogs": ["ini"], "purpose": "Restore the selected saved monitor layout document by ID, independent of game presets." },
     "UiMonitorMinimal": { "catalogs": ["ini"], "purpose": "Persist the player's minimal runtime monitor display mode; it does not change rendering, generation or delivery." }
   },
   "diagnosticCommands": {
