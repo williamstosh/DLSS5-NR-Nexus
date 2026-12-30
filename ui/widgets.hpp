@@ -292,6 +292,16 @@ inline std::string Ellipsize(const char* text, float width) {
   return shown + "...";
 }
 
+// A native TextLink has no wrapping or width argument. Keep its single
+// navigation item inside a narrow host, including any reserved glyph suffix.
+inline std::string FittedLinkCaption(const char* title, const char* suffix = "") {
+  const float available = ImGui::GetContentRegionAvail().x;
+  std::string full = std::string(title) + suffix;
+  if (ImGui::CalcTextSize(full.c_str()).x <= available) return full;
+  const float tail = ImGui::CalcTextSize(suffix).x;
+  return Ellipsize(title, (std::max)(0.f, available - tail - 1.f)) + suffix;
+}
+
 inline bool ProfileSlotButton(const char* id, const char* label, ImVec2 size, bool selected, bool official = false) {
   StyleScope style;
   if (official) {
@@ -1189,7 +1199,7 @@ inline bool DrawOverviewMonitorLink(const StatusSummaryFields& fields, const std
   const std::string name = Tr("Monitor");
   std::string caption = name + (key.empty() ? "" : " · " + key);
   const bool wrap_key = ImGui::CalcTextSize(caption.c_str()).x > available;
-  if (wrap_key) caption = name;
+  if (wrap_key) caption = FittedLinkCaption(name.c_str());
   std::string rendered = caption;
   float icon_offset = 0.f;
   bool inline_glyph = false;

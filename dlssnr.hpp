@@ -46562,9 +46562,12 @@ inline bool DrawWelcomeCard() {
     }
     ui::SectionGap();
     ImGui::TextWrapped("%s", ui::Tr(ui::text::kWelcomeStart));
-    const std::string guide_link = std::string(ui::Tr("Open User Guide")) + "###welcome_user_guide";
+    const char* guide_title = ui::Tr("Open User Guide");
+    const auto guide_caption = ui::FittedLinkCaption(guide_title);
+    const std::string guide_link = guide_caption + "###welcome_user_guide";
     if (ImGui::TextLink(guide_link.c_str())) OpenOverlayShell(&OpenOverlayShellMain<true>);
     ui::controller::Track("welcome_user_guide");
+    if (guide_caption != guide_title) ui::ItemTooltip("%s", guide_title);
     // The guide deliberately shows both actual bindings, irrespective of the
     // most recent device. Ordinary shortcut labels still follow the device.
     DrawMenuOpenHint();
@@ -47213,7 +47216,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       {
         ui::StyleScope community;
         community.FontSize(ui::SmallFontSize()).Color(ImGuiCol_TextLink, ui::CurrentTheme().text_secondary);
-        const auto link = std::string(ui::Tr("You can make Nexus smarter, too!")) + "    ###overview_community";
+        const char* title = ui::Tr("You can make Nexus smarter, too!");
+        const auto caption = ui::FittedLinkCaption(title, "    ");
+        const auto link = caption + "###overview_community";
         const bool open = ImGui::TextLink(link.c_str());
         // Keep the complete link focusable, with a vector arrow that does
         // not require the host to include a particular Unicode glyph.
@@ -47228,6 +47233,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
                                                  ImDrawFlags_None, 1.25f);
         }
         ui::controller::Track("overview_community");
+        if (caption != std::string(title) + "    ") ui::ItemTooltip("%s", title);
         if (open) {
           compatibility_report::Begin(runtime);
           JumpUiPage(PanelPage::DIAGNOSTICS);

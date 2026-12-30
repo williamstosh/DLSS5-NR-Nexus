@@ -85,6 +85,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           .theme = ui::ThemeId::NEON_VIOLET, .language = language,
           .width = (language == 14 ? 450.f : 1080.f), .font = 20.f});
     }
+    // The responsive matrix exposed the 320px large-font Overview boundary
+    // with a real first-run card, not just an isolated metric widget.
+    scenarios.push_back({.id = "welcome-compact-en", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "welcome", .theme = ui::ThemeId::CYBER_NEON, .language = 1, .width = 320.f, .font = 26.f});
+    scenarios.push_back({.id = "overview-community-compact-en", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
+        .action = "overview-community", .theme = ui::ThemeId::CYBER_NEON, .language = 1, .width = 320.f, .font = 39.f});
     scenarios.push_back({.id = "overview-community-zh", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),
         .action = "overview-community", .theme = ui::ThemeId::NEON_VIOLET, .language = 14, .width = 450.f, .font = 20.f});
     scenarios.push_back({.id = "overview-community-open-en", .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW),

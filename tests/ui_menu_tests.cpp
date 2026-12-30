@@ -2896,8 +2896,9 @@ int main() {
             }
             for (const auto& [id, item] : items) {
               if (item.window == window && item.rect.Max.x > content_right) {
-                std::printf("  item=%s rect_min_x=%.1f rect_max_x=%.1f right=%.1f language=%d\n", item.label.c_str(),
-                            item.rect.Min.x, item.rect.Max.x, window->InnerRect.Max.x, runtime::ui_language_choice.load());
+                std::printf("  item=%s id=%08x rect_min_x=%.1f rect_max_x=%.1f y=%.1f..%.1f right=%.1f language=%d\n",
+                            item.label.c_str(), id, item.rect.Min.x, item.rect.Max.x, item.rect.Min.y, item.rect.Max.y,
+                            window->InnerRect.Max.x, runtime::ui_language_choice.load());
               }
             }
             for (const TextItem& text : rendered_text) {
