@@ -920,10 +920,31 @@ int Run(SpatialCase spatial = SpatialCase::OFF) {
       recover();
       if (!pq) {
         const auto before_unordered = stream.base_frame_clock.outputs;
+        ID3D12Resource* unordered_motion = nullptr;
+        ID3D12Resource* unordered_depth = nullptr;
+        auto previous_observer = std::exchange(model_parameter_observer,
+            [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* block) {
+              unordered_motion = native::GetD3D12Resource(block, "DLSSNR.MVec");
+              unordered_depth = native::GetD3D12Resource(block, "DLSSNR.Depth");
+            });
         const auto unordered = frame(false, true, Change::NONE, nullptr, true);
-        Check(unordered.result != fg::Result::SUBMITTED && unordered.evaluates == 0 && unordered.reuses == 0
-                  && stream.base_frame_clock.outputs == before_unordered && source_matches(unordered.pixels),
-              "unordered XeFG capture does not publish a group and leaves the current source untouched");
+        model_parameter_observer = std::move(previous_observer);
+        Check(!session.context->last_handoff_write.has_guides && unordered.reuses == 0,
+              "unordered XeFG copies are not advertised as a usable SDK guide pair or reused as an old anchor");
+        if (unordered.result == fg::Result::SUBMITTED) {
+          const auto& role = stream.roles[0];
+          const auto sources = static_cast<uint8_t>(static_cast<uint8_t>(addon::scene_feed::Source::NEUTRAL)
+              | (static_cast<uint8_t>(addon::scene_feed::Source::PLANE) << 3u));
+          Check(unordered.evaluates == 1 && unordered.reset == 1 && stream.base_frame_clock.complete
+                    && stream.base_frame_clock.outputs == before_unordered + 1
+                    && role.temporal_guide_sources == sources && unordered_motion != nullptr && unordered_depth != nullptr
+                    && unordered_motion == role.fixed_guides.motion && unordered_depth == role.fixed_guides.depth,
+                "unordered XeFG captures instead deliver one fresh complete group using actual neutral motion and plane depth");
+        } else {
+          Check(unordered.evaluates == 0 && stream.base_frame_clock.outputs == before_unordered,
+                "while fallback guides prepare, unordered captures do not publish a group");
+        }
+        Check(source_matches(unordered.pixels), "neutral fallback preserves the exact current source pixels");
         recover(true);
 
         edit_model_behavior = EvaluatePresentEdit;
