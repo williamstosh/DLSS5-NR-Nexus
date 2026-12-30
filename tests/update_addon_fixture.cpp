@@ -47,6 +47,24 @@ extern "C" __declspec(dllexport) void* FixtureDevProbeCallback(reshade::addon_ev
   return nullptr;
 }
 
+extern "C" __declspec(dllexport) void* FixtureDevCensusCallback(reshade::addon_event event) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  using Event = reshade::addon_event;
+  namespace census = nr::internal::dev_census;
+  switch (event) {
+    case Event::reset_command_list: return reinterpret_cast<void*>(&census::Reset);
+    case Event::execute_secondary_command_list: return reinterpret_cast<void*>(&census::Secondary);
+    case Event::begin_render_pass: return reinterpret_cast<void*>(&census::Begin);
+    case Event::end_render_pass: return reinterpret_cast<void*>(&census::End);
+    case Event::push_descriptors: return reinterpret_cast<void*>(&census::Cbv);
+    case Event::dispatch: return reinterpret_cast<void*>(&census::Dispatch);
+    case Event::destroy_swapchain: return reinterpret_cast<void*>(&census::Destroy);
+    default: break;
+  }
+#endif
+  return nullptr;
+}
+
 extern "C" __declspec(dllexport) void FixtureWatchFrontends(nr::temporal_backend::client::Module::ClearFrontends clear) {
   auto module = std::make_shared<nr::temporal_backend::client::Module>();
   module->clear_frontends11 = clear;
