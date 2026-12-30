@@ -529,6 +529,7 @@ try {
     # A changed-input refresh must use per-suite validation and recompilation
     # rather than requiring the old, complete Core proof to remain equivalent.
     $finalization = if (!$RefreshChangedInputs) { try { Resume-CoreParityFinalization $ResumeFrom $repo $buildContext $registration $partialAll $compileInputs } catch { Write-Host "Using per-case parity evidence: $($_.Exception.Message)" } }
+    if ($FinalizationSuiteDirectory -and !$finalization) { throw 'Completed Core finalization could not verify its original evidence; no tests have been restarted.' }
     if ($finalization) {
         foreach ($name in 'candidateReceiptContracts','presentMonMetrics','presentMonSession','crossApiDisplayInputs',
             'crossApiComponents','sceneDatabase','nativeSlHdrFrontend','fgHdrTransport','hdrHostGuiFrontend','presentFrameTrace') {
