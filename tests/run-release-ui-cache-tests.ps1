@@ -125,3 +125,36 @@ if ((Get-ReleaseAllCleanedFixtureOutput $manifest $entry $commit) -or
     throw 'A present executable with different bytes bypassed normal input validation.'
 }
 'PASS cleaned fixture evidence: exact receipt accepted; incorrect source, identity, manifest, cleanup, test result and present bytes rejected.'
+
+# Dependency-level proof: normalized output location only; actual compile
+# switches, include search order and source identity are not normalized away.
+$oldDir=Join-Path $cleanupRoot 'old'
+$newDir=Join-Path $cleanupRoot 'new'
+if (!(Test-ReleaseAllArguments @('/DTEST=1',"/Fo$oldDir/a.obj","/Fe$oldDir/a.exe") $oldDir @('/DTEST=1',"/Fo$newDir/a.obj","/Fe$newDir/a.exe") $newDir)) {
+    throw 'Equivalent actual compile invocations were rejected.'
+}
+if (Test-ReleaseAllArguments @('/DTEST=1',"/Fo$oldDir/a.obj") $oldDir @('/DTEST=2',"/Fo$newDir/a.obj") $newDir) {
+    throw 'Changed compile definition accepted.'
+}
+$inc=Join-Path $cleanupRoot 'include'
+$other=Join-Path $cleanupRoot 'other'
+[void][IO.Directory]::CreateDirectory($inc)
+[void][IO.Directory]::CreateDirectory($other)
+$translation=Join-Path $other 'test.cpp'
+[IO.File]::WriteAllText($translation, "#include <same.hpp> `n#if __has_include(<maybe.hpp>)`n#endif")
+if (!(Test-ReleaseAllAddedInclude @((Join-Path $inc 'same.hpp')) @($translation) @("/I$inc")) -or
+    !(Test-ReleaseAllAddedInclude @((Join-Path $inc 'maybe.hpp')) @($translation) @("/I$inc")) -or
+    (Test-ReleaseAllAddedInclude @((Join-Path $inc 'unrelated.hpp')) @($translation) @("/I$inc")) -or
+    (Test-ReleaseAllAddedInclude @((Join-Path $cleanupRoot 'foreign/same.hpp')) @($translation) @("/I$inc"))) {
+    throw 'Added/shadow include search did not follow actual source and include roots.'
+}
+'PASS dependency-level argument identity and include shadowing: 6 positive/negative controls.'
+$sysLib='C:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/um/x64/user32.lib'
+$sdkHeader='C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um/windows.h'
+if (!(Test-ReleaseAllHistoricalSystemLibrary $sysLib @('user32.lib') @($sdkHeader)) -or
+    (Test-ReleaseAllHistoricalSystemLibrary $sysLib @($sysLib) @($sdkHeader)) -or
+    (Test-ReleaseAllHistoricalSystemLibrary $sysLib @('user32.lib') @($sdkHeader.Replace('26100','22000'))) -or
+    (Test-ReleaseAllHistoricalSystemLibrary 'D:/vendor/user32.lib' @('user32.lib') @($sdkHeader))) {
+    throw 'Historical named MSVC SDK provenance accepted a different or explicit vendor input.'
+}
+'PASS historical named system-library provenance: 4 scoped controls.'
