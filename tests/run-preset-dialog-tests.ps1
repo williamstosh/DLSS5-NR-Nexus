@@ -5,6 +5,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'test-support.ps1')
+. (Join-Path $PSScriptRoot 'test-inputs.ps1')
 $OutputDirectory = Initialize-TestOutput $OutputDirectory
 Initialize-TestBuild $VcVars64
 $sourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -19,11 +20,22 @@ foreach ($inputPath in $inputs) {
 }
 $hashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'input-hashes.json') -Encoding utf8
 Register-TestCompilerOutput -Directory $OutputDirectory -ObjectPath $object -ExecutablePath $executable
-& cl.exe /nologo /std:c++20 /EHsc /W4 /WX /MT /O2 /utf-8 /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sourceRoot" $testSource "/Fo$object" "/Fe$executable" /link ole32.lib shell32.lib uuid.lib *> $compileLog
+$dependencyLog = Join-Path $OutputDirectory 'dependencies.json'
+$libraries = @('ole32.lib','shell32.lib','uuid.lib')
+$arguments = @('/nologo','/std:c++20','/EHsc','/W4','/WX','/MT','/O2','/utf-8','/DNOMINMAX','/DWIN32_LEAN_AND_MEAN',
+    "/I$sourceRoot",$testSource,"/Fo$object","/Fe$executable",'/sourceDependencies',$dependencyLog,'/link') + $libraries
+$arguments | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'arguments.json') -Encoding utf8
+& cl.exe @arguments *> $compileLog
 if ($LASTEXITCODE -ne 0) {
     Get-Content -LiteralPath $compileLog
     throw 'Preset dialog compilation failed.'
 }
+$actualInputs = @(Get-ReleaseTestInputHashes (@((Join-Path $PSScriptRoot 'test-support.ps1'),(Join-Path $PSScriptRoot 'test-inputs.ps1')) +
+    (Get-ReleaseTestCompilerInputs @($dependencyLog)) + (Get-ReleaseTestLinkInputs $libraries)))
+foreach ($input in $actualInputs) {
+    if (!$hashes.ContainsKey($input.path)) { $hashes[$input.path] = $input.sha256; $inputs += $input.path }
+}
+$hashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'input-hashes.json') -Encoding utf8
 Invoke-TestProcess -Executable $executable -Directory $OutputDirectory -Name 'preset-dialog'
 foreach ($inputPath in $inputs) {
     if ((Get-FileHash -LiteralPath $inputPath -Algorithm SHA256).Hash -ne $hashes[$inputPath]) {

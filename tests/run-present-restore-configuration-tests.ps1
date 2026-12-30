@@ -9,6 +9,7 @@ param(
     [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')][string]$ScopeSaveFunction = 'SavePresentRestoreScope'
 )
 . (Join-Path $PSScriptRoot 'test-support.ps1')
+. (Join-Path $PSScriptRoot 'test-inputs.ps1')
 $SourceRoot = [IO.Path]::GetFullPath($SourceRoot)
 $HostRoot = [IO.Path]::GetFullPath($HostRoot)
 $ShaderIncludeDirectory = [IO.Path]::GetFullPath($ShaderIncludeDirectory)
@@ -123,6 +124,7 @@ try {
         @($includes | ForEach-Object { "/I$_" }) +
         @('/c', $testSource, "/Fo$objectPath", '/sourceDependencies', $dependencyLog)
     Register-TestCompilerOutput -Directory $OutputDirectory -ObjectPath $objectPath -ExecutablePath $executable
+    $compileArguments | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'arguments.json') -Encoding utf8
     & cl.exe @compileArguments *> $compileLog
     $compileExitCode = $LASTEXITCODE
     Add-RunLine "compile_exit_code=$compileExitCode"
@@ -131,6 +133,14 @@ try {
         throw "Production header compilation failed; see $compileLog"
     }
     $linkArguments = @('/NOLOGO', '/OPT:REF', '/OPT:ICF', "/OUT:$executable", $objectPath) + $libraries
+    $linkArguments | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'link-arguments.json') -Encoding utf8
+    # Augment the original guarded production inputs with the actual compiler closure.
+    $actualInputs = @(Get-ReleaseTestInputHashes (@((Join-Path $PSScriptRoot 'test-support.ps1'),(Join-Path $PSScriptRoot 'test-inputs.ps1')) +
+        (Get-ReleaseTestCompilerInputs @($dependencyLog)) + (Get-ReleaseTestLinkInputs $libraries)))
+    foreach ($input in $actualInputs) {
+        if (!$hashes.ContainsKey($input.path)) { $hashes[$input.path] = $input.sha256; $inputs += $input.path }
+    }
+    $hashes | ConvertTo-Json | Set-Content -LiteralPath $hashLog -Encoding utf8
     & link.exe @linkArguments *> $linkLog
     $linkExitCode = $LASTEXITCODE
     Add-RunLine "link_exit_code=$linkExitCode"

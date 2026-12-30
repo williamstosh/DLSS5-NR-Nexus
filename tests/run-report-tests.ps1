@@ -12,6 +12,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'test-support.ps1')
+. (Join-Path $PSScriptRoot 'test-inputs.ps1')
 . (Join-Path $PSScriptRoot '../tools/game-test/resolve-python.ps1')
 $SourceRoot = [IO.Path]::GetFullPath($SourceRoot)
 $HostRoot = [IO.Path]::GetFullPath($HostRoot)
@@ -51,7 +52,9 @@ foreach ($name in $sources) {
         throw "Report test build failed: $name; see $directory/compile.log"
     }
     $dependencies = (Get-Content "$directory/dependencies.json" -Raw | ConvertFrom-Json).Data.Includes
-    @(@((Join-Path $PSScriptRoot "$name.cpp"), $PSCommandPath) + $dependencies | Sort-Object -Unique | ForEach-Object {
+    @(@((Join-Path $PSScriptRoot "$name.cpp"), $PSCommandPath, (Join-Path $PSScriptRoot 'test-support.ps1'),
+        (Join-Path $PSScriptRoot 'test-inputs.ps1'),(Join-Path $PSScriptRoot '../tools/game-test/resolve-python.ps1')) +
+        $dependencies + (Get-ReleaseTestLinkInputs $libraries) | Sort-Object -Unique | ForEach-Object {
         @{ path = $_; sha256 = (Get-FileHash -LiteralPath $_).Hash }
     }) | ConvertTo-Json | Set-Content "$directory/inputs.json" -Encoding utf8
 }
@@ -66,6 +69,8 @@ if (-not $PythonExecutable) {
 } elseif (-not (Test-NrNexusPython $PythonExecutable @())) {
     throw "Python interpreter is missing or not runnable: $PythonExecutable"
 }
+Get-ReleaseTestInputHashes @($PythonExecutable,(Join-Path $PSScriptRoot 'report_loopback.py')) |
+    ConvertTo-Json -AsArray | Set-Content -LiteralPath (Join-Path $OutputDirectory 'runtime-inputs.json') -Encoding utf8
 Invoke-TestProcess "$OutputDirectory/report_issue_tests/report_issue_tests.exe" $OutputDirectory 'issue'
 $captureData = New-Item -ItemType Directory -Path "$OutputDirectory/capture-data"
 Invoke-TestProcess "$OutputDirectory/report_capture_tests/report_capture_tests.exe" $OutputDirectory 'capture' @($captureData.FullName)
