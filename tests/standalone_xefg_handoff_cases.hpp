@@ -374,6 +374,9 @@ struct Fixture : cases::Mock {
       std::memcpy(data, &fixture.route, *size);
       return S_OK;
     });
+    proxy.Set(7, +[](Com* object, REFIID iid, void** out) -> HRESULT {
+      return Get(object).graphics_device->QueryInterface(iid, out);
+    });
     proxy.Set(8, +[](Com* object, UINT interval, UINT flags) -> HRESULT {
       return Get(object).RecordPhysical(interval, flags, Output::BASE);
     });
