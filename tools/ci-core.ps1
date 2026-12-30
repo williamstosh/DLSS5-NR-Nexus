@@ -221,7 +221,7 @@ function Resume-CoreParityFinalization {
                 if ($dir -ine (Read-ReleaseAllPassedSuite -Origin $Partial -Suite $suite -Verified $hashes -Proof $PartialAllProofs[$suite] -SelectedPath $dir)) {
                     throw "Unverified selected All suite: $suite."
                 }
-            } elseif (!(Test-ReleaseAllRunEvidence $dir $suite $state.sourceCommit)) {
+            } elseif (!(Is-VerifiedAllSuite $suite $dir $state.sourceCommit) -and !(Test-ReleaseAllRunEvidence $dir $suite $state.sourceCommit)) {
                 throw "Missing completed All suite: $suite."
             }
             continue
