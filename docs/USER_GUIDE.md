@@ -2,7 +2,7 @@
 
 [English](#english) · [简体中文](#简体中文) · [Wiki Home](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
 
-**This guide describes v2.3.0.** For the unreleased changes, see [new settings center](#en-uiux), [DLSS Super Resolution](#en-unified-sr), [Scene Feed](#en-scene-feed) and [automatic FG input](#en-frame-generation). Older menu names and screenshots refer to v2.3.0. [Bridge and fullscreen modes](#en-bridge-preview) require that version and its matching Bridge package. See the [v2.2.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md) for the prior version. Experimental features and hardware still needing community verification are marked in the relevant sections. [Previous v2.1.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md).
+**This guide describes v3.0.0.** Start with the [new settings center](#en-uiux), [DLSS Super Resolution](#en-unified-sr), [Scene Feed](#en-scene-feed) and [automatic FG input](#en-frame-generation). Older menu names and screenshots are labeled v2.3.0. Keep [Bridge and Carrier](#en-bridge-preview) version matched. The [v2.3.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.3.0/docs/USER_GUIDE.md) describes the previous release. Experimental features and hardware still needing community verification are marked in the relevant sections.
 
 ## English
 
@@ -36,17 +36,17 @@ Use Windows x64 and check the [GPU and driver requirements](https://github.com/w
 
 RHI 2.9.7.2 or later uses the full package for a cold install and reuses matching runtime files for smaller Core updates. It also supports installing `NR Nexus.fx`. If RHI leaves an existing player-managed shader folder unchanged, the optional manual step below installs the effect. For Vulkan games installed through RHI, skip the ZIP's Vulkan scripts.
 
-#### 2. Install and configure with NR Nexus Manager (upcoming)
+#### 2. Install and configure with NR Nexus Manager (v3.0.0+)
 
-RHI is recommended; NNM is an independent second option. Download the matching Manager EXE from a release that includes it. Open it, select the game (or the actual game EXE), choose a renderer only if required, and review the components and download size. The library uses optional public RHI hints to help locate the game EXE and identify likely graphics APIs; the actual executable and renderer remain authoritative. Click **Install** and confirm. If the detected add-on directory may be shared with other games, review that specific path and confirm separately. NNM prepares the correct official host, Nexus runtime and, when needed, the converter and Bridge. Use **Launch** for the manager's normal or private-layer startup method. Exact availability depends on the installed version and verified route.
+RHI is recommended for its supported native routes; NNM is the independent portable option for native and suitable Bridge routes. Download the matching Manager EXE from a release that includes it. Open it, select the game (or the actual game EXE), choose a renderer only if required, and review the components and download size. The library uses optional public RHI hints to help locate the game EXE and identify likely graphics APIs; the actual executable and renderer remain authoritative. Click **Install** and confirm. If the detected add-on directory may be shared with other games, review that specific path and confirm separately. NNM prepares the correct official host, Nexus runtime and, when needed, the converter and Bridge. Use **Launch** for the manager's normal or private-layer startup method. Exact availability depends on the installed version and verified route.
 
 Use **Settings and presets** to edit the selected game's supported parameters. Save changes for the next startup; an uninstalled game's draft remains pending until the real version and owner are confirmed. If the game has changed the same setting, compare the values before saving.
 
-In the development build, NNM and the overlay share [six profiles](#en-game-preset). Pick a profile at the top, then adjust individual NR passes by number. Leave **FG input (advanced)** on Auto unless you need to match a specific game protocol. **Scene Feed** controls scene discovery. The bottom selector sets the scope for **Reset** and **Export**. **Save** writes all pending edits.
+In v3.0.0, NNM and the overlay share [six profiles](#en-game-preset). Pick a profile at the top, then adjust individual NR passes by number. Leave **FG input (advanced)** on Auto unless you need to match a specific game protocol. **Scene Feed** controls scene discovery. The bottom selector sets the scope for **Reset** and **Export**. **Save** writes all pending edits.
 
 Open **Compatibility** to contribute saved results from all games, even without selecting one. Select a game to see its settings advice and dated reports. Check versions, hardware and active features before comparing results. See [community contributions](#en-scene-feed).
 
-NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall**, or **Recover** for managed installations after exiting the game. Borrowed/shared components and externally changed files are retained according to the actual ownership record. **Settings** accepts matching official cached/offline assets. Previously verified Release metadata is retained by version, so a restart without Internet access does not revert an installed game to an older version. Uninstall and recovery use the actual installation record. **Feedback** lets you edit a redacted report and copy it or open a blank public issue; it does not submit or upload automatically. Existing v2.3.0 and manual ZIP instructions remain below.
+NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall**, or **Recover** for managed installations after exiting the game. Borrowed/shared components and externally changed files are retained according to the actual ownership record. **Settings** accepts matching official cached/offline assets. Previously verified Release metadata is retained by version, so a restart without Internet access does not revert an installed game to an older version. Uninstall and recovery use the actual installation record. **Feedback** lets you edit a redacted report, save a local ZIP and open GitHub or Discord. Attach it yourself; it does not submit or upload automatically. Existing v2.3.0 and manual ZIP instructions remain below.
 
 NNM checks the official stable Release for a newer Manager when opened. Choose **Update Manager** when it appears, review the version and download size, and confirm. NNM verifies the published SHA-256, replaces only its own executable, then restarts. A failed download or replacement preserves the prior Manager and your per-game files and settings. You can also check manually in **Settings**.
 
@@ -71,7 +71,7 @@ The Release includes the standalone portable Manager EXE and its matching `.exe.
 
 1. Open **Version & about** in NR Nexus. In the classic layout, it is at the bottom of the panel; in the modern layout, it is under **Advanced → Development & maintenance**. You can check the installed version, latest stable version, publication time (UTC) and release notes.
 2. Startup checks are on by default: they wait 24 hours after a successful check or one hour after a failed check. You can disable startup checks and still check manually.
-   **Development version:** open **General → Updates** instead. Plugin checks, automatic scene-database updates and update notifications each have their own switch, initially on. A previously disabled shared startup check remains disabled for both until you change either setting. The database updates in the background, uses a shared six-hour interval (one hour after a failed check), and applies the saved rules on the next launch. Check either independently. A new-version notice never takes menu focus; turn off notifications to keep checks silent. Open **Current version highlights** to reread the installed version’s available offline summary, or **Update history** for the official releases. An upgrade with reviewed highlights is shown once when you open Nexus; first-time users see only the welcome guide. When available, the welcome guide also links to the same version highlights. A version offered by the update check shows its short summary first, with complete release notes on demand.
+   **v3.0.0:** open **General → Updates** instead. Plugin checks, automatic scene-database updates and update notifications each have their own switch, initially on. A previously disabled shared startup check remains disabled for both until you change either setting. The database updates in the background, uses a shared six-hour interval (one hour after a failed check), and applies the saved rules on the next launch. Check either independently. A new-version notice never takes menu focus; turn off notifications to keep checks silent. Open **Current version highlights** to reread the installed version’s available offline summary, or **Update history** for the official releases. An upgrade with reviewed highlights is shown once when you open Nexus; first-time users see only the welcome guide. When available, the welcome guide also links to the same version highlights. A version offered by the update check shows its short summary first, with complete release notes on demand.
 3. When downloading, the ZIP keeps its original name. The download goes to the active Add-on directory unless you choose another folder. A failed download can be retried; after a forced exit, you can remove leftover `.nr-nexus.part` files. Close the game before applying the downloaded ZIP.
 
 
@@ -96,18 +96,18 @@ flowchart TB
     E --> F
 ```
 
-Bridge sends the final image with the HUD to Carrier and leaves the game EXE unchanged. The development build can also send motion, depth and camera data with the frame. Use a matching Bridge and Carrier from the same build.
+Bridge sends the final image with the HUD to Carrier and leaves the game EXE unchanged. v3.0.0 can also send motion, depth and camera data with the frame. Use a matching Bridge and Carrier from the same build.
 
 | Goal | Bridge settings |
 | --- | --- |
-| NR | Choose **Present** for the final image. In the development build, adjust [Scene data](#en-scene-feed) only if needed. |
-| DLSS SR at Present | Enable **DLSS Super Resolution** and turn off VSR. In the development build, matching game and output sizes allow DLAA. For upscaling, set **both** game dimensions below the output. In v2.3.0 use the smaller size, turn on optical flow and turn off separate DLAA. Check **DLSS SR at Present** for actual sizes and order. |
+| NR | Choose **Present** for the final image. In v3.0.0, adjust [Scene data](#en-scene-feed) only if needed. |
+| DLSS SR at Present | Enable **DLSS Super Resolution** and turn off VSR. In v3.0.0, matching game and output sizes allow DLAA. For upscaling, set **both** game dimensions below the output. In v2.3.0 use the smaller size, turn on optical flow and turn off separate DLAA. Check **DLSS SR at Present** for actual sizes and order. |
 | Change NR order | **NR passes before DLSS SR** and **NR passes before VSR** share one setting. With two Present passes, **0** runs both after upscaling, **1** runs one on each side and **2** runs both first. |
-| Frame generation | Bridge receives the final image. Use **Nexus FG**, or leave **Auto** in the development build. In v2.3.0 turn on optical flow for motion-based models. VFG and Frayxel-FG can use color alone. |
+| Frame generation | Bridge receives the final image. Use **Nexus FG**, or leave **Auto** in v3.0.0. In v2.3.0 turn on optical flow for motion-based models. VFG and Frayxel-FG can use color alone. |
 
-**Scene data in Carrier.** In the development build, use **General → Scene data → [Scene Feed](#en-scene-feed)**. It starts on. NR and compatible frame generation algorithms can use game depth with SR off. Carrier can combine it with motion from a different source.
+**Scene data in Carrier.** In v3.0.0, use **General → Scene data → [Scene Feed](#en-scene-feed)**. It starts on. NR and compatible frame generation algorithms can use game depth with SR off. Carrier can combine it with motion from a different source.
 
-| Scene Feed | What happens in the development build |
+| Scene Feed | What happens in v3.0.0 |
 | --- | --- |
 | **On** | Carrier requests missing inputs as needed. Compatible DX9Ex, 9On12, DX10/10.1, DX11, DX12, Vulkan and OpenGL paths can send game depth. Motion and camera data depend on which resources the game exposes. |
 | **Off** | Bridge stops looking for game depth and motion. Color transfer, direct SDK inputs and supported motion estimation remain available. |
@@ -120,9 +120,9 @@ In v2.3.0, use **Quality → Source compatibility (experimental) → Game depth 
 
 Support is experimental and varies by game. Open the [runtime monitor](#en-capture) to check motion and depth for each feature. Resolving multisampled depth can increase GPU load.
 
-DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain single-sample depth before the game clears it. The development build does the same automatically on compatible DX9Ex paths.
+DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain single-sample depth before the game clears it. v3.0.0 does the same automatically on compatible DX9Ex paths.
 
-**RHI installation (upcoming).** Until a Bridge-capable RHI version is published, follow the manual installation below. The new RHI integration will select the appropriate converter when needed and install it with NR Nexus from the same **Neural Rendering → NR Nexus** entry. Verify the actual game EXE; no separate API Upgrades step is needed for the recommended route. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
+**RHI installation (upcoming).** Public RHI 2.9.7.6 predates the Bridge integration. Use NNM or the manual installation below. The pending RHI integration is designed to select the appropriate converter when needed and install it with NR Nexus from the same **Neural Rendering → NR Nexus** entry. Verify the actual game EXE; no separate API Upgrades step is needed for the recommended route. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
 
 **Manual installation.** Close the game and Carrier, back up existing files and extract the same build's **Full** and **Bridge-Nexus** ZIPs together outside the game folder. Core alone lacks the runtimes. Open PowerShell 7.1+ there and enter the full path to the actual game EXE.
 
@@ -189,10 +189,10 @@ Bridge looks for matching renderer modules beside the EXE, in `bin` and, for 64-
 
 **ReShade builds.** The installer reuses a matching official ReShade 6.9.1 full Add-on DLL already at the proxy path and leaves it in place on uninstall. RHI also checks its cache. To supply official prebuilt files for manual `Install` or `Update`, add `-OfficialSetupPath` with the full path to [the official full Add-on setup](https://reshade.me/) (`ReShade_Setup_6.9.1_Addon.exe`). The script verifies the file's hash and extracts it without running it. Alternatively, use `-OfficialInputDirectory` with both ReShade32 and ReShade64 DLL/JSON pairs. The bundled fallback displays `UNOFFICIAL` because it is built separately from unmodified ReShade source. Nexus supplies Bridge in separate files. Keep older custom Bridge DLLs out of this installation.
 
-**Update and recovery.** Close the game and Carrier. Run `./Bridge/Manage.ps1 Update $game` from a new matching Full + Bridge folder. Updates preserve the installed route and settings. Replace `Update` with `Uninstall` to remove matching files owned by this installation or `Recover` after an interrupted transaction. With the upcoming one-command setup, a converter installed exclusively by this operation is removed when still verified and unshared; borrowed, shared or externally changed converter files are kept. Resolve reported conflicts using the original installer before switching installers.
+**Update and recovery.** Close the game and Carrier. Run `./Bridge/Manage.ps1 Update $game` from a new matching Full + Bridge folder. Updates preserve the installed route and settings. Replace `Update` with `Uninstall` to remove matching files owned by this installation or `Recover` after an interrupted transaction. With the v3.0.0 one-command setup, a converter installed exclusively by this operation is removed when still verified and unshared; borrowed, shared or externally changed converter files are kept. Resolve reported conflicts using the original installer before switching installers.
 
 <a id="en-uiux"></a>
-### New settings center · development version
+### New settings center · v3.0.0
 
 The next version reorganizes NR Nexus into six pages. It keeps the same saved settings in the ReShade Add-ons panel and the new in-game floating window; open either view to adjust them.
 
@@ -212,7 +212,7 @@ The next version reorganizes NR Nexus into six pages. It keeps the same saved se
 - **Fullscreen:** Auto, the new-install default, converts detected exclusive fullscreen to borderless. Ordinary windowed and already-borderless games keep their original mode. Follow game and Force borderless remain available, and an explicit old choice keeps its value. In legacy OpenGL games, changing a running exclusive window to Auto can restore borderless mode while keeping the original rendering. If the existing OpenGL context uses the exchange swap format, restart the game or let it recreate its context normally to enable the Carrier's copy-format display path.
 - **Layer View:** choose NR, SR or FG under Diagnostics, then Depth, Motion, Vector Check or All. Motion shows the vectors that consumer actually used. If it used optical flow, the full-screen view shows that flow without running a second estimate. For NR, the first logical pass is the reference and the output preview is bound to that pass's actual preview resource. Without a bound consumer, the inspector labels the latest session-level record instead of presenting it as a current-frame input. Yellow/warm depth is near, blue/cool is far, stripes mean missing data; motion hue and brightness encode direction and magnitude. Vector Check compares current and previous color when matching history is available. A color-only model has no motion/depth input. Open **Actual input details** for the observed source, dimensions, scale and jitter. Choose Off to stop the diagnostic overlay.
 
-This settings center, its controller interaction, Auto fullscreen and Layer View are implemented in the development branch. The shared menus, controller routing via virtual XInput, actual native/reconstructed/optical-flow Layer View inputs, and matched 4K120 display times have been checked in real games. Hands-on physical-controller and visual acceptance, some output routes, and direct UI GPU timing are still pending. The released v2.3.0 uses the interface and fullscreen choices documented below.
+This settings center, its controller interaction, Auto fullscreen and Layer View are included in v3.0.0. The shared menus, controller routing via virtual XInput, actual native/reconstructed/optical-flow Layer View inputs, and matched 4K120 display times have been checked in real games. Hands-on physical-controller and visual acceptance, some output routes, and direct UI GPU timing are still pending. The earlier v2.3.0 uses the interface and fullscreen choices documented below.
 
 <a id="en-start"></a>
 ### Quick start
@@ -225,12 +225,12 @@ This settings center, its controller interaction, Auto fullscreen and Layer View
 
 The v2.3.0 modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagnostics** and **Advanced**. In the classic layout, look for the same-named sections. **Manage profiles** opens a separate window from Quality. Expand all/Collapse all affects the current page or pass's advanced groups. Ordinary edits save automatically. Let the picture settle after changing models, pass count, location or size.
 
-**Development build:** the six pages are **Overview** (pipeline presets and quick switches), **Neural Rendering** (one Pass editor), **Upscaling** (DLSS SR/DLAA and RTX VSR), **Frame Gen** (FG and low latency), **General** (scene data, Auto HDR, fullscreen, driver profile, interface and updates), and **Diagnostics** (receipts and feedback). The FG driver shortcut opens General and offers a return action. Page resets keep saved profile slots. Fullscreen and source-side preferences retain their individual reset controls.
+**v3.0.0:** the six pages are **Overview** (pipeline presets and quick switches), **Neural Rendering** (one Pass editor), **Upscaling** (DLSS SR/DLAA and RTX VSR), **Frame Gen** (FG and low latency), **General** (scene data, Auto HDR, fullscreen, driver profile, interface and updates), and **Diagnostics** (receipts and feedback). The FG driver shortcut opens General and offers a return action. Page resets keep saved profile slots. Fullscreen and source-side preferences retain their individual reset controls.
 
 <a id="en-game-preset"></a>
 #### Choose one pipeline profile
 
-**Development build after v2.3.0.** Open **Overview → Pipeline profiles**, or switch using the current profile in the upper-right corner of any modern page. Start with **Balanced**, or choose Lite to reduce NR work. A compatible empty installation starts with Balanced. Upgrading keeps existing settings, including effects you turned off.
+**v3.0.0.** Open **Overview → Pipeline profiles**, or switch using the current profile in the upper-right corner of any modern page. Start with **Balanced**, or choose Lite to reduce NR work. A compatible empty installation starts with Balanced. Upgrading keeps existing settings, including effects you turned off.
 
 | Profile | NR passes and working scale | DLSS SR suggestion | If you select VFG |
 | --- | --- | --- | --- |
@@ -265,13 +265,13 @@ Choose **Custom 1–3** to [save a setup](#en-presets). Each NR pass can use Bef
 <a id="en-unified-sr"></a>
 #### Choose DLSS SR or DLAA and check where it runs
 
-Follow the [installation instructions for your version](#en-install). In the development build, open **Upscaling → DLSS Super Resolution**. In v2.3.0, open **Quality → Processing & compatibility → Unified DLSS SR**. NR can stay off. In v2.3.0 the SR switch starts off. In the development build the same switch covers all three paths below, including DLAA. Leave your game's upscaler enabled if you already use one.
+Follow the [installation instructions for your version](#en-install). In v3.0.0, open **Upscaling → DLSS Super Resolution**. In v2.3.0, open **Quality → Processing & compatibility → Unified DLSS SR**. NR can stay off. In v2.3.0 the SR switch starts off. In the development build the same switch covers all three paths below, including DLAA. Leave your game's upscaler enabled if you already use one.
 
 | Available input | What to do | How to tell what ran |
 | --- | --- | --- |
 | Game or [mod](COMMUNITY_UPSCALERS.md#english) offers DLSS, FSR or XeSS | Keep the game's upscaler selected. Nexus can reuse DLSS or replace a compatible FSR/XeSS call. | Check the successful call and the game input → output. When Nexus detects active in-game upscaling, it skips a second temporal pass at Present. |
 | Embedded FSR 2 on DX12, experimental | Enable FSR 2 in the game and keep [Scene Feed](#en-scene-feed) on. Set the rendering resolution with the game’s quality option. | Nexus can use the game’s motion and depth even without a separate FSR 2 DLL. With unified SR on, a successful DLSS evaluation replaces the final FSR 2 image before post-processing. Otherwise the game keeps its FSR 2 output. |
-| Verified DX11 TAA pass, experimental | Keep [Scene Feed](#en-scene-feed) on. In the development build of Nexus, try a manual 67% render ratio in *Stray* with the game set to 100%. After loading, check **Actual render ratio**. You can also set the scale in the game. | Equal scene and output sizes give in-engine DLAA. A lower scene resolution can give in-engine SR. If the pass or its inputs cannot be verified, the game keeps its own TAA. |
+| Verified DX11 TAA pass, experimental | Keep [Scene Feed](#en-scene-feed) on. In Nexus v3.0.0, try a manual 67% render ratio in *Stray* with the game set to 100%. After loading, check **Actual render ratio**. You can also set the scale in the game. | Equal scene and output sizes give in-engine DLAA. A lower scene resolution can give in-engine SR. If the pass or its inputs cannot be verified, the game keeps its own TAA. |
 | Finished image only | Use matching input and output sizes for DLAA on a supported path. On [Bridge](#en-bridge-preview), turn off VSR. To upscale, set both game dimensions below the output. | Present uses the actual sizes. When no separate scene image is available, it also processes the HUD. This step cannot lower the game's internal rendering resolution. |
 
 ```mermaid
@@ -287,7 +287,7 @@ flowchart TD
 
 **Check the result in gameplay.** Compare the reported path and dimensions with the request. If they differ, check the status or fallback reason before adjusting the ratio. [RTX VSR](#en-video-sr) has its own switch and takes priority over Present DLSS on the same output. [NR working resolution](#en-resolution) changes NR cost independently.
 
-**Choose a size in the development build**
+**Choose a size in v3.0.0**
 
 - Start with **Follows the game** or **Auto**. A label such as **Auto · Quality** shows the accepted profile suggestion. When **Render resolution** is available, open it to choose a quality mode or drag **Custom ratio** to an exact percentage. Your latest choice replaces the previous size request. Legacy per-mode values remain saved. Reselect the upscaler in the game or restart if the game caches size queries.
 - **Actual render ratio** is read-only when the game owns the size. If the ratio is read-only on [Bridge](#en-bridge-preview), adjust the source resolution in the game. For dynamic resolution, check the two percentages in gameplay. They are the input width and height divided by the corresponding output dimensions. For example, 1920×1080 → 3840×2160 is 50% on both axes.
@@ -361,7 +361,7 @@ In some exclusive fullscreen games, menu clicks can land away from the cursor af
 This feature converts the finished SDR game image into an HDR output, with or without Neural Rendering, super resolution or frame generation. Native HDR is still preferable when available.
 
 1. Enable HDR in Windows for the game's display. Turn off other SDR-to-HDR converters, such as Windows Auto HDR, RTX HDR or ReShade inverse tone mapping, before comparing Nexus.
-2. Open **Quality → Processing & compatibility → SDR to HDR** and select a method. Start with RenoFX + HAnS on compatible hardware, or RenoFX for a lighter effect. In the development build, SDR to HDR and HAnS strength share the **General** page.
+2. Open **Quality → Processing & compatibility → SDR to HDR** and select a method. Start with RenoFX + HAnS on compatible hardware, or RenoFX for a lighter effect. In v3.0.0, SDR to HDR and HAnS strength share the **General** page.
 3. Restart the game after first enabling HDR. Nexus automatically chooses the compatible HDR10 or scRGB output for the active rendering and frame-generation path. Internal HDR processing can use a linear floating-point image even when the actual output is HDR10.
 4. Check **HDR output** for the active method, actual output format and resolved peak brightness once the path is active. Compare the same scene with the converter off/on and tune highlights and reference white to your display. The converter is off by default. For the actual signal, open **Diagnostics → HDR signal path**. For example, an SDR input can pass through a linear scRGB image (RGBA16F) and still be presented as HDR10. A direct path skips the intermediate row.
 
@@ -393,7 +393,7 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 <a id="en-scene-feed"></a>
 #### Use game motion and depth with Nexus Scene Feed
 
-**In development after v2.3.0.** Open **General → Scene data**. **Scene Feed** starts on. It looks for usable game resources and can reconstruct motion or [replace compatible TAA or embedded FSR 2 passes](#en-unified-sr). Turning it off stops discovery, including [Bridge game depth](#en-bridge-preview), stops reconstruction, releases the active scene data and returns those passes to the game. Direct game and mod inputs, color transfer and supported estimation remain available.
+**v3.0.0.** Open **General → Scene data**. **Scene Feed** starts on. It looks for usable game resources and can reconstruct motion or [replace compatible TAA or embedded FSR 2 passes](#en-unified-sr). Turning it off stops discovery, including [Bridge game depth](#en-bridge-preview), stops reconstruction, releases the active scene data and returns those passes to the game. Direct game and mod inputs, color transfer and supported estimation remain available.
 
 | Step | What Nexus uses |
 | --- | --- |
@@ -560,7 +560,7 @@ Turn on **Frame generation** in Nexus, then restart after changing its input, al
 
 **Use the game’s native FG inputs (DX12).** The input selects the game protocol or Nexus FG. The algorithm generates the extra frames, and the output method schedules them. With **Nexus FG** input, leave the game’s own FG off.
 
-1. Enable FG in the game. In the development build, start with **Auto**. For a manual setup, choose **XeSS-FG** or **DLSS-G** under **FG algorithm** first. Then select the matching detected **FG input** from DLSS-G (Streamline 2), FSR FG (FidelityFX API), FSR 3.0 FG (older SDK) or XeSS-FG.
+1. Enable FG in the game. In v3.0.0, start with **Auto**. For a manual setup, choose **XeSS-FG** or **DLSS-G** under **FG algorithm** first. Then select the matching detected **FG input** from DLSS-G (Streamline 2), FSR FG (FidelityFX API), FSR 3.0 FG (older SDK) or XeSS-FG.
 2. Turn on **Frame generation**, set **FG multiplier** and restart to apply the selected engine and input. The two multipliers do not stack. When the game supplies valid motion, Nexus can use it directly. With **NVIDIA Streamline** output and compatible **DLSS-G** input, either algorithm can use the game's own Streamline output and retain game-controlled Reflex. The DLSS-G model keeps the game's original generation and lets Nexus control the multiplier. The XeSS-FG model uses Intel to generate the extra frames. With other supported inputs, Nexus uses its bundled Streamline output. With **standalone Intel XeSS-FG** and DLSS-G input, the game keeps its Streamline session and Nexus uses another pacing mode.
 3. Check **This window** for the input and engine in use. If the selected model still lacks a required input after handover, only base frames are shown. To switch back, choose **Nexus FG**, turn off the game's frame generation and restart.
 
@@ -568,9 +568,9 @@ All four game inputs have been tested with Intel XeSS-FG at 3× on DX12. DX11 an
 
 For **DLSS-G → Intel XeSS-FG**, **Use XeLL instead of Reflex (experimental)** is off by default. To try it, enable the option and NVIDIA Reflex in the game, then restart. PC latency reporting still works. In the Witcher 3 comparison, XeLL did not reduce measured latency. XeLL doesn't use Reflex Boost, and games that set their own Reflex FPS cap keep the original Reflex wait.
 
-**The Witcher 3.** If the game’s XeSS-FG produces no extra frames, select **XeSS-FG** under **FG algorithm** in Nexus. In the development build, expand **FG input (advanced)**. If **XeSS-FG** is listed under **FG input**, select it, enable frame generation in Nexus and restart the game.
+**The Witcher 3.** If the game’s XeSS-FG produces no extra frames, select **XeSS-FG** under **FG algorithm** in Nexus. In v3.0.0, expand **FG input (advanced)**. If **XeSS-FG** is listed under **FG input**, select it, enable frame generation in Nexus and restart the game.
 
-**Using the game’s motion and depth.** In the development build, **XeSS-FG** and **AMD FSR FG** on DirectX can use matching game inputs. Nexus checks motion and depth separately and can estimate missing motion automatically. Check [Scene data](#en-scene-feed) to see the sources in use. NVIDIA VFG uses two consecutive color frames and needs neither motion nor depth.
+**Using the game’s motion and depth.** In v3.0.0, **XeSS-FG** and **AMD FSR FG** on DirectX can use matching game inputs. Nexus checks motion and depth separately and can estimate missing motion automatically. Check [Scene data](#en-scene-feed) to see the sources in use. NVIDIA VFG uses two consecutive color frames and needs neither motion nor depth.
 
 On DX12, Nexus checks which scene matches the main view. If post-processing obscures the connection, it can compare the images and briefly reuse the match for the same source. Motion and depth still need to match the current frame.
 
@@ -668,7 +668,7 @@ A/B requires 310.9.16.0; other compatible runtimes can use two passes of one mod
 
 ##### Per-pass location
 
-In the development build, **Before SR** and **After SR** correspond to **Render** and **Upscaled** in v2.3.0. For example, try **Before SR (A) → game DLSS SR/DLAA → After SR (B)** on supported DX11 Bridge or DX12 paths.
+In v3.0.0, **Before SR** and **After SR** correspond to **Render** and **Upscaled** in v2.3.0. For example, try **Before SR (A) → game DLSS SR/DLAA → After SR (B)** on supported DX11 Bridge or DX12 paths.
 
 1. Enable compatible game DLSS SR/DLAA, set Quality's location to **Before SR** and use **two passes**.
 2. Choose A for Pass 1, then **After SR** stage and model B for Pass 2. Set their looks and results as desired.
@@ -873,7 +873,7 @@ The add-on reports locations available through the actual input path. Standalone
 | NVOF analysis size | **Compatible (960 pixels)** / Half source / Original source / Custom source scale / Fixed width | Nexus may scale both axes to fit device limits. Actual grid and size appear in Motion settings. Preset (**Quality** / Balanced / Performance), supported output grids (**4 × 4** by default), and temporal hints (**on**) are separate. |
 | AMD analysis detail | Standard / **Fine** | Selects the grid when analysis size is **Use preset**: 960 × 544 Standard or 1280 × 720 Fine for full 4K. Larger grids can cost more GPU time and do not improve every scene. Diagnostics shows the actual grid. |
 | AMD analysis size / width | Use preset / Half source / **Original source** / Custom source scale / Fixed width | Use preset follows the selected Standard or Fine grid. Half and Original analyze the active source area at half or original dimensions, aligned to 8 pixels. The custom percentage slider previews locally and applies once released or confirmed; each axis is at least 64 pixels. Fixed width accepts 64–16384 pixels, or 0 for the selected preset; the source is never deliberately enlarged. These are Nexus sampling policies, not AMD SDK quality modes. A failed custom allocation falls back to the compatible Standard grid. After AMD motion delivery, Motion settings shows the actual grid and Diagnostics also shows the source crop. Changing size rebuilds only the estimator when safe; output and NR resolution stay unchanged. |
-| AMD flow refinement | **Standard refinement** / High quality | With **AMD FidelityFX** selected, choose **High quality** to search for more motion matches at the same analysis size. It may take more GPU time. Frames use **Standard refinement** at the same size while high-quality shaders are being prepared or when the enhanced search cannot start. Once the search starts, the frame keeps verified refinements in eligible areas and the base result everywhere else. An old Full backup with motion settings but no refinement uses **Standard refinement**. In the development build, a profile can restore its saved refinement setting. The status shows whether high quality is active, preparing, or using standard refinement. Hover over the status to see the reason for a fallback in refinement or analysis size. **Motion vectors** reports what NR, independent FG and DLAA use when confirmed, and what was submitted to external FFX. Local work counts are available in **Diagnostics**. |
+| AMD flow refinement | **Standard refinement** / High quality | With **AMD FidelityFX** selected, choose **High quality** to search for more motion matches at the same analysis size. It may take more GPU time. Frames use **Standard refinement** at the same size while high-quality shaders are being prepared or when the enhanced search cannot start. Once the search starts, the frame keeps verified refinements in eligible areas and the base result everywhere else. An old Full backup with motion settings but no refinement uses **Standard refinement**. In v3.0.0, a profile can restore its saved refinement setting. The status shows whether high quality is active, preparing, or using standard refinement. Hover over the status to see the reason for a fallback in refinement or analysis size. **Motion vectors** reports what NR, independent FG and DLAA use when confirmed, and what was submitted to external FFX. Local work counts are available in **Diagnostics**. |
 | Keep the HUD | **On** | Uses model UI correction for the presented frame. If HUD elements still change, compare Upscaled instead. |
 | Frame encoding | **Auto** / SDR / HDR10 / scRGB | Auto uses swapchain colour-space evidence. Override only for incorrect declarations. |
 | HDR paper white | **0**, **0–1000 nits** | Zero follows a loaded, tone-mapping RenoDX HDR mod's game brightness, otherwise Windows SDR content brightness. A positive value overrides it. |
@@ -882,7 +882,7 @@ The add-on reports locations available through the actual input path. Standalone
 
 In **v2.3.0**, turning off **Optical flow estimation** hides the estimator and **DLAA (Estimated Motion)** controls. The development build estimates motion on demand. See [how each engine uses game inputs](#en-frame-generation).
 
-In the development build, motion estimation runs when an enabled feature needs it. Turning off Scene Feed keeps matching game inputs and the existing estimators. Only compatible algorithms can use a fixed depth plane.
+In v3.0.0, motion estimation runs when an enabled feature needs it. Turning off Scene Feed keeps matching game inputs and the existing estimators. Only compatible algorithms can use a fixed depth plane.
 
 Motion settings list **NVIDIA Optical Flow** first. **NVOF** is the short label for its analysis size, source scale, input width, output grid, temporal hints and quality preset. Saved selections and device compatibility rules still apply.
 
@@ -1252,7 +1252,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 [玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) 是现行在线手册。本文件是其版本化发布来源。
 
-**本指南适用于 v2.3.0。** 尚未发布的变化见[新版设置中心](#zh-uiux)、[DLSS 超分](#zh-unified-sr)、[场景感知](#zh-scene-feed)和[自动选择补帧入口](#zh-frame-generation)。旧菜单名称和截图对应 v2.3.0。 [Bridge 与全屏模式](#zh-bridge-preview)要求该版本及匹配的 Bridge 包；上一版请参考 [v2.2.0 手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md)。实验性能力及待社区实机验证的硬件在相应章节标注。[v2.1.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md)。
+**本指南适用于 v3.0.0。** 从[新版设置中心](#zh-uiux)、[DLSS 超分](#zh-unified-sr)、[场景感知](#zh-scene-feed)及[自动选择补帧入口](#zh-frame-generation)开始。旧菜单名称及截图标明 v2.3.0。请配套使用同版本 [Bridge 和 Carrier](#zh-bridge-preview)。上一版见 [v2.3.0 手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.3.0/docs/USER_GUIDE.md)。实验性能力及待社区实机验证硬件在相应章节标注。
 
 从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[最新正式版下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)
 
@@ -1261,7 +1261,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-contents"></a>
 ### 目录
 
-- [新版设置中心（开发版）](#zh-uiux) · [安装、升级与卸载](#zh-install) · [快速上手与常用场景](#zh-start) · [SDR 转 HDR](#zh-sdr-hdr) · [输入估算与独立补帧](#zh-estimated-guides-and-fg)
+- [新版设置中心（v3.0.0）](#zh-uiux) · [安装、升级与卸载](#zh-install) · [快速上手与常用场景](#zh-start) · [SDR 转 HDR](#zh-sdr-hdr) · [输入估算与独立补帧](#zh-estimated-guides-and-fg)
 - [画质](#zh-quality) · [补帧设置](#zh-frame-generation) · [叠层与两层实例](#zh-multipass) · [方案管理](#zh-presets) · [诊断与监视器](#zh-diagnostics) · [高级页](#zh-advanced)
 - [参数参考](#zh-parameters)
 - [常见问题与恢复默认](#zh-status)
@@ -1282,13 +1282,13 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹配运行库并下载较小 Core 包，也支持安装 `NR Nexus.fx`。如果 RHI 保留了已有的玩家管理着色器文件夹，可按下方手动步骤安装该效果。Vulkan 游戏使用 RHI 安装时，无需运行主包里的 Vulkan 脚本。
 
-#### 2. 使用 NR Nexus Manager 安装与设置（待发布）
+#### 2. 使用 NR Nexus Manager 安装与设置（v3.0.0 起）
 
 首选 RHI；NNM 是独立第二入口。从包含 Manager 的对应发行版本下载 EXE 并打开。选中游戏（或实际游戏 EXE），只在需要时选择渲染接口，核对组件及下载体积。游戏库利用可选的 RHI 公开提示帮助寻找游戏 EXE 和可能使用的图形 API，以本机实际 EXE 和渲染器为准。点击**安装**并确认；若检测到插件目录可能与其他游戏共用，再核对具体路径并单独确认。NNM 准备正确的官方宿主、Nexus 运行库，按需安装兼容层和 Bridge。点击**启动游戏**可使用正常或私有 Vulkan 层启动方式；具体能力取决于已安装版本和实际验证路线。
 
 通过**设置与预设**在游戏启动前编辑适用参数。保存后下次启动生效；未安装游戏的草稿在核对实际版本和配置归属后等待应用。游戏内同一参数发生变化时，比较当前值和本轮设置后再保存。
 
-开发版中，NNM 和游戏菜单共用[六个方案槽](#zh-game-preset)。在顶部选择方案，再按编号调整每个 NR Pass。通常保留**补帧输入（高级）**的自动设置，需要匹配特定游戏协议时再改动。**场景感知（Scene Feed）**控制场景发现。底部下拉框指定**重置**和**导出**的范围，**保存**会写入所有待应用的改动。
+v3.0.0 中，NNM 和游戏菜单共用[六个方案槽](#zh-game-preset)。在顶部选择方案，再按编号调整每个 NR Pass。通常保留**补帧输入（高级）**的自动设置，需要匹配特定游戏协议时再改动。**场景感知（Scene Feed）**控制场景发现。底部下拉框指定**重置**和**导出**的范围，**保存**会写入所有待应用的改动。
 
 打开**兼容性**即可贡献本机各款游戏已保存的成果，无需选择游戏。选择游戏后还可查看其设置建议和按日期记录的报告；对比结果前，核对版本、硬件和启用的功能。参见[社区贡献](#zh-scene-feed)。
 
@@ -1317,7 +1317,7 @@ NNM 打开时会检查 GitHub 官方稳定版本中是否有新版管理器。�
 
 1. 打开 NR Nexus 的**版本与关于**。经典布局在面板底部，现代布局在**高级 → 开发与维护**。可查看实际加载版本、最新正式版、发布时间（UTC）和发布说明。
 2. 默认在启动时自动检查，成功后间隔 24 小时，失败后间隔 1 小时。禁用自动检查后仍可手动检查。
-   **开发版：** 入口改为**通用 → 更新**。插件自动检查、数据库自动更新和更新提示各自独立，默认开启；旧版明确关闭自动检查的设置保留为插件与数据库关闭，之后可分别开启。数据库在后台更新，共用 6 小时启动检查间隔（失败后 1 小时），下载的规则在下次启动生效；可以分别手动检查。新版提示不抢焦点；关闭提示后仍可静默更新。 在**当前版本新功能**可离线重看本版速览，**更新历史**打开官方发布页。已有用户升级到有正式速览内容的版本后，主动打开 Nexus 时显示一次；首装只自动显示欢迎引导，并可从引导手动查看本版新功能。检查到新版本时优先展示简短速览，可按需展开完整发布说明。
+   **v3.0.0：** 入口改为**通用 → 更新**。插件自动检查、数据库自动更新和更新提示各自独立，默认开启；旧版明确关闭自动检查的设置保留为插件与数据库关闭，之后可分别开启。数据库在后台更新，共用 6 小时启动检查间隔（失败后 1 小时），下载的规则在下次启动生效；可以分别手动检查。新版提示不抢焦点；关闭提示后仍可静默更新。 在**当前版本新功能**可离线重看本版速览，**更新历史**打开官方发布页。已有用户升级到有正式速览内容的版本后，主动打开 Nexus 时显示一次；首装只自动显示欢迎引导，并可从引导手动查看本版新功能。检查到新版本时优先展示简短速览，可按需展开完整发布说明。
 3. 下载保留 ZIP 的原始名称，默认存到当前插件目录，也可另选路径。下载失败可重试；强制退出后可清理残余 `.nr-nexus.part` 文件。应用下载的 ZIP 前先退出游戏。
 
 
@@ -1342,18 +1342,18 @@ flowchart TB
     E --> F
 ```
 
-Bridge 保留游戏 EXE，把最终画面交给 Carrier 处理。HUD 包含在画面中。开发版还可随帧传送运动、深度和相机数据。请配套使用同一次构建的 Bridge 和 Carrier。
+Bridge 保留游戏 EXE，把最终画面交给 Carrier 处理。HUD 包含在画面中。v3.0.0 还可随帧传送运动、深度和相机数据。请配套使用同一次构建的 Bridge 和 Carrier。
 
 | 目的 | Bridge 设置 |
 | --- | --- |
-| NR | 选择**呈现**来处理最终画面。开发版可按需调整[场景数据](#zh-scene-feed)。 |
-| Present 阶段的 DLSS 超分 | 开启**DLSS 超分**，关闭 VSR。开发版中，游戏和输出尺寸相同时可用 DLAA。要放大画面，游戏的**宽和高**都要小于输出。v2.3.0 需用较小尺寸，开启光流估算并关闭独立 DLAA。到 **Present 阶段的 DLSS 超分**核对实际尺寸和处理顺序。 |
+| NR | 选择**呈现**来处理最终画面。v3.0.0 可按需调整[场景数据](#zh-scene-feed)。 |
+| Present 阶段的 DLSS 超分 | 开启**DLSS 超分**，关闭 VSR。v3.0.0 中，游戏和输出尺寸相同时可用 DLAA。要放大画面，游戏的**宽和高**都要小于输出。v2.3.0 需用较小尺寸，开启光流估算并关闭独立 DLAA。到 **Present 阶段的 DLSS 超分**核对实际尺寸和处理顺序。 |
 | 调整 NR 顺序 | **DLSS 超分前的 NR 次数**和 **VSR 前的 NR 次数**共用同一设置。使用两次 Present NR 时，选 **0** 在超分后执行两次，选 **1** 在超分前后各执行一次，选 **2** 在超分前执行两次。 |
-| 补帧 | Bridge 接收最终画面。选择 **Nexus FG**，开发版可保留**自动**。v2.3.0 的运动模型需开启光流估算。VFG 和 Frayxel-FG 可只用颜色帧。 |
+| 补帧 | Bridge 接收最终画面。选择 **Nexus FG**，v3.0.0 可保留**自动**。v2.3.0 的运动模型需开启光流估算。VFG 和 Frayxel-FG 可只用颜色帧。 |
 
-**Carrier 场景数据。** 开发版可在**通用 → 场景数据 → [场景感知](#zh-scene-feed)**中控制，默认开启。即使关闭超分，NR 和需要深度的补帧算法也能使用游戏深度。Carrier 可以把它与其他来源的运动组合。
+**Carrier 场景数据。** v3.0.0 可在**通用 → 场景数据 → [场景感知](#zh-scene-feed)**中控制，默认开启。即使关闭超分，NR 和需要深度的补帧算法也能使用游戏深度。Carrier 可以把它与其他来源的运动组合。
 
-| 场景感知 | 开发版行为 |
+| 场景感知 | v3.0.0 行为 |
 | --- | --- |
 | **开** | 按需请求缺失的场景数据。兼容的 DX9Ex、9On12、DX10/10.1、DX11、DX12、Vulkan 和 OpenGL 路径可传输游戏深度。运动和相机数据取决于游戏提供的资源。 |
 | **关** | Bridge 停止搜索游戏深度和运动，仍可传输颜色，使用 SDK 直接输入和受支持的运动估算。 |
@@ -1377,7 +1377,7 @@ DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设
 $game = Read-Host "Game EXE"
 ~~~
 
-**一键兼容层安装（尚待发布）。** 使用包含新安装器的配套安装包时，按下方命令操作。脚本检查游戏原始 API、位数，据此推荐适用路线，并一次安装所需官方兼容层、Bridge 和 Carrier。已有完整且校验通过的兼容层会被复用。已发布的 v2.3.0 仍按下方现有手动命令操作。
+**一键兼容层安装（v3.0.0）。** 使用 v3.0.0 对应安装包时，按下方命令操作。脚本检查游戏原始 API、位数，据此推荐适用路线，并一次安装所需官方兼容层、Bridge 和 Carrier。已有完整且校验通过的兼容层会被复用。已发布的 v2.3.0 仍按下方现有手动命令操作。
 
 ~~~powershell
 pwsh -File Bridge/Manage.ps1 Inspect $game
@@ -1436,10 +1436,10 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 
 **ReShade 版本。** 如果代理位置已有匹配的官方 ReShade 6.9.1 完整 Add-on 版 DLL，脚本会复用它并在卸载时保留。RHI 还会检查自身缓存。手动 `Install` 或 `Update` 时，可用 `-OfficialSetupPath` 指定[官方完整 Add-on 安装器](https://reshade.me/)（`ReShade_Setup_6.9.1_Addon.exe`）的完整路径。脚本核对哈希后直接提取文件，不运行安装器。也可改用 `-OfficialInputDirectory` 指定包含 ReShade32、ReShade64 两套 DLL 和 JSON 的目录。随包备用版由项目自行编译，使用未修改的 ReShade 源码，显示 `UNOFFICIAL`。Bridge 功能由独立的 Nexus 文件提供，请勿混用旧版 Bridge 定制 DLL。
 
-**更新与恢复。** 退出游戏和 Carrier，在新的配套 Full + Bridge 文件夹运行 `./Bridge/Manage.ps1 Update $game`，更新保留原有路线和玩家设置。将 `Update` 换成 `Uninstall` 可移除本次管理且哈希匹配的文件，安装事务意外中断后换成 `Recover` 恢复。待发布的一键安装中，独占安装且仍校验通过的兼容层会随 Bridge 卸载；借用、共享或外部修改的兼容层文件会保留。更换安装方式前通过原工具卸载受管文件，按提示处理冲突。
+**更新与恢复。** 退出游戏和 Carrier，在新的配套 Full + Bridge 文件夹运行 `./Bridge/Manage.ps1 Update $game`，更新保留原有路线和玩家设置。将 `Update` 换成 `Uninstall` 可移除本次管理且哈希匹配的文件，安装事务意外中断后换成 `Recover` 恢复。v3.0.0 的一键安装中，独占安装且仍校验通过的兼容层会随 Bridge 卸载；借用、共享或外部修改的兼容层文件会保留。更换安装方式前通过原工具卸载受管文件，按提示处理冲突。
 
 <a id="zh-uiux"></a>
-### 新版设置中心 · 开发版
+### 新版设置中心 · v3.0.0
 
 下一版 NR Nexus 收敛为六个页签。ReShade 内嵌面板和新游戏内悬浮窗口使用同一套已保存的设置，任何一个入口都可以调整。
 
@@ -1472,12 +1472,12 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 
 v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签，经典布局可找同名分区。**管理方案**从画质页打开。全部展开／收起作用于本页或当前 Pass 的高级分组。一般参数会自动保存。更换模型、层数、位置或尺寸后，等画面稳定再比较。
 
-**开发版：** 六个页签为**概览**（全局预设与快捷启停）、**神经渲染**（唯一的 Pass 编辑器）、**超分**（DLSS SR/DLAA 与 RTX VSR）、**帧生成**（补帧与低延迟）、**通用**（场景数据、Auto HDR、全屏、驱动配置、界面及更新）和**诊断**（运行回执与反馈）。帧生成页的驱动快捷入口可跳转通用并返回。本页恢复默认保留已保存的预设槽；全屏及源端偏好仍可逐项恢复。
+**v3.0.0：** 六个页签为**概览**（全局预设与快捷启停）、**神经渲染**（唯一的 Pass 编辑器）、**超分**（DLSS SR/DLAA 与 RTX VSR）、**帧生成**（补帧与低延迟）、**通用**（场景数据、Auto HDR、全屏、驱动配置、界面及更新）和**诊断**（运行回执与反馈）。帧生成页的驱动快捷入口可跳转通用并返回。本页恢复默认保留已保存的预设槽；全屏及源端偏好仍可逐项恢复。
 
 <a id="zh-game-preset"></a>
 #### 选择一套全链路方案
 
-**开发中，尚未随 v2.3.0 发布。** 打开**概览 → 全链路方案**，也可点击任一现代页面右上角的当前方案直接切换。建议先试**均衡**，想降低 NR 开销时选**轻量**。兼容的新安装在没有现有设置时采用均衡。升级保留已有设置，也保留玩家关闭的功能。
+**v3.0.0。** 打开**概览 → 全链路方案**，也可点击任一现代页面右上角的当前方案直接切换。建议先试**均衡**，想降低 NR 开销时选**轻量**。兼容的新安装在没有现有设置时采用均衡。升级保留已有设置，也保留玩家关闭的功能。
 
 | 方案 | NR 层次与工作比例 | DLSS 超分建议 | 手选 VFG 时的模型 |
 | --- | --- | --- | --- |
@@ -1512,13 +1512,13 @@ v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签
 <a id="zh-unified-sr"></a>
 #### 选择 DLSS 超分或 DLAA 并确认生效位置
 
-按[相应版本的安装说明](#zh-install)放好配套文件，开发版打开**超分 → DLSS 超分**；v2.3.0 打开**画质 → 处理与兼容性 → 统一 DLSS 超分**。NR 可以保持关闭。v2.3.0 的超分默认关闭。开发版用这一个开关管理下表三类路径，包括 DLAA。已在用游戏超分时，保留游戏里的超分设置。
+按[相应版本的安装说明](#zh-install)放好配套文件，v3.0.0 打开**超分 → DLSS 超分**；v2.3.0 打开**画质 → 处理与兼容性 → 统一 DLSS 超分**。NR 可以保持关闭。v2.3.0 的超分默认关闭。开发版用这一个开关管理下表三类路径，包括 DLAA。已在用游戏超分时，保留游戏里的超分设置。
 
 | 可用入口 | 操作 | 如何判断实际效果 |
 | --- | --- | --- |
 | 游戏或[模组](COMMUNITY_UPSCALERS.md#简体中文)提供 DLSS、FSR 或 XeSS | 保留游戏内超分选项。Nexus 可复用 DLSS 或替换兼容的 FSR／XeSS 调用。 | 核对成功调用及游戏输入 → 输出。确认游戏内超分已生效时，Nexus 不再于呈现阶段追加时域处理。 |
 | DX12 内嵌 FSR 2，实验性 | 在游戏中开启 FSR 2，保持[场景感知](#zh-scene-feed)开启。用游戏内的画质档位调节渲染分辨率。 | 即使游戏没有单独的 FSR 2 DLL，Nexus 也可以取得游戏运动与深度。开启 DLSS 超分后，DLSS 评估成功才会在游戏后处理前替换 FSR 2 的最终输出，否则保留游戏原有输出。 |
-| 已验证的 DX11 TAA 阶段，实验性 | 保持[场景感知](#zh-scene-feed)开启。开发版可将《迷失》（Stray）的游戏渲染比例保持在 100%，在 Nexus 手动指定 67%，进档后查看**实际渲染比例**。也可直接在游戏中调整比例。 | 场景和输出等尺寸时为引擎内 DLAA。场景较小时可做游戏内超分。渲染阶段或输入无法确认时，保留游戏原有 TAA。 |
+| 已验证的 DX11 TAA 阶段，实验性 | 保持[场景感知](#zh-scene-feed)开启。v3.0.0 可将《迷失》（Stray）的游戏渲染比例保持在 100%，在 Nexus 手动指定 67%，进档后查看**实际渲染比例**。也可直接在游戏中调整比例。 | 场景和输出等尺寸时为引擎内 DLAA。场景较小时可做游戏内超分。渲染阶段或输入无法确认时，保留游戏原有 TAA。 |
 | 只有最终画面 | 支持的路径在输入与输出尺寸相同时可用 DLAA。[Bridge](#zh-bridge-preview) 需关闭 VSR。要放大画面，游戏的宽和高都要小于输出。 | 呈现阶段按实际尺寸处理画面。无法分离界面时，HUD 也会一起处理。此步骤无法降低游戏的内部渲染分辨率。 |
 
 ```mermaid
@@ -1534,7 +1534,7 @@ flowchart TD
 
 **进入游戏核对结果。** 对照接入路径、实际尺寸和所选设置。若不一致，先查看状态或回退原因，再调整比例。[RTX VSR](#zh-video-sr) 独立开关，同一输出由 VSR 优先处理。[NR 工作分辨率](#zh-resolution)独立调节 NR 开销。
 
-**在开发版中选择渲染尺寸**
+**在 v3.0.0 中选择渲染尺寸**
 
 - 先用**跟随游戏**或**自动**。看到**自动 · 画质**，表示方案建议的画质档已获接受。出现**渲染分辨率**时，展开后选画质档，或拖动**自定义比例**到精确百分比。最后一次操作替换当前尺寸请求，旧版分档值仍保留。游戏缓存了查询结果时，可在游戏里重新选择超分或重启。
 - 游戏自行控制尺寸时，**实际渲染比例**只读。使用 [Bridge](#zh-bridge-preview) 时，若比例只读，请在游戏里调整源分辨率。动态分辨率要看游玩时的两个百分比，分别是输入宽、高与对应输出尺寸之比。例如 1920×1080 → 3840×2160 的两轴均为 50%。
@@ -1608,7 +1608,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 此功能将游戏最终 SDR 画面转换为 HDR 输出，可独立使用，也可与神经渲染、超分及补帧组合。游戏支持原生 HDR 时，优先使用原生 HDR。
 
 1. 在 Windows 中为游戏实际显示器启用 HDR。对比 Nexus 前，关闭 Windows 自动 HDR、RTX HDR 或 ReShade 逆色调映射等其他 SDR 转 HDR 方案。
-2. 打开**画质 → 处理与兼容性 → SDR 转 HDR**并选择算法。兼容设备可从 RenoFX + HAnS 起步，偏好较低处理成本则选 RenoFX。 开发版将 SDR 转 HDR 与 HAnS 强度集中到**通用（General）**页。
+2. 打开**画质 → 处理与兼容性 → SDR 转 HDR**并选择算法。兼容设备可从 RenoFX + HAnS 起步，偏好较低处理成本则选 RenoFX。 v3.0.0 将 SDR 转 HDR 与 HAnS 强度集中到**通用（General）**页。
 3. 首次启用 HDR 后重启游戏。Nexus 根据实际渲染与补帧路径自动选择兼容的 HDR10 或 scRGB。即使最终送显为 HDR10，内部 HDR 处理也可以使用线性浮点画面。
 4. 在路径生效后，于 **HDR 输出**查看实际算法、实际送显格式和当前峰值亮度。在同一场景对比开／关，再根据显示器调整高光与参考白。本功能默认关闭。如需查看实际信号，请打开**诊断 → HDR 信号链**。例如，SDR 输入可以经过线性 scRGB 中间图像（RGBA16F），最终仍送显为 HDR10；直接输出时不显示中间图像行。
 
@@ -1640,7 +1640,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 <a id="zh-scene-feed"></a>
 #### 使用场景感知获取游戏运动与深度
 
-**开发中，尚未随 v2.3.0 发布。** 打开**通用 → 场景数据**。**场景感知（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管兼容的 TAA 或内嵌 FSR 2](#zh-unified-sr)。关闭后停止发现和重建，包括 [Bridge 游戏深度](#zh-bridge-preview)采集，释放当前的场景数据，将对应的处理交回游戏。游戏和模组直接提供的输入、颜色传输及受支持的估算仍可用。
+**v3.0.0。** 打开**通用 → 场景数据**。**场景感知（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管兼容的 TAA 或内嵌 FSR 2](#zh-unified-sr)。关闭后停止发现和重建，包括 [Bridge 游戏深度](#zh-bridge-preview)采集，释放当前的场景数据，将对应的处理交回游戏。游戏和模组直接提供的输入、颜色传输及受支持的估算仍可用。
 
 | 步骤 | Nexus 如何处理 |
 | --- | --- |
@@ -1654,7 +1654,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **查看游戏状态。** 打开**诊断 → 场景感知规则**，查看数据版本、可直接读取的项目和仍在学习的项目。要了解功能实际用了哪些输入，请查看[性能监视器](#zh-capture)。若在游玩时看到**检查游戏设置**，可按提示核对游戏内的选项，例如 TAA。是否调整由你决定。
 
-**贡献游戏成果。** 开发版插件可从**概览**或**诊断**的**你也能让 Nexus 更聪明！**进入；NNM 的**兼容性**也提供同一个跨游戏入口。点击一次**贡献我的游戏成果**，即可提交本机已保存且尚未接收的本次成果。展开详情可查看所含游戏及实测结果，场景感知关闭时的有效结果同样可以贡献。无需选游戏、账号或填写表单。
+**贡献游戏成果。** v3.0.0 插件可从**概览**或**诊断**的**你也能让 Nexus 更聪明！**进入；NNM 的**兼容性**也提供同一个跨游戏入口。点击一次**贡献我的游戏成果**，即可提交本机已保存且尚未接收的本次成果。展开详情可查看所含游戏及实测结果，场景感知关闭时的有效结果同样可以贡献。无需选游戏、账号或填写表单。
 
 贡献数据包含游戏版本、显卡和驱动、NR、超分、补帧及场景感知的实测技术成果，不含日志、截图、纹理、文件路径、账号或设备标识。网络服务商会处理连接，私有待审核区不以网络地址标识贡献者。收到回执表示等待审核，不代表规则已发布。待审数据私有保留至处理，不设自动删除期限；只有项目维护者能批准保留或归档事项。接收容量耗尽时，未发送成果保留在本机。成果提交至在线私有待审核区；若服务或网络不可用，未收到回执的成果仍保留在本机。待提交成果可重试、取消或导出，之后的新成果需要另行点击贡献。**手工报告选项**仍保留原 JSON／GitHub 草稿流程。
 
@@ -1687,7 +1687,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成
 
-**开发版。** 游戏没有兼容超分时，NR 可使用**介入点 → 呈现**。想平滑边缘时，开启[DLSS 超分](#zh-unified-sr)。在支持 1:1 的路径上，核对状态是否为 DLAA 及输入与输出尺寸是否相同。NR 和补帧都可以保持关闭。
+**v3.0.0。** 游戏没有兼容超分时，NR 可使用**介入点 → 呈现**。想平滑边缘时，开启[DLSS 超分](#zh-unified-sr)。在支持 1:1 的路径上，核对状态是否为 DLAA 及输入与输出尺寸是否相同。NR 和补帧都可以保持关闭。
 
 **v2.3.0。** 按需开启**光流估算**。呈现阶段使用 NR 时选择**深度与运动 → 可选**。没有其他时域超分时，可用 **DLAA（估算运动）**做等尺寸抗锯齿。独立开关适用于这个版本。
 
@@ -1734,7 +1734,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **核对 HDR 亮度。** 使用 **Lilium's HDR analysis**（`lilium__hdr_and_sdr_analysis.fx`，属于 RHI 的 **Lilium HDR Shaders** 特效包）。把它放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。Lilium 测的是 ReShade 特效列表中该位置的画面。例如《迷失》在这张列表**之后**才由 Nexus 转换 HDR；即便显示器收到 HDR10，Lilium 正常也会显示 SDR（Gamma 2.2）。在**诊断 → HDR 信号链**核对最终输出格式；要测输出像素亮度，请使用保留线性 scRGB 或 HDR10 的桌面 HDR 采集。手动更改 Lilium 色彩空间不会改变测量位置。
 
-**开发版，尚未发布。** [官方方案](#zh-game-preset)开启补帧并首选 XeSS-FG。没有特殊适配需要时，补帧入口保留**自动**。在[场景数据](#zh-scene-feed)中单独核对各功能实际使用的运动和深度。
+**v3.0.0。** [官方方案](#zh-game-preset)开启补帧并首选 XeSS-FG。没有特殊适配需要时，补帧入口保留**自动**。在[场景数据](#zh-scene-feed)中单独核对各功能实际使用的运动和深度。
 
 | 步骤 | 操作 |
 | --- | --- |
@@ -1807,7 +1807,7 @@ VFG 无需额外估算运动或深度，两种输出方式共用 VFG 画质选�
 
 **使用游戏的原生补帧输入（DX12）。** 输入用于选择游戏补帧协议或 Nexus 独立入口，算法生成插帧，输出方式负责排帧。选择 **Nexus FG** 输入时，关闭游戏自带补帧。
 
-1. 在游戏内开启补帧。开发版先用**自动**。需要手动设置时，先在**补帧算法**中选 **XeSS-FG** 或 **DLSS-G**，再到**补帧输入**选检测到的对应游戏入口，可选 DLSS-G（Streamline 2）、FSR FG（FidelityFX API）、FSR 3.0 FG（旧版 SDK）或 XeSS-FG。
+1. 在游戏内开启补帧。v3.0.0 先用**自动**。需要手动设置时，先在**补帧算法**中选 **XeSS-FG** 或 **DLSS-G**，再到**补帧输入**选检测到的对应游戏入口，可选 DLSS-G（Streamline 2）、FSR FG（FidelityFX API）、FSR 3.0 FG（旧版 SDK）或 XeSS-FG。
 2. 开启**补帧**、选择**补帧倍率**，重启以应用所选引擎与输入。两边的倍率不叠加。游戏提供有效运动时，Nexus 可直接使用。选择 **NVIDIA Streamline** 输出并接兼容的游戏原生 **DLSS-G** 时，两种算法均可沿用游戏的 Streamline 和由游戏控制的 Reflex。选 DLSS-G 模型会保留游戏原有生成，倍率由 Nexus 控制。选 XeSS-FG 模型时由 Intel 生成插帧。其他已支持输入使用 Nexus 自带的 Streamline 输出。**独立 Intel XeSS-FG** 接 DLSS-G 时，Streamline 保持由游戏使用，Nexus 走其他排帧方式。
 3. 查看**本局**显示的实际输入和引擎。如果接管后仍缺少所选算法需要的输入，就只显示基础帧。要换回原来的模式，选择 **Nexus FG**，关闭游戏内补帧并重启。
 
@@ -1815,9 +1815,9 @@ DX12 下，四种游戏原生输入均已实测 Intel XeSS-FG 3×。DX11 和 Vul
 
 使用 **DLSS-G → Intel XeSS-FG** 时，**用 XeLL 替代 Reflex（实验性）**默认关闭。要体验此选项，请打开它，同时在游戏里开启 NVIDIA Reflex，然后重启游戏。PC 延迟统计照常。《巫师 3》对照实测未观察到延迟下降。XeLL 不使用 Reflex Boost；游戏通过 Reflex 自行限帧时，仍由 Reflex 等待。
 
-**《巫师 3》** 开启游戏自带的 XeSS-FG 后仍无插帧时，先在 Nexus 的**补帧算法**中选 **XeSS-FG**。开发版需展开**补帧输入（高级）**。如果**补帧输入**中列出了 **XeSS-FG**，选中它，在 Nexus 开启补帧并重启游戏。
+**《巫师 3》** 开启游戏自带的 XeSS-FG 后仍无插帧时，先在 Nexus 的**补帧算法**中选 **XeSS-FG**。v3.0.0 需展开**补帧输入（高级）**。如果**补帧输入**中列出了 **XeSS-FG**，选中它，在 Nexus 开启补帧并重启游戏。
 
-**使用游戏的运动矢量和深度。** 开发版在 DirectX 上使用 **XeSS-FG** 或 **AMD FSR FG** 时，可利用与画面匹配的游戏输入。Nexus 分别检查运动和深度，缺少运动时可自动估算。在[场景数据](#zh-scene-feed)中核对实际来源。NVIDIA VFG 使用前后两帧画面，无需运动矢量和深度。
+**使用游戏的运动矢量和深度。** v3.0.0 在 DirectX 上使用 **XeSS-FG** 或 **AMD FSR FG** 时，可利用与画面匹配的游戏输入。Nexus 分别检查运动和深度，缺少运动时可自动估算。在[场景数据](#zh-scene-feed)中核对实际来源。NVIDIA VFG 使用前后两帧画面，无需运动矢量和深度。
 
 DX12 下，Nexus 会检查哪个场景对应主画面。后处理让来源难以追踪时，可通过比对画面确认，对同一来源短暂复用匹配结果。运动和深度仍须与当前帧对应。
 
@@ -1915,7 +1915,7 @@ A/B 示例需要 310.9.16.0，其他兼容运行时也可使用同模型两层�
 
 ##### 逐层处理位置
 
-开发版的**超分前、超分后**分别对应 v2.3.0 的 **Render、Upscaled**。在支持的 DX11 Bridge／DX12 路径，可尝试**超分前（A）→ 游戏 DLSS SR／DLAA → 超分后（B）**。
+v3.0.0 的**超分前、超分后**分别对应 v2.3.0 的 **Render、Upscaled**。在支持的 DX11 Bridge／DX12 路径，可尝试**超分前（A）→ 游戏 DLSS SR／DLAA → 超分后（B）**。
 
 1. 开启游戏兼容的 DLSS SR／DLAA，将画质页处理位置设为 **超分前**，叠层数设为 **2**。
 2. 第 1 层选 A；第 2 层阶段选 **超分后**、模型选 B，按需分别设置外观与结果。
@@ -2112,10 +2112,10 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 | 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |
-| 帧生成 | 开发版官方方案**开**，v2.3.0 **关** | 在兼容窗口中，Nexus 可在游戏帧之间插帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
-| [场景感知（Scene Feed）](#zh-scene-feed)（开发版） | **开**／关 | 搜索游戏资源，支持运动重建及兼容的 TAA 或内嵌 FSR 2 替换。关闭后仍可使用直接输入和光流估算。 |
-| [渲染分辨率](#zh-unified-sr)（开发版） | **跟随游戏**／**自动**／画质档／自定义比例 | 支持控制尺寸时可调。进入场景后核对宽、高两轴的实际比例。 |
-| [补帧输入](#zh-frame-generation) | 开发版默认**自动**，v2.3.0 默认 **Nexus FG** | 高级选项可指定 Nexus FG 或受支持的游戏协议（DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）。更改入口后重启。 |
+| 帧生成 | v3.0.0 官方方案**开**，v2.3.0 **关** | 在兼容窗口中，Nexus 可在游戏帧之间插帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
+| [场景感知（Scene Feed）](#zh-scene-feed)（v3.0.0） | **开**／关 | 搜索游戏资源，支持运动重建及兼容的 TAA 或内嵌 FSR 2 替换。关闭后仍可使用直接输入和光流估算。 |
+| [渲染分辨率](#zh-unified-sr)（v3.0.0） | **跟随游戏**／**自动**／画质档／自定义比例 | 支持控制尺寸时可调。进入场景后核对宽、高两轴的实际比例。 |
+| [补帧输入](#zh-frame-generation) | v3.0.0 默认**自动**，v2.3.0 默认 **Nexus FG** | 高级选项可指定 Nexus FG 或受支持的游戏协议（DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）。更改入口后重启。 |
 | 补帧算法／输出方式 | NVIDIA VFG、XeSS-FG、DLSS-G、Frayxel-FG或 AMD FSR FG | 选好算法后，如需更改输出方式，直接在算法下方选择，重启生效。旧版使用独立的引擎和模型菜单。 |
 | XeSS-FG：Tensor Core 加速 | 兼容硬件上默认**开** | 位于输出设置下方；在兼容的 NVIDIA RTX 显卡且运行库匹配时加速受支持的运算。老配置升级时会开启一次，之后可自行关闭并保留选择。重启生效。 |
 | 运动估算器 | **NVIDIA光流**／AMD光流 | 游戏运动矢量不可用时选择估算器。AMD 适用于兼容显卡。菜单分别保存各估算器的设置；**运动矢量**分开显示 NR 和独立补帧已确认的来源。 |
@@ -2126,19 +2126,19 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | 保留 HUD | **开** | 请求模型修正已经包含 HUD 的呈现帧，HUD 仍有变化时可改用 Upscaled。 |
 | 帧编码 | **Auto**／SDR／HDR10／scRGB | Auto 根据交换链色彩空间证据判断，只有错误声明时才覆盖。 |
 | HDR 纸白 | **0**，**0–1000 nits** | 0 跟随已加载且进行色调映射的 RenoDX HDR Mod 的游戏亮度，否则用 Windows SDR 内容亮度；正数覆盖。 |
-| 补帧时的 NR 处理策略 | 开发版官方方案选**游戏帧**／每帧 | 游戏帧会跳过已识别的重复输入。每帧处理普通呈现入口收到的每一帧。另见[补帧](#zh-estimated-guides-and-fg)。 |
+| 补帧时的 NR 处理策略 | v3.0.0 官方方案选**游戏帧**／每帧 | 游戏帧会跳过已识别的重复输入。每帧处理普通呈现入口收到的每一帧。另见[补帧](#zh-estimated-guides-and-fg)。 |
 | 帧生成检测 | **Auto**；Stable timing／稳定时序；Legacy timing／旧版时序 | Auto 优先读取声明倍率，缺失则稳定时序估计；稳定时序忽略声明；旧版时序用于兼容。 |
 
-在 **v2.3.0** 中，关闭**光流估算**会隐藏估算器和 **DLAA（估算运动）**。开发版按需估算运动。各引擎的输入要求见[补帧设置](#zh-frame-generation)。
+在 **v2.3.0** 中，关闭**光流估算**会隐藏估算器和 **DLAA（估算运动）**。v3.0.0 按需估算运动。各引擎的输入要求见[补帧设置](#zh-frame-generation)。
 
-开发版按启用功能的需要运行运动估算。关闭场景感知后，匹配的游戏数据和既有估算仍可使用。只有允许固定平面深度的算法才会使用该兜底。
+v3.0.0 按启用功能的需要运行运动估算。关闭场景感知后，匹配的游戏数据和既有估算仍可使用。只有允许固定平面深度的算法才会使用该兜底。
 
 运动设置将**NVIDIA光流**列在**AMD光流**之前；NVIDIA 光流的分析尺寸、源比例、宽度、输出网格、时序提示和档位均以「NVIDIA光流」开头。已保存设置和设备兼容规则仍然有效。
 
 
 有效的游戏深度优先。只缺深度时，符合其余条件的帧使用覆盖整个有效区的固定平面。旧配置保存的估深选项不再生效。
 
-开发版官方方案请求仅处理游戏帧。升级保留原有策略。已有可用的 Render／Upscaled 或 Pre-FG 入口时，可先增强游戏帧，再由原有后续流程交付；只有最终呈现可用的场景继续保留每帧兼容。游戏帧选项与 x2 分别设置，不会自动开启隔帧复用。旧 INI 缺少 `NRPresentFrames` 时仍取 `0`，显式 `0/1` 按原义读取。部分共享预设不含此键时保留当前选择，Full 预设中的显式 `0` 可恢复每帧；退回旧版也沿用相同键和值。
+v3.0.0 官方方案请求仅处理游戏帧。升级保留原有策略。已有可用的 Render／Upscaled 或 Pre-FG 入口时，可先增强游戏帧，再由原有后续流程交付；只有最终呈现可用的场景继续保留每帧兼容。游戏帧选项与 x2 分别设置，不会自动开启隔帧复用。旧 INI 缺少 `NRPresentFrames` 时仍取 `0`，显式 `0/1` 按原义读取。部分共享预设不含此键时保留当前选择，Full 预设中的显式 `0` 可恢复每帧；退回旧版也沿用相同键和值。
 
 #### 基础分辨率与上采样
 
@@ -2349,7 +2349,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 
 先保存喜欢的方案，需要时导出备份。只想重调一页用该页**恢复默认**；全面重来用**高级 → 恢复全部默认**并确认。
 
-画质页和叠层页的**恢复默认**都会恢复标准均衡方案，使用 NR 单层、67% 工作分辨率、模型 B 和默认风格，解除当前槽关联并保留六个已保存方案。v2.3.0 还会恢复超分与 HDR 的默认设置，开发版重置 NR 时保留超分、场景感知、补帧和 HDR。高级页恢复兼容、按键与界面。只有想更改已存方案时，才勾选**恢复全部官方方案**或**清空全部自定义方案**。全部恢复将主题改回 Cyber Neon，保留独立库和其他游戏。保留的支持例外见[高级说明](#zh-reset-details)。
+画质页和叠层页的**恢复默认**都会恢复标准均衡方案，使用 NR 单层、67% 工作分辨率、模型 B 和默认风格，解除当前槽关联并保留六个已保存方案。v2.3.0 还会恢复超分与 HDR 的默认设置，v3.0.0 重置 NR 时保留超分、场景感知、补帧和 HDR。高级页恢复兼容、按键与界面。只有想更改已存方案时，才勾选**恢复全部官方方案**或**清空全部自定义方案**。全部恢复将主题改回 Cyber Neon，保留独立库和其他游戏。保留的支持例外见[高级说明](#zh-reset-details)。
 
 “重置 NR Feature”重建运行状态；“恢复默认”重置保存设置；“恢复官方默认”只恢复所选官方方案。
 
@@ -2402,7 +2402,7 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 
 #### 呈现和补帧前的 NR 输入
 
-NR 可使用呈现或补帧前对应阶段提供的输入。请在**诊断**中查看实际路径，开发版可在[场景数据](#zh-scene-feed)中查看实际输入。已有的补帧功能仍通过游戏或相应工具设置。
+NR 可使用呈现或补帧前对应阶段提供的输入。请在**诊断**中查看实际路径，v3.0.0 可在[场景数据](#zh-scene-feed)中查看实际输入。已有的补帧功能仍通过游戏或相应工具设置。
 
 **两路画面共用双 Pass 结果（实验功能）。** 在 DX12 HDR10 下使用原生 DLSS 帧生成时，将两个 Pass 都设为 **Present**，**Pre-FG** 保持**自动**。NR Nexus 确认两路来自同一场景，并验证游戏的 HUD 混合方式后，只对无 HUD 画面执行一组双 Pass。补帧使用这份结果，显示的游戏帧在此基础上合回原有 HUD，包括半透明部分。每张游戏帧的模型调用由四次减至两次。首次校准期间或无法匹配时，两路仍各自处理。
 
@@ -2433,7 +2433,7 @@ GPU A/B 每组收集 16 有效样本，开始／重建后 1 秒稳定期、10 �
 
 - 共享库默认 `%LOCALAPPDATA%\NR Nexus\Presets\`；槽位按游戏存于 `%LOCALAPPDATA%\NR Nexus\Profiles\<32hex-id>\slots.json`。备份／迁移前正常退出。
 - **画质**含基础模型、外观、结果、第 1 层位置与尺寸及上采样。**画质＋叠层**增加已启用的层。**完整备份**还包括停用层和允许的兼容、通用设置。跨游戏优先分享画质范围。导入备份前检查兼容选项，改动启动期 Hook 后请重启。
-- **开发版。** [六个全链路槽位](#zh-game-preset)可一起保存 NR 各层、超分、场景感知、运动估算和补帧。导入旧版部分配置时，缺失的设置保持不变。旧字段 `NRPresentGuides`（0、1、2）仅供文件往返，不影响处理。直接按**画质＋叠层**导出槽位也会保留停用层。
+- **v3.0.0。** [六个全链路槽位](#zh-game-preset)可一起保存 NR 各层、超分、场景感知、运动估算和补帧。导入旧版部分配置时，缺失的设置保持不变。旧字段 `NRPresentGuides`（0、1、2）仅供文件往返，不影响处理。直接按**画质＋叠层**导出槽位也会保留停用层。
 - 恢复完整备份时，勾选**包含游戏兼容性设置**可应用保存的游戏设置。缺键一般保留当前值。旧版已生效的光流 DLAA 会迁移到**DLSS 超分 → 原生抗锯齿 / DLAA**。单独留存的未生效 DLAA 请求不会开启超分。[字段和迁移说明](PRESET_FORMAT.md)
 - 只导出允许设置及元数据，不含日志、截图、存档、报告上传设置或其他 Add-on 配置。文件在本机验证和应用；用普通本地目录，网络路径、重解析点和硬链接会被拒绝。
 - 清空槽位保留当前运行配置和库文件；删除库文件须确认。损坏、只读或未来格式数据受保护，先备份并解决提示问题。
