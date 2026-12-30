@@ -7,18 +7,18 @@ inline constexpr char kNexusReleaseHighlightsJson[] = R"NEXUS_JSON({
   "version": "3.0.0",
   "locales": {
     "en": [
-      "Scene Feed shares motion and depth with neural rendering, unified DLSS SR and compatible frame generation.",
+      "Scene Feed shares motion and depth with neural rendering, unified DLSS SR and compatible frame generation. Thanks to Michael Robles (MFG Unlocker) and ImDreamt (RenoDX MFG Unlock).",
       "Six full-pipeline profiles, a redesigned six-page Settings Center, customizable F10 monitor and controller navigation.",
       "New optional lightweight, portable NR Nexus Manager offers one-click installation, updates, removal and offline configuration. RHI remains the recommended installation method.",
-      "Shared game knowledge and anonymous one-click contribution with private review.",
-      "Frayxel-FG 0.9.1 with Edge V4, cached composition and optional enhanced HUD protection."
+      "Shared game knowledge base with one-click anonymous contributions of privacy-filtered data to improve image quality, performance and game compatibility.",
+      "Frayxel-FG 0.9.1 with Edge V4, cached composition and optional enhanced HUD protection. Thanks to shiquc (Frayxel)."
     ],
     "zh-Hans": [
-      "场景感知统一为神经渲染、DLSS 超分和兼容补帧提供运动与深度。",
+      "场景感知统一为神经渲染、DLSS 超分和兼容补帧提供运动与深度。感谢 Michael Robles（MFG Unlocker）与 ImDreamt（RenoDX MFG Unlock）。",
       "六个全链路方案、全新六页设置中心、自定义 F10 监视器与手柄导航。",
       "新增可选的轻量化便携 NR Nexus Manager，支持一键安装、更新、卸载及离线配置。仍推荐通过 RHI 安装。",
-      "共享游戏知识库及匿名一键贡献，私有待审。",
-      "Frayxel-FG 0.9.1：Edge V4、缓存合成及可选增强 HUD 保护。"
+      "共享游戏知识库，支持一键匿名贡献脱敏数据，共同改善画质、性能与游戏兼容性。",
+      "Frayxel-FG 0.9.1：Edge V4、缓存合成及可选增强 HUD 保护。感谢 Frayxel 作者 shiquc。"
     ]
   }
 })NEXUS_JSON";
