@@ -5,11 +5,13 @@ param(
     [string]$ShaderIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.include'),
     [hashtable]$ReusableSuites = @{},
     [hashtable]$ReusableIndependentCases = @{},
-    [string]$ResumeFrom,
+    [switch]$PlanOnly,
+    [string[]]$ResumeFrom,
     [switch]$RefreshChangedInputs,
     [string]$UiRefreshOriginCommit,
-    [string]$PartialAllCheckpoint,
+    [string[]]$PartialAllCheckpoint,
     [hashtable]$PartialAllSetup = @{},
+    [hashtable]$PartialAllProofs = @{},
     [string]$ReShadeArchivePath,
     [string]$ReShadeV3Directory,
     [string]$ReShadeV4Directory,
@@ -25,7 +27,8 @@ $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1')
 . (Join-Path $PSScriptRoot 'release-ui-cache.ps1')
 . (Join-Path $PSScriptRoot 'release-all-resume.ps1')
-$OutputDirectory = Initialize-TestOutput $OutputDirectory
+$resumeCandidates = @($ResumeFrom | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -Unique)
+$ResumeFrom = if ($resumeCandidates.Count) { $resumeCandidates[0] }
 $previousCl = $env:CL
 $outcome = 'Failed'
 $policySuites = @('edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution')
@@ -62,6 +65,14 @@ $adaptiveContractReceipts = @{
     )
     'nr-edit-reuse-xefg-contracts'='^ADAPTIVE_DELIVERY_XEFG evidence=WARP\+MOCK rejected_proxy=1 restored_anchor=1 late_receipt=ignored$'
 }
+if ($PlanOnly) {
+    $registration = Get-ReleaseParityRegistration -SourceRoot $repo -AllowPending
+    $parityCases = @($registration.rows | ForEach-Object { $_.cases })
+    $fg = @($parityCases | Where-Object { $_.suite -ceq 'fg-native' -and $_.log -cne 'adaptive-inline' } | ForEach-Object name)
+    $bridge = @($parityCases | Where-Object suite -CEQ 'bridge-motion' | ForEach-Object name | Select-Object -Unique)
+    return @{suites=@($suites + 'profiles' + 'bridge-motion' | Select-Object -Unique);fgCases=@(@($independentCases.Keys) + $fg | Select-Object -Unique);bridgeCases=$bridge}
+}
+$OutputDirectory = Initialize-TestOutput $OutputDirectory
 $summary = [ordered]@{ schema='nr-nexus-ci-core/1'; status='Running'
     sourceCommit=(& git --no-optional-locks -C $repo rev-parse HEAD)
     sourceTree=(& git --no-optional-locks -C $repo rev-parse 'HEAD^{tree}')
@@ -125,7 +136,7 @@ function Assert-CoreFgReceipt($Case, [string]$Log, [string]$Variant) {
 }
 
 function Resume-CoreParityFinalization {
-    param([string]$PriorDirectory, [string]$Repository, $CurrentContext, $Registration, [hashtable]$Partial, [hashtable]$CompileInputs)
+    param([string]$PriorDirectory, [string]$Repository, $CurrentContext, $Registration, [hashtable[]]$Partial, [hashtable]$CompileInputs)
     if (!$PriorDirectory) { return }
     Assert-TestArtifactPath $PriorDirectory
     $priorPath = Join-Path $PriorDirectory 'result.json'
@@ -477,7 +488,8 @@ try {
     }
     # Profile persistence uses a second process to verify the saved slots.
     # Keep these CPU receipts separate from the two monitor-session builds.
-    $profileDirectory = Read-ReleaseAllPassedSuite $partialAll 'profiles' $partialVerified
+    $profileDirectory = $ReusableSuites['profiles']
+    if ($profileDirectory -and (!(Test-Path -LiteralPath (Join-Path $profileDirectory 'artifact-lifecycle.json')) -or (Get-Content -LiteralPath (Join-Path $profileDirectory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json).status -cne 'Passed')) { $profileDirectory = $null }
     if (!$profileDirectory) {
         $profileDirectory = Join-Path $OutputDirectory 'profiles'
         & (Join-Path $repo 'tests/run-profile-store-tests.ps1') -OutputDirectory $profileDirectory
@@ -489,7 +501,7 @@ try {
     }
     # A changed-input refresh must use per-suite validation and recompilation
     # rather than requiring the old, complete Core proof to remain equivalent.
-    $finalization = if (!$RefreshChangedInputs) { Resume-CoreParityFinalization $ResumeFrom $repo $buildContext $registration $partialAll $compileInputs }
+    $finalization = if (!$RefreshChangedInputs) { try { Resume-CoreParityFinalization $ResumeFrom $repo $buildContext $registration $partialAll $compileInputs } catch { Write-Host "Using per-case parity evidence: $($_.Exception.Message)" } }
     if ($finalization) {
         $summary['finalizationOrigin'] = @{directory=$ResumeFrom;sourceCommit=$finalization.previous}
         $summary['reusedSuites'] = $finalization.ordinary
@@ -534,8 +546,8 @@ try {
     $summary['lookAccumulation'] = $accumulationResult
     $summary['lookAccumulation']['receipt'] = Get-CoreCaseReceipt 'look-accumulation' $accumulationLog         '^PASS NR edit accumulation: CPU motion/publication and [1-9][0-9]* WARP shader cases\. No NGX or game\.$'
     function Get-CoreOrdinaryContext([string]$Suite, [string]$Directory, $DefaultContext) {
-        if ($partialAll -and $Directory -ieq (Read-ReleaseAllPassedSuite $partialAll $Suite $partialVerified)) {
-            $suiteOrigin = Get-ReleaseAllSuiteOrigin $partialAll $Suite
+        if ($partialAll -and $ReusableSuites[$Suite] -ieq $Directory -and ($suiteOrigin = @($partialAll | Where-Object { (Join-Path $_.path $Suite) -ieq $Directory } | Select-Object -First 1))) {
+            $suiteOrigin = $suiteOrigin[0]
             $tree = (& git --no-optional-locks -C $repo rev-parse "$($suiteOrigin.commit)^{tree}").Trim()
             return Get-ReleaseUiPriorBuildContext $DefaultContext @{commit=$suiteOrigin.commit;tree=$tree}
         }
@@ -554,7 +566,7 @@ try {
     $needed = @(foreach ($suite in $suites) {
         $ordinary[$suite] = Join-Path $suiteOutput $suite
         $candidate = if ($priorOrdinary[$suite]) { $priorOrdinary[$suite] } elseif ($ResumeFrom) { Join-Path $ResumeFrom "suites/$suite" }
-        $candidates = @($ReusableSuites[$suite], $candidate) | Where-Object { $_ } | Select-Object -Unique
+        $candidates = @($ReusableSuites[$suite], $candidate) + @($resumeCandidates | ForEach-Object { $mapPath=Join-Path $_ 'ordinary-origins.json'; if (Test-Path -LiteralPath $mapPath) { (Get-Content -LiteralPath $mapPath -Raw | ConvertFrom-Json -AsHashtable)[$suite] }; Join-Path $_ "suites/$suite" }) | Where-Object { $_ } | Select-Object -Unique
         foreach ($candidate in $candidates) {
             $directory = [IO.Path]::GetFullPath($candidate)
             Assert-TestArtifactPath $directory
@@ -562,11 +574,19 @@ try {
             $inputsPath = Join-Path $directory 'inputs.json'
             # Legacy runner receipts are validated by the same partial-All
             # reader, including their original input/output hashes and logs.
-            if ($suite -cin @('config','constants','lifecycle') -and $partialAll -and
-                $directory -ieq (Read-ReleaseAllPassedSuite $partialAll $suite $partialVerified)) {
-                $ordinary[$suite] = $directory
-                $reusedSuites[$suite] = $directory
-                break
+            if ($suite -cin @('config','constants','lifecycle') -and $ReusableSuites[$suite] -ieq $directory -and (Test-Path -LiteralPath (Join-Path $directory 'artifact-lifecycle.json'))) {
+                $state = Get-Content -LiteralPath (Join-Path $directory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+                if ($state.status -ceq 'Passed' -and (Test-ReleaseAllRunEvidence $directory $suite $state.sourceCommit)) {
+                    if ($suite -cin @('config','constants')) {
+                        $map = Get-Content -LiteralPath (Join-Path $directory 'input-hashes.json') -Raw | ConvertFrom-Json -AsHashtable
+                        $entries = @($map.GetEnumerator() | ForEach-Object { @{path=$_.Key;sha256=$_.Value} })
+                        if (!(Test-ReleaseAllManifestInputs $entries $partialVerified $null)) { continue }
+                    } else {
+                        $entries = @(Get-Content -LiteralPath (Join-Path $directory 'outputs.json') -Raw | ConvertFrom-Json -AsHashtable)
+                        if (!(Test-ReleaseAllManifestInputs $entries $partialVerified $null)) { continue }
+                    }
+                    $ordinary[$suite] = $directory; $reusedSuites[$suite] = $directory; break
+                }
             }
             $marker = Join-Path $directory 'artifact-lifecycle.json'
             if (!(Test-Path -LiteralPath $marker -PathType Leaf) -or
@@ -579,9 +599,9 @@ try {
             $buildEvidenceContext = $buildContext
             $sourceMatched = $state.sourceCommit -ceq $summary.sourceCommit
             $verifiedPartialSuite = $false
-            if (!$sourceMatched -and $partialAll -and
-                $directory -ieq (Read-ReleaseAllPassedSuite $partialAll $suite $partialVerified)) {
-                $suiteOrigin = Get-ReleaseAllSuiteOrigin $partialAll $suite
+            if (!$sourceMatched -and $partialAll -and $ReusableSuites[$suite] -ieq $directory -and ($suiteOrigin = @($partialAll | Where-Object { (Join-Path $_.path $suite) -ieq $directory } | Select-Object -First 1))) {
+                $suiteOrigin = $suiteOrigin[0]
+                if (!$PartialAllProofs[$suite] -or $directory -ine (Read-ReleaseAllPassedSuite -Origin $partialAll -Suite $suite -Verified $partialVerified -Proof $PartialAllProofs[$suite] -SelectedPath $directory)) { continue }
                 if ($state.sourceCommit -cne $suiteOrigin.commit) { throw "Unverified partial suite source: $suite." }
                 $priorTree = (& git --no-optional-locks -C $repo rev-parse "$($suiteOrigin.commit)^{tree}").Trim()
                 $buildEvidenceContext = Get-ReleaseUiPriorBuildContext $buildContext @{commit=$suiteOrigin.commit;tree=$priorTree}
@@ -604,10 +624,8 @@ try {
             if ($state.status -ceq 'Passed' -and $sourceMatched -and
                 $result.suite -ceq $suite -and $result.build -ceq 'passed' -and $result.run -ceq 'passed' -and $explicitOff) {
                 $manifest = Get-Content -LiteralPath $inputsPath -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
-                $inputChanged = @(if (!$verifiedPartialSuite) { $manifest | Where-Object {
-                    (Get-FileHash -LiteralPath $_.path).Hash -cne $_.sha256
-                } })
-                if (@($manifest).Count -and !$inputChanged.Count) {
+                $manifestOrigin = if ($verifiedPartialSuite) { $suiteOrigin } else { @{commit=$state.sourceCommit} }
+                if (@($manifest).Count -and (Test-ReleaseAllManifestInputs @($manifest) $partialVerified $manifestOrigin $inputsPath)) {
                     # Targeted runs share the suite executable and can omit registered output paths.
                     if ($suite -cin @('standalone-xefg','standalone-vfg')) {
                         try {
@@ -656,30 +674,47 @@ try {
     $executable = Join-Path $fg 'fg_native_tests.exe'
     $executableHash = (Get-FileHash -LiteralPath $executable).Hash
     $caseDirectories = @{}
-    $inputs = @(Get-Content -LiteralPath (Join-Path $fg 'inputs.json') -Raw | ConvertFrom-Json)
+    $caseLogs = @{}
+    $fgManifest = Join-Path $fg 'inputs.json'
+    $inputs = @(Get-Content -LiteralPath $fgManifest -Raw | ConvertFrom-Json -AsHashtable)
+    $fgOrigin = @($partialAll | Where-Object { (Join-Path $_.path 'fg-native') -ieq $fg } | Select-Object -First 1)
+    $fgOrigin = if ($fgOrigin) { $fgOrigin[0] } else { @{commit=$summary.sourceCommit} }
     $summary['adaptiveInlineReceipt'] = Get-CoreCaseReceipt 'adaptive-inline' (Join-Path $fg 'adaptive-inline.stdout.log') `
         '^PASS case=adaptive-inline evidence=WARP\+MOCK dev=0$'
     $summary['adaptiveFgServiceReceipt'] = Get-CoreCaseReceipt 'adaptive-fg-service' (Join-Path $fg 'adaptive-fg-service.stdout.log') `
         '^PASS adaptive single/dual-color two-Pass Service evidence=WARP\+MOCK frames=[0-9]+ source_successes=[0-9]+ model_calls=[0-9]+ preparation_calls=[0-9]+ preparation_failures=[0-9]+$'
     foreach ($case in $independentCases.Keys) {
-        foreach ($input in $inputs) {
-            if ((Get-FileHash -LiteralPath $input.path).Hash -cne $input.sha256) { throw "Core input changed: $($input.path)" }
-        }
+        if (!(Test-ReleaseAllManifestInputs $inputs $partialVerified $fgOrigin $fgManifest)) { throw 'Core FG input changed.' }
         $reuse = $ReusableIndependentCases[$case]
-        $reused = ($reuse -and $reuse.executableSha256 -ceq $executableHash)
+        if (!$reuse) {
+            $identity = (Get-Content -LiteralPath (Join-Path $fg 'result.json') -Raw | ConvertFrom-Json -AsHashtable).buildIdentity
+            $log = Join-Path $fg "$case.stdout.log"
+            if ($identity.cases -ccontains $case -and $identity.mode -ceq 'Off' -and $identity.softwareOnly -and (Test-Path -LiteralPath $log -PathType Leaf)) {
+                $reuse = @{logs=$fg;directSuiteLog=$true;stdout=$log;stdoutSha256=(Get-FileHash -LiteralPath $log).Hash;executableSha256=$identity.executableSha256;inputsSha256=$identity.inputsSha256;arguments=@("--$case")}
+            }
+        }
+        $reused = ($reuse -and $reuse.executableSha256 -ceq $executableHash -and $reuse.inputsSha256 -ceq (Get-FileHash -LiteralPath $fgManifest).Hash -and @($reuse.arguments).Count -eq 1 -and $reuse.arguments[0] -ceq "--$case")
         if ($reused) {
             $directory = [IO.Path]::GetFullPath($reuse.logs)
             Assert-TestArtifactPath $directory
             $state = Get-Content -LiteralPath (Join-Path $directory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
-            if ($state.status -cne 'Passed' -or $state.sourceCommit -cne $summary.sourceCommit) {
-                throw "Reused core case lacks a successful current-source run: $case"
+            if ($reuse['directSuiteLog']) {
+                $suiteIdentity = (Get-Content -LiteralPath (Join-Path $directory 'result.json') -Raw | ConvertFrom-Json -AsHashtable).buildIdentity
+                if ($directory -ine $fg -or $suiteIdentity.cases -cnotcontains $case -or $suiteIdentity.mode -cne 'Off' -or !$suiteIdentity.softwareOnly -or $reuse.stdout -ine (Join-Path $directory "$case.stdout.log") -or (Get-FileHash -LiteralPath $reuse.stdout).Hash -cne $reuse.stdoutSha256) { throw "Reused FG suite case differs: $case" }
+            } else {
+            $checkpoint = Get-Content -LiteralPath (Join-Path $directory 'checkpoint.json') -Raw | ConvertFrom-Json -AsHashtable
+            if ($state.status -cne 'Passed' -or $checkpoint.identity -cne $reuse.checkpointIdentity -or $checkpoint.sourceCommit -cne $reuse.sourceCommit) {
+                throw "Reused core case lacks a matching successful invocation: $case"
+            }
+            foreach ($name in 'test.stdout.log','test.stderr.log') { if ((Get-FileHash -LiteralPath (Join-Path $directory $name)).Hash -cne $checkpoint.logs[$name]) { throw "Reused case log changed: $case" } }
             }
         } else {
             $directory = Initialize-TestOutput (Join-Path $OutputDirectory $case)
             Invoke-TestProcess $executable $directory 'test' @("--$case") -TimeoutMilliseconds 180000
         }
         $caseDirectories[$case] = $directory
-        $stdout = Join-Path $directory 'test.stdout.log'
+        $stdout = if ($reused -and $reuse['directSuiteLog']) { $reuse.stdout } else { Join-Path $directory 'test.stdout.log' }
+        $caseLogs[$case] = $stdout
         $receipt = Get-CoreCaseReceipt $case $stdout $independentCases[$case]
         $caseResult = @{name=$case;status='Passed';receipt=$receipt;logs=$directory;reused=[bool]$reused
             evidence=$(if ($case -eq 'private-streamline-retirement') { 'CPU+MOCK' }
@@ -697,9 +732,7 @@ try {
     $summary['presentFrameTrace'] = & (Join-Path $PSScriptRoot 'check-present-frame-traces.ps1') `
         -OrdinaryLog (Join-Path $caseDirectories['nr-edit-reuse-present-contracts'] 'test.stdout.log') `
         -XefgLog (Join-Path $caseDirectories['nr-edit-reuse-xefg-contracts'] 'test.stdout.log')
-    foreach ($input in $inputs) {
-        if ((Get-FileHash -LiteralPath $input.path).Hash -cne $input.sha256) { throw "Core input changed: $($input.path)" }
-    }
+    if (!(Test-ReleaseAllManifestInputs $inputs $partialVerified $fgOrigin $fgManifest)) { throw 'Core FG input changed.' }
 
     $bridgeOutput = Join-Path $OutputDirectory 'bridge-suites'
     $bridge = Join-Path $bridgeOutput 'bridge-motion'
@@ -712,7 +745,43 @@ try {
             $uiPairs['bridge-motion'] = $pair
         }
     }
-    if (!$uiPairs['bridge-motion']) {
+    $bridgeCaseLogs = @{}
+    if (!$uiPairs['bridge-motion'] -and $ReusableSuites['bridge-motion']) {
+        $candidate = [IO.Path]::GetFullPath($ReusableSuites['bridge-motion'])
+        Assert-TestArtifactPath $candidate
+        try {
+            $state = Get-Content -LiteralPath (Join-Path $candidate 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+            $result = Get-Content -LiteralPath (Join-Path $candidate 'result.json') -Raw | ConvertFrom-Json -AsHashtable
+            $identity = $result.buildIdentity
+            $manifest = Join-Path $candidate 'inputs.json'
+            $origin = if ($state.sourceCommit -ceq $summary.sourceCommit) { @{commit=$state.sourceCommit} } else {
+                @($partialAll | Where-Object { (Join-Path $_.path 'bridge-motion') -ieq $candidate } | Select-Object -First 1)[0]
+            }
+            if ($origin -and $state.status -ceq 'Passed' -and $result.run -ceq 'passed' -and $identity.mode -ceq 'Off' -and $identity.softwareOnly -eq $true -and
+                (Get-FileHash -LiteralPath (Join-Path $candidate $identity.executable)).Hash -ceq $identity.executableSha256 -and
+                (Get-FileHash -LiteralPath $manifest).Hash -ceq $identity.inputsSha256 -and
+                (Test-ReleaseAllManifestInputs @(Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json -AsHashtable) $partialVerified $origin $manifest)) {
+                $bridge = $candidate
+                $exe = Join-Path $bridge $identity.executable
+                foreach ($name in $pairedBridgeCases) {
+                    $case = @($parityCases | Where-Object { $_.suite -ceq 'bridge-motion' -and $_.name -ceq $name })[0]
+                    $log = Join-Path $bridge "$($case.log).stdout.log"
+                    if ($identity.cases -ccontains $name -and (Test-Path -LiteralPath $log -PathType Leaf)) {
+                        Assert-CoreFgReceipt $case $log '0'
+                    } else {
+                        $directory = Initialize-TestOutput (Join-Path $OutputDirectory "bridge-case-$name")
+                        Invoke-TestProcess $exe $directory 'test' @('--warp',"--$name") -TimeoutMilliseconds 180000
+                        $log = Join-Path $directory 'test.stdout.log'
+                        Assert-CoreFgReceipt $case $log '0'
+                        Complete-TestOutput $directory
+                    }
+                    $bridgeCaseLogs[$name] = $log
+                }
+                $summary['reusedBridgeBuild'] = @{directory=$bridge;sourceCommit=$state.sourceCommit;executableSha256=$identity.executableSha256;cases=$bridgeCaseLogs}
+            }
+        } catch { throw "Reusable Bridge evidence failed validation: $($_.Exception.Message)" }
+    }
+    if (!$uiPairs['bridge-motion'] -and !$bridgeCaseLogs.Count) {
         & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite bridge-motion -BridgeCase $pairedBridgeCases -DevControlMode Off `
             -SoftwareOnly -UiPreview None -OutputDirectory $bridgeOutput -RetentionMode Standard @compileInputs
     }
@@ -720,7 +789,7 @@ try {
     if ($bridgeResult.suite -cne 'bridge-motion' -or $bridgeResult.build -cne 'passed' -or $bridgeResult.run -cne 'passed') {
         throw 'Bridge production edit reuse requires a passing Bridge build and run.'
     }
-    $bridgeStdout = Join-Path $bridge 'warp-edit-reuse-production.stdout.log'
+    $bridgeStdout = if ($bridgeCaseLogs['edit-reuse-production']) { $bridgeCaseLogs['edit-reuse-production'] } else { Join-Path $bridge 'warp-edit-reuse-production.stdout.log' }
     $bridgeReceipt = Get-CoreCaseReceipt 'bridge-edit-reuse-production' $bridgeStdout `
         '^PASS case=bridge-edit-reuse-production evidence=WARP\+MOCK dev=0$'
     $summary.independent += @{name='bridge-edit-reuse-production';status='Passed';evidence='WARP+MOCK';receipt=$bridgeReceipt
@@ -741,35 +810,38 @@ try {
             $devReused[$suite] = $uiPairs[$suite].on
             continue
         }
-        if ($ResumeFrom) {
-            $candidate = if ($previousDev[$suite]) { $previousDev[$suite] } else { Join-Path $ResumeFrom "dev-suites/$suite" }
+        $candidatePaths = @(foreach ($root in $resumeCandidates) {
+            $originsPath = Join-Path $root 'dev-origins.json'
+            if (Test-Path -LiteralPath $originsPath) { (Get-Content -LiteralPath $originsPath -Raw | ConvertFrom-Json -AsHashtable)[$suite] }
+            Join-Path $root "dev-suites/$suite"
+        }) | Where-Object { $_ } | Select-Object -Unique
+        foreach ($candidate in $candidatePaths) {
             Assert-TestArtifactPath $candidate
             $marker = Join-Path $candidate 'artifact-lifecycle.json'
-            if (Test-Path -LiteralPath $marker -PathType Leaf) {
-                try {
-                    $state = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json -AsHashtable
-                    if ($state.status -ceq 'Passed') {
-                        $candidateContext = if ($completedRefreshContext -and $state.sourceCommit -ceq $completedRefreshContext.commit) {
-                            $completedRefreshContext
-                        } else { $buildContext }
-                        $pair = Assert-ReleaseParityBuildPair $suite $ordinaryBuilds[$suite] $candidate $candidateContext (Get-CoreOrdinaryContext $suite $ordinaryBuilds[$suite] $buildContext)
-                        foreach ($case in @($parityCases | Where-Object suite -CEQ $suite)) {
-                            if ($pair.On.cases -cnotcontains $case.name) { throw "Missing DEV invocation: $($case.name)" }
-                            $log = Join-Path $candidate "$($case.log).stdout.log"
-                            Assert-CoreFgReceipt $case $log '1'
-                        }
-                        if ($suite -ceq 'fg-native') {
-                            $decisionLog = Join-Path $candidate 'native-present-decision.stdout.log'
-                            $null = Get-CoreCaseReceipt 'native-present-decision' $decisionLog '^PASS case=native-present-decision evidence=WARP\+MOCK dev=1$'
-                        }
-                        $devBuilds[$suite] = $candidate
-                        $devReused[$suite] = $candidate
-                        $devReusedContexts[$suite] = $candidateContext
-                        continue
-                    }
-                } catch { Write-Host ('Re-running DEV {0}: {1}' -f $suite,$_.Exception.Message) }
-            }
+            if (!(Test-Path -LiteralPath $marker -PathType Leaf)) { continue }
+            try {
+                $state = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json -AsHashtable
+                if ($state.status -cne 'Passed' -or $state.sourceCommit -cnotmatch '^[0-9a-f]{40}$') { continue }
+                $candidateContext = $buildContext
+                if ($state.sourceCommit -cne $buildContext.commit) {
+                    & git --no-optional-locks -C $repo merge-base --is-ancestor $state.sourceCommit $buildContext.commit
+                    if ($LASTEXITCODE -ne 0) { continue }
+                    $tree = (& git --no-optional-locks -C $repo rev-parse "$($state.sourceCommit)^{tree}").Trim()
+                    $candidateContext = Get-ReleaseUiPriorBuildContext $buildContext @{commit=$state.sourceCommit;tree=$tree}
+                }
+                $pair = Assert-ReleaseParityBuildPair $suite $ordinaryBuilds[$suite] $candidate $candidateContext (Get-CoreOrdinaryContext $suite $ordinaryBuilds[$suite] $buildContext)
+                foreach ($case in @($parityCases | Where-Object suite -CEQ $suite)) {
+                    if ($pair.On.cases -cnotcontains $case.name) { throw "Missing DEV invocation: $($case.name)" }
+                    Assert-CoreFgReceipt $case (Join-Path $candidate "$($case.log).stdout.log") '1'
+                }
+                if ($suite -ceq 'fg-native') {
+                    $null = Get-CoreCaseReceipt 'native-present-decision' (Join-Path $candidate 'native-present-decision.stdout.log') '^PASS case=native-present-decision evidence=WARP\+MOCK dev=1$'
+                }
+                $devBuilds[$suite] = $candidate; $devReused[$suite] = $candidate; $devReusedContexts[$suite] = $candidateContext
+                break
+            } catch { Write-Host ('Re-running DEV {0}: {1}' -f $suite,$_.Exception.Message) }
         }
+        if ($devReused.Contains($suite)) { continue }
         $suite
     })
     $devBuilds | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'dev-origins.json') -Encoding utf8
@@ -828,8 +900,11 @@ try {
             $offDirectory = $ordinaryBuilds[$case.suite]
             $offLogName = "$($case.log).stdout.log"
             if ($case.suite -ceq 'fg-native' -and $independentCases.Contains($case.name)) {
-                $offDirectory = $caseDirectories[$case.name]
-                $offLogName = 'test.stdout.log'
+                $offDirectory = Split-Path -Parent $caseLogs[$case.name]
+                $offLogName = Split-Path -Leaf $caseLogs[$case.name]
+            } elseif ($case.suite -ceq 'bridge-motion' -and $bridgeCaseLogs[$case.name]) {
+                $offDirectory = Split-Path -Parent $bridgeCaseLogs[$case.name]
+                $offLogName = Split-Path -Leaf $bridgeCaseLogs[$case.name]
             } elseif ($pair.Off.cases -cnotcontains $case.name) {
                 throw "Missing ordinary invocation: $($case.suite)/$($case.name)"
             }
