@@ -46559,7 +46559,7 @@ inline bool DrawWelcomeCard() {
       ImGui::TextWrapped("%s", ui::Tr(feature));
     }
     ui::SectionGap();
-    ImGui::TextWrapped("%s", ui::Tr("Start with the Balanced full-chain preset."));
+    ImGui::TextWrapped("%s", ui::Tr(ui::text::kWelcomeStart));
     // The guide deliberately shows both actual bindings, irrespective of the
     // most recent device. Ordinary shortcut labels still follow the device.
     DrawMenuOpenHint();

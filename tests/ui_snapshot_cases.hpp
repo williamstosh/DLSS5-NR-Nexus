@@ -2558,6 +2558,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       frame(); frame();
       check(find("welcome_done").id != 0 && !runtime::ReadWelcomeCompletion(),
             "the first visible Overview shows the full welcome without completing it");
+      const auto has_welcome_text = [&](const char* key) {
+        return std::ranges::any_of(rendered_text, [&](const auto& item) { return item.text == ui::Tr(key); });
+      };
+      for (const char* feature : ui::text::kWelcomeFeatures) {
+        check(has_welcome_text(feature), "the welcome submits each of the seven approved feature descriptions");
+      }
+      check(has_welcome_text(ui::text::kWelcomeStart), "the welcome includes the Balanced recommendation and User Guide");
       click(find("welcome_done"));
       frame(); frame();
       check(runtime::ui_welcomed.load() && runtime::ReadWelcomeCompletion(),

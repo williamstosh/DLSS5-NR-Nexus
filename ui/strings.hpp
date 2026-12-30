@@ -592,15 +592,18 @@ inline constexpr const char* kIssueNoticesTip =
     "Shows NR activation, warning and issue notices on the game screen. "
     "Status and diagnostics stay available in the Nexus menu when notices are off.";
 
-// User-wide welcome: all five feature roles, not only the original NR route.
+// User-wide welcome: the core functions, supported games and accessible controls.
 inline constexpr const char* kWelcomeTitle = "Welcome to " NR_NEXUS_NAME;
 inline constexpr const char* kWelcomeFeatures[] = {
-    "Neural Rendering (NR) enhances details, lighting and textures.",
-    "DLSS Super Resolution (SR) improves clarity and anti-aliasing.",
-    "Frame Generation (FG) increases the displayed frame rate.",
-    "Scene Feed automatically finds game rendering data for more accurate inputs.",
-    "SDR to HDR brings richer brightness and colours.",
+    "Neural Rendering (NR): Enhances details, lighting and textures.",
+    "DLSS Super Resolution (SR): Improves clarity, anti-aliasing and rendering efficiency.",
+    "Frame Generation (FG): Increases the displayed frame rate while balancing smoothness and latency.",
+    "Scene Feed: Automatically identifies game rendering data and uses the shared knowledge base to improve visuals and compatibility.",
+    "SDR to HDR: Brings richer brightness and colours to SDR games.",
+    "Broad compatibility: Supports many DirectX, Vulkan and OpenGL games, including classics.",
+    "Full control: Custom presets, a real-time performance monitor, and complete keyboard, mouse and controller support.",
 };
+inline constexpr const char* kWelcomeStart = "Getting started: We recommend the Balanced preset. Adjust features at any time or open the User Guide to learn more.";
 
 // i18n: end
 }  // namespace text
