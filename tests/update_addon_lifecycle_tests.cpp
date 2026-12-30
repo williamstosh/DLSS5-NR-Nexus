@@ -197,7 +197,7 @@ std::string_view Transfer(const AddonApi& addon) {
 
 void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
   // The direct fullscreen observer attaches last, after the permanent NR,
-  // output and camera callbacks. Its lifecycle is independent of EnableHooks.
+  // output, camera and Scene Feed raster callbacks. Its lifecycle is independent of EnableHooks.
   struct FullscreenRegistration {
     Event event;
     const char* name;
@@ -206,7 +206,7 @@ void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
   };
   constexpr FullscreenRegistration fullscreen_events[] = {
       {Event::init_device, "init_device", 1, 0},
-      {Event::destroy_device, "destroy_device", 2, 1},
+      {Event::destroy_device, "destroy_device", 3, 1},
       {Event::create_swapchain, "create_swapchain", 0, 0},
       {Event::init_swapchain, "init_swapchain", 2, 0},
       {Event::set_fullscreen_state, "set_fullscreen_state", 0, 1},
