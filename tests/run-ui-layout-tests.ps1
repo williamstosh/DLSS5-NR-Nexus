@@ -47,8 +47,9 @@ if ($MonitorSessionMode -eq 'Off') { $arguments += '/UNR_NEXUS_DEV_CONTROL' }
 $arguments += @($projectInputs.Includes | ForEach-Object { "/I$_" })
 $arguments += $sources
 $arguments += @("/Fo$menuDirectory/", "/Fe$menuExecutable", '/link', '/OPT:REF', '/OPT:ICF') + $projectInputs.Libraries
-# The monitor and DEV cases add their fixtures to the menu test's stack.
-if ($MonitorSessionMode -or $DevControlOnly) { $arguments += '/STACK:2097152' }
+# The complete ordinary menu also runs the same large monitor fixtures.
+# Keep the existing 2 MiB test stack in all menu modes.
+$arguments += '/STACK:2097152'
 Register-TestCompilerOutput $OutputDirectory -ObjectPath @($sources | ForEach-Object { Join-Path $menuDirectory ([IO.Path]::GetFileNameWithoutExtension($_) + '.obj') }) -ExecutablePath $menuExecutable
 $arguments | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'menu-arguments.json') -Encoding utf8
 @{ sourceCommit=(& git --no-optional-locks -C $SourceRoot rev-parse HEAD)
