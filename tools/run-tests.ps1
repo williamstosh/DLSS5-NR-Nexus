@@ -207,8 +207,12 @@ $macroSuites = $layerViewSuites + $crossApiSuites + $sceneSuites + @('ui-control
 $isAllRequest = $Suite.Count -eq 1 -and $Suite[0] -ceq 'all'
 # All is the complete software regression entry. The preflight calls this
 # same runner for its ordinary component and consumes its exact receipts.
+$standardAllParameters = @('Suite','SoftwareOnly','OutputDirectory','BuildProject','ShaderIncludeDirectory',
+    'PythonExecutable','VulkanIncludeDirectory','ResumeSoftwareAll','DevControlMode','UiPreview','RetentionMode','SourceRoot','HostRoot')
 if ($isAllRequest -and $SoftwareOnly -and !$OrdinaryAllOnly -and !$BuildOnly -and
     !$NativeCase.Count -and !$BridgeCase.Count -and $DevControlMode -in @('Auto','Off') -and
+    $UiPreview -in @('Auto','None') -and $RetentionMode -eq 'Standard' -and
+    !@($PSBoundParameters.Keys | Where-Object { $_ -notin $standardAllParameters }).Count -and
     $SourceRoot -ieq $repositoryRoot -and $HostRoot -ieq (Join-Path $repositoryRoot '.local/renodx')) {
     $full = @{Mode='Software';OutputDirectory=$OutputDirectory;BuildProject=$BuildProject;ShaderIncludeDirectory=$ShaderIncludeDirectory
         PythonExecutable=$PythonExecutable;VulkanIncludeDirectory=$VulkanIncludeDirectory}
