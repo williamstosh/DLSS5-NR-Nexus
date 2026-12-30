@@ -448,14 +448,26 @@ try {
         # than invalidating a completed case because orchestration changed.
         $priorRunners = @(foreach ($checkpointRoot in $resumeCandidates) {
             try {
-                $record = Get-Content -LiteralPath (Join-Path $checkpointRoot 'result.json') -Raw | ConvertFrom-Json -AsHashtable
+                $resultFile = Join-Path $checkpointRoot 'result.json'
+                $record = if (Test-Path -LiteralPath $resultFile -PathType Leaf) {
+                    Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json -AsHashtable
+                } else {
+                    # An interrupted aggregate can still contain completed
+                    # individual checkpoints with exact fingerprint/log hashes.
+                    $state = Get-Content -LiteralPath (Join-Path $checkpointRoot 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+                    if ([IO.Path]::GetFileName($state.entry) -cne 'run-release-preflight.ps1' -or
+                        !(Test-Path -LiteralPath (Join-Path $checkpointRoot 'all-origin.json') -PathType Leaf)) { continue }
+                    @{sourceCommit=$state.sourceCommit;mode='Software';checks=@();entrySha256=$null}
+                }
                 if ($record.sourceCommit -cnotmatch '^[0-9a-f]{40}$' -or $record.mode -cne 'Software') { continue }
                 & git --no-optional-locks -C $repo merge-base --is-ancestor $record.sourceCommit $source
                 if ($LASTEXITCODE -ne 0) { continue }
                 $body = Get-ReleaseAllCommitBlob $repo $record.sourceCommit 'tools/run-release-preflight.ps1'
                 $text = [Text.Encoding]::UTF8.GetString($body).Replace("`r`n","`n")
                 $hashes = @($text,$text.Replace("`n","`r`n") | ForEach-Object { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_))) })
-                if ($record.entrySha256 -in $hashes) { @{root=$checkpointRoot;hash=$record.entrySha256;checks=$record.checks} }
+                foreach ($hash in @($hashes | Select-Object -Unique)) {
+                    if (!$record.entrySha256 -or $hash -ceq $record.entrySha256) { @{root=$checkpointRoot;hash=$hash;checks=$record.checks} }
+                }
             } catch { Write-Host "Ignoring incomplete independent checkpoint: $checkpointRoot" }
         })
         $runtimeIdentity = [ordered]@{
@@ -545,14 +557,55 @@ try {
         }
         if ($extraOutcome -eq 'Failed') { throw 'Independent preflight cases failed; see individual results.' }
 
+        function Get-LocalCiFixtureInputs([string]$Entry) {
+            $pending = [Collections.Generic.Queue[string]]::new()
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $pending.Enqueue($Entry)
+            while ($pending.Count) {
+                $file = [IO.Path]::GetFullPath($pending.Dequeue())
+                if (!$file.StartsWith($repo + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) -or
+                    !(Test-Path -LiteralPath $file -PathType Leaf)) { return }
+                if (!$seen.Add($file)) { continue }
+                $text = [IO.File]::ReadAllText($file)
+                foreach ($line in @($text -split "\r?\n" | Where-Object { $_ -match '^\s*\.\s+' })) {
+                    # Literal dot-source closure of these actual test scripts.
+                    if ($line -notmatch '^\s*\.\s+\(Join-Path\s+\$(PSScriptRoot|root|repo)\s+''([^'']+)''\)') { return }
+                    $base = if ($Matches[1] -ieq 'PSScriptRoot') { Split-Path -Parent $file } else { $repo }
+                    $pending.Enqueue((Join-Path $base $Matches[2]))
+                }
+            }
+            @($seen | ForEach-Object { [IO.Path]::GetRelativePath($repo,$_) })
+        }
         foreach ($test in @('evidence','publishing')) {
             $directory = Join-Path $OutputDirectory "ci-$test"
-            & (Join-Path $repo "tests/run-ci-$test-tests.ps1") -OutputDirectory $directory
-            $resultPath = Join-Path $directory 'result.json'
+            $entry = Join-Path $repo "tests/run-ci-$test-tests.ps1"
+            $fixtureInputs = @(Get-LocalCiFixtureInputs $entry)
+            $candidate = $null
+            $candidateSource = $source
+            if ($fixtureInputs.Count) {
+                foreach ($checkpointRoot in $resumeCandidates) {
+                    $old = Join-Path $checkpointRoot "ci-$test"
+                    try {
+                        Assert-TestArtifactPath $old
+                        $state = Get-Content -LiteralPath (Join-Path $old 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+                        $result = Get-Content -LiteralPath (Join-Path $old 'result.json') -Raw | ConvertFrom-Json -AsHashtable
+                        if ($state.status -cne 'Passed' -or $state.entry -ine $entry -or $result.status -cne 'Passed' -or !$result.checks.Count) { continue }
+                        & git --no-optional-locks -C $repo merge-base --is-ancestor $state.sourceCommit $source
+                        if ($LASTEXITCODE -ne 0) { continue }
+                        & git --no-optional-locks -C $repo diff --quiet $state.sourceCommit $source -- @fixtureInputs
+                        if ($LASTEXITCODE -eq 0) { $candidate=$old; $candidateSource=$state.sourceCommit;break }
+                    } catch { continue }
+                }
+            }
+            if (!$candidate) {
+                & $entry -OutputDirectory $directory
+                $candidate = $directory
+            }
+            $resultPath = Join-Path $candidate 'result.json'
             $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json -AsHashtable
             if ($result.status -cne 'Passed') { throw "Local CI $test tests did not pass." }
-            $checks.Add(@{name="ci/$test";status='Passed';sourceCommit=$source;evidence=$resultPath
-                evidenceSha256=(Get-FileHash -LiteralPath $resultPath).Hash})
+            $checks.Add(@{name="ci/$test";status='Passed';sourceCommit=$candidateSource;evidence=$resultPath
+                evidenceSha256=(Get-FileHash -LiteralPath $resultPath).Hash;fixtureInputs=$fixtureInputs})
         }
         $core = Join-Path $OutputDirectory 'ci-core'
         # The just-verified complete All may itself be an older orchestration

@@ -103,6 +103,13 @@ function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [s
             $pairReader = ($input.path -ieq (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1') -and
                 $input.sha256 -in $PriorPairReaderHashes)
             $currentHash = (Get-FileHash -LiteralPath $input.path).Hash
+            if (!$pairReader -and $currentHash -cne $input.sha256 -and
+                $input.path -ieq (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1')) {
+                if (!(Get-Command Get-ReleasePairReaderHashes -ErrorAction SilentlyContinue)) {
+                    . (Join-Path $PSScriptRoot 'release-all-resume.ps1')
+                }
+                $pairReader = $input.sha256 -in @(Get-ReleasePairReaderHashes (Split-Path $PSScriptRoot -Parent) $identity.source.commit)
+            }
             $sameRunnerExecution = $false
             if ($currentHash -cne $input.sha256 -and $input.path -ieq (Join-Path $PSScriptRoot 'run-tests.ps1')) {
                 if (!(Get-Command Test-ReleaseAllRunnerExecution -ErrorAction SilentlyContinue)) {
