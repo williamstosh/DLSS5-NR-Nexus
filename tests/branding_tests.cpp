@@ -93,6 +93,8 @@ int main() {
       text::kSceneDataTip, text::kWelcomeFeatures[0], text::kWelcomeFeatures[1], text::kWelcomeFeatures[2],
       text::kWelcomeFeatures[3], text::kWelcomeFeatures[4], text::kWelcomeFeatures[5],
       text::kWelcomeFeatures[6], text::kWelcomeStart, "Open User Guide",
+      "Submit new results from this and previously played games. Results stay private pending review. No account, logs or screenshots.",
+      "Results received. Awaiting review.", "Pending review (not public)",
       "Choose when NR runs. Each pass keeps the same scene data settings.",
       "Scene data was unavailable for this frame",
       "Bridge has no game FG input. Select Nexus FG to process the final image.",
