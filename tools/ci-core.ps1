@@ -620,7 +620,8 @@ try {
             $sourceMatched = $state.sourceCommit -ceq $summary.sourceCommit
             $verifiedPartialSuite = $false
             if (!$sourceMatched -and $partialAll -and $ReusableSuites[$suite] -ieq $directory -and ($suiteOrigin = @($partialAll | Where-Object { (Join-Path $_.path $suite) -ieq $directory } | Select-Object -First 1))) {
-                $suiteOrigin = $suiteOrigin[0]
+                $suiteOrigin = $suiteOrigin[0].Clone()
+                $suiteOrigin['allowRunnerExecution'] = [bool]($PartialAllProofs[$suite] -and $PartialAllProofs[$suite].arguments)
                 if (!(Is-VerifiedAllSuite $suite $directory $state.sourceCommit) -and
                     (!$PartialAllProofs[$suite] -or $directory -ine (Read-ReleaseAllPassedSuite -Origin $partialAll -Suite $suite -Verified $partialVerified -Proof $PartialAllProofs[$suite] -SelectedPath $directory))) { continue }
                 if ($state.sourceCommit -cne $suiteOrigin.commit) { throw "Unverified partial suite source: $suite." }
@@ -776,7 +777,12 @@ try {
             $identity = $result.buildIdentity
             $manifest = Join-Path $candidate 'inputs.json'
             $origin = if ($state.sourceCommit -ceq $summary.sourceCommit) { @{commit=$state.sourceCommit} } else {
-                @($partialAll | Where-Object { (Join-Path $_.path 'bridge-motion') -ieq $candidate } | Select-Object -First 1)[0]
+                $bridgeOrigin = @($partialAll | Where-Object { (Join-Path $_.path 'bridge-motion') -ieq $candidate } | Select-Object -First 1)
+                if ($bridgeOrigin) {
+                    $bridgeProofOrigin = $bridgeOrigin[0].Clone()
+                    $bridgeProofOrigin['allowRunnerExecution'] = [bool]($PartialAllProofs['bridge-motion'] -and $PartialAllProofs['bridge-motion'].arguments)
+                    $bridgeProofOrigin
+                }
             }
             if ($origin -and $state.status -ceq 'Passed' -and $result.run -ceq 'passed' -and $identity.mode -ceq 'Off' -and $identity.softwareOnly -eq $true -and
                 (Get-FileHash -LiteralPath (Join-Path $candidate $identity.executable)).Hash -ceq $identity.executableSha256 -and

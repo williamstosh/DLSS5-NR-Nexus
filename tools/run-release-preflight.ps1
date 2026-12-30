@@ -333,7 +333,7 @@ try {
             }
             $suiteOrigin = @($partialAllOrigin | Where-Object { (Join-Path $_.path $suite) -ieq $dir } | Select-Object -First 1)
             if (!$suiteOrigin) { throw "Unusable resumed All suite origin: $dir" }
-            $suiteOrigin = $suiteOrigin[0]; $suiteOrigin['allowRunnerExecution'] = $true
+            $suiteOrigin = $suiteOrigin[0].Clone(); $suiteOrigin['allowRunnerExecution'] = [bool]$partialAllProofs[$suite].arguments
             if (!$partialAllProofs -or !$partialAllProofs[$suite] -or $dir -ine (Read-ReleaseAllPassedSuite -Origin $partialAllOrigin -Suite $suite -Verified $verified -Proof $partialAllProofs[$suite] -SelectedPath $dir)) { throw "Resumed All proof differs: $suite" }
             foreach ($manifest in Get-ChildItem -LiteralPath $dir -Filter '*inputs.json' -File -Recurse) {
                 $partialManifestPaths[$manifest.FullName] = $suiteOrigin

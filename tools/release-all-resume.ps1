@@ -359,6 +359,9 @@ function Read-ReleaseAllPassedSuite {
     }
     foreach ($candidate in $Origin) {
         if ($candidate['onlySuite'] -and $candidate.onlySuite -cne $Suite) { continue }
+        # Compiler execution equivalence belongs to this suite's invocation,
+        # not to other delegated or compiled children of the same ancestor.
+        $candidate = $candidate.Clone()
         $source = Join-Path $candidate.path $Suite
         if ($SelectedPath -and $source -ine $SelectedPath) { continue }
         Assert-TestArtifactPath $source
