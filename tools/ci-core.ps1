@@ -700,7 +700,11 @@ try {
     $fgManifest = Join-Path $fg 'inputs.json'
     $inputs = @(Get-Content -LiteralPath $fgManifest -Raw | ConvertFrom-Json -AsHashtable)
     $fgOrigin = @($partialAll | Where-Object { (Join-Path $_.path 'fg-native') -ieq $fg } | Select-Object -First 1)
-    $fgOrigin = if ($fgOrigin) { $fgOrigin[0] } else { @{commit=$summary.sourceCommit} }
+    $fgOrigin = if ($fgOrigin) {
+        $origin = $fgOrigin[0].Clone()
+        $origin['allowRunnerExecution'] = [bool]($PartialAllProofs['fg-native'] -and $PartialAllProofs['fg-native'].arguments)
+        $origin
+    } else { @{commit=$summary.sourceCommit} }
     $summary['adaptiveInlineReceipt'] = Get-CoreCaseReceipt 'adaptive-inline' (Join-Path $fg 'adaptive-inline.stdout.log') `
         '^PASS case=adaptive-inline evidence=WARP\+MOCK dev=0$'
     $summary['adaptiveFgServiceReceipt'] = Get-CoreCaseReceipt 'adaptive-fg-service' (Join-Path $fg 'adaptive-fg-service.stdout.log') `
