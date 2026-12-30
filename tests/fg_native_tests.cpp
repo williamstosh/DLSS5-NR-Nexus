@@ -4635,6 +4635,21 @@ int RunNativeOwnerIdleTest() {
     auto dormant_color = gpu.Texture();
     auto active_color = gpu.Texture();
     auto final_color = gpu.Texture();
+    // Ordinary controls have their own valid guides. Native FG now uses a
+    // slot-owned neutral depth plane, not the role's shared fallback texture.
+    auto control_motion = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto control_depth = gpu.Texture(8, 8, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
+    const std::array<uint16_t, 8 * 8 * 2> control_vectors{};
+    std::array<float, 8 * 8> control_plane;
+    control_plane.fill(0.5f);
+    auto motion_transfer = gpu.CreateTextureTransfer(control_motion.Get());
+    auto depth_transfer = gpu.CreateTextureTransfer(control_depth.Get());
+    gpu.UploadTexture(control_motion.Get(), motion_transfer, reinterpret_cast<const uint8_t*>(control_vectors.data()),
+                      sizeof(control_vectors), 8 * 2 * sizeof(uint16_t));
+    gpu.UploadTexture(control_depth.Get(), depth_transfer, reinterpret_cast<const uint8_t*>(control_plane.data()),
+                      sizeof(control_plane), 8 * sizeof(float));
+    gpu.Transition(control_motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
+    gpu.Transition(control_depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
     native::max_worksets.store(6);
     for (auto* color : {dormant_color.Get(), active_color.Get(), final_color.Get()}) {
       gpu.Write(color, 80);
@@ -4646,8 +4661,8 @@ int RunNativeOwnerIdleTest() {
     contract.has_motion_scale_x = contract.has_motion_scale_y = true;
     contract.motion_scale_x = contract.motion_scale_y = 8.f;
     const auto record_control = [&](native::PresentStream* stream, ID3D12Resource* color, bool neutral = false) {
-      native::FillPresentBlock(stream, color, resident.roles[0].fixed_guides.motion,
-          resident.roles[0].fixed_guides.depth, contract, 8, 8, 1.f, 0, neutral);
+      native::FillPresentBlock(stream, color, control_motion.Get(),
+          control_depth.Get(), contract, 8, 8, 1.f, 0, neutral);
       auto target = owner.prefg_target;
       target.workset_key = reinterpret_cast<const ID3D12Resource*>(stream);
       target.output_state = NATIVE_INPUT_STATE;
