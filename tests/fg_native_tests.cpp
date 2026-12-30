@@ -4931,7 +4931,8 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
       native::independent_fg_enabled.store(1);
       native::temporal_guide_estimation_enabled.store(false);
       route.Configure(input::Source::NEXUS);
-      Check(!native::EffectiveIndependentFgEnabled(), "preserve dormant legacy FG without an explicit input");
+      Check(native::EffectiveIndependentFgEnabled() && !native::EstimatedIndependentFgEnabled(),
+            "Scene Feed disabled leaves explicitly enabled independent FG on without estimated guides");
       route.Configure(input::Source::DLSS_G);
       Check(native::EffectiveIndependentFgEnabled(), "a selected game protocol needs no estimation");
       native::temporal_guide_estimation_enabled.store(true);
