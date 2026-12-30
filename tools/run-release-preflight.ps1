@@ -154,9 +154,8 @@ if ($ResumeFrom) {
             if (!$PSBoundParameters.ContainsKey($key)) { Set-Variable -Name $key -Value $origin.setup[$key] }
         }
     }
-    if (!$sameSetup) { $resumeFg = $null
-$resumeCandidates = @($ResumeFrom | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath($_) } | Select-Object -Unique)
-$ResumeFrom = if ($resumeCandidates.Count) { $resumeCandidates[0] } }
+    if (!$sameSetup) { $resumeFg = $null }
+    if (!$ReuseAllOutputDirectory -and !$RefreshUi -and ($resumeCandidates.Count -gt 1 -or $prior.sourceCommit -cne (& git --no-optional-locks -C $repo rev-parse HEAD).Trim())) { $RefreshChangedAll = $true }
     if ($RefreshUi) {
         if (!$origin -or !$origin['directory'] -or ($ReuseAllOutputDirectory -and
                 [IO.Path]::GetFullPath($ReuseAllOutputDirectory) -ine [IO.Path]::GetFullPath($origin.directory))) {
