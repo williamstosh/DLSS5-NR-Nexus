@@ -140,7 +140,13 @@ function Test-ReleaseAllAddedInclude {
         foreach ($root in $roots | Sort-Object -Unique) {
             $relative = [IO.Path]::GetRelativePath($root,$added).Replace('\','/')
             if ($relative -eq '..' -or $relative.StartsWith('../') -or [IO.Path]::IsPathFullyQualified($relative)) { continue }
-            if ($tokens.Contains($relative) -or $dynamic) { return $true }
+            if ($tokens.Contains($relative)) { return $true }
+            # Macro-expanded includes that actually resolved are represented
+            # by the compiler closure. Match a shadow of that path rather than
+            # treating any unrelated new repository file as a dependency.
+            if ($dynamic -and @($DependencyPaths | Where-Object {
+                $_.Replace('\','/').EndsWith('/'+$relative,[StringComparison]::OrdinalIgnoreCase)
+            }).Count) { return $true }
         }
     }
     return $false
@@ -318,13 +324,37 @@ function Test-ReleaseAllHistoricalSystemLibrary {
     if (!$includeRoot) { return $false }
     return [bool]@($Closure | Where-Object { $_.Replace('\','/').StartsWith($includeRoot,[StringComparison]::OrdinalIgnoreCase) }).Count
 }
+function Test-ReleaseAllExtendedCompilerEnvironment($Recorded) {
+    if (!$Recorded) { return $false }
+    foreach ($key in @('INCLUDE','LIB')) {
+        if ($Recorded.ContainsKey($key) -and [string]$Recorded[$key] -cne [string][Environment]::GetEnvironmentVariable($key)) { return $false }
+    }
+    return $true
+}
+function Get-ReleaseAllSuiteOrigin {
+    param([hashtable[]]$Origin,[string]$Suite,[string]$SelectedPath)
+    if (!$SelectedPath) { return }
+    foreach ($candidate in $Origin) {
+        if ($candidate['onlySuite'] -and $candidate.onlySuite -cne $Suite) { continue }
+        if ((Join-Path $candidate.path $Suite) -ieq $SelectedPath) { return $candidate }
+    }
+}
 function Read-ReleaseAllPassedSuite {
     param([hashtable[]]$Origin, [string]$Suite, [hashtable]$Verified,
         [string[]]$Arguments, [string]$Directory, [string[]]$InputPaths, [string[]]$Cases,
-        [string[]]$DispatchInputs)
+        [string[]]$DispatchInputs, [hashtable]$Proof, [string]$SelectedPath)
+    if ($Proof) {
+        if (!$SelectedPath -or $Proof.origin -ine $SelectedPath) { return }
+        $Arguments = @($Proof['arguments'])
+        $Directory = [string]$Proof['directory']
+        $InputPaths = @($Proof['inputPaths'])
+        $Cases = @($Proof['cases'])
+        $DispatchInputs = @($Proof['dispatchInputs'])
+    }
     foreach ($candidate in $Origin) {
         if ($candidate['onlySuite'] -and $candidate.onlySuite -cne $Suite) { continue }
         $source = Join-Path $candidate.path $Suite
+        if ($SelectedPath -and $source -ine $SelectedPath) { continue }
         Assert-TestArtifactPath $source
         $marker = Join-Path $source 'artifact-lifecycle.json'
         if (!(Test-Path -LiteralPath $marker -PathType Leaf)) { continue }
@@ -336,6 +366,7 @@ function Read-ReleaseAllPassedSuite {
             if (@($files | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { continue }
             $manifests = @($files | Where-Object { !$_.PSIsContainer -and $_.Name -like '*inputs.json' })
             $allEntries = [Collections.Generic.List[object]]::new()
+            $compilerReceipts = [Collections.Generic.List[object]]::new()
             $candidate["allowRunnerExecution"] = [bool]$Arguments
             if ($Suite -cin @('config','constants','preset-dialog')) {
                 $map = Get-Content -LiteralPath (Join-Path $source 'input-hashes.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -351,6 +382,7 @@ function Read-ReleaseAllPassedSuite {
                 $entries = if ($data -is [Collections.IDictionary]) { $data['inputs'] } else { $data }
                 if (!(Test-ReleaseAllManifestInputs @($entries) $Verified $candidate $manifest.FullName)) { $valid=$false;break }
                 foreach ($entry in $entries) { $allEntries.Add($entry) }
+                if ($data -is [Collections.IDictionary] -and ($data["dependencies"] -or $data["arguments"])) { $compilerReceipts.Add($data) }
             }
             if (!$valid) { continue }
             $entryPaths = @($allEntries | ForEach-Object { $_.path })
@@ -361,6 +393,22 @@ function Read-ReleaseAllPassedSuite {
                 $added = @(& git --no-optional-locks -C $candidate.repository diff --diff-filter=A --no-renames --name-only $candidate.commit $candidate.current)
                 if ($LASTEXITCODE -ne 0) { continue }
                 $addedPaths = @($added | ForEach-Object { Join-Path $candidate.repository $_ })
+                foreach ($receipt in $compilerReceipts) {
+                    if (!$receipt['dependencies'] -or !$receipt['arguments'] -or
+                        !(Test-ReleaseAllManifestInputs @($receipt.dependencies) $Verified $candidate) -or
+                        !(Test-ReleaseAllManifestInputs @($receipt.arguments) $Verified $candidate)) { $valid=$false;break }
+                    Assert-ReleaseUiCompilerIdentity $receipt (Get-ReleaseUiCompilerIdentity)
+                    if (!(Test-ReleaseAllExtendedCompilerEnvironment $receipt.compilerEnvironment)) { $valid=$false;break }
+                    $allArgs = @($receipt.arguments | ForEach-Object { Get-Content -LiteralPath $_.path -Raw | ConvertFrom-Json })
+                    foreach ($dependencyRecord in $receipt.dependencies) {
+                        $data = (Get-Content -LiteralPath $dependencyRecord.path -Raw | ConvertFrom-Json).Data
+                        $closure = @($data.Source) + @($data.Includes)
+                        if (@($closure | Where-Object { $_ -and $_ -notin $entryPaths }).Count -or
+                            (Test-ReleaseAllAddedInclude $addedPaths $closure $allArgs)) { $valid=$false;break }
+                    }
+                }
+                if (!$valid) { continue }
+                if (!$compilerReceipts.Count) {
                 foreach ($dependency in @($files | Where-Object { !$_.PSIsContainer -and $_.Name -like '*dependencies.json' })) {
                     $data = (Get-Content -LiteralPath $dependency.FullName -Raw | ConvertFrom-Json).Data
                     $closure = @($data.Source) + @($data.Includes)
@@ -370,20 +418,26 @@ function Read-ReleaseAllPassedSuite {
                     $actualArgs = @(Get-Content -LiteralPath $arg -Raw | ConvertFrom-Json)
                     if (Test-ReleaseAllAddedInclude $addedPaths $closure $actualArgs) { $valid=$false;break }
                 }
+                }
                 if (!$valid) { continue }
             } elseif (@($Arguments).Count -and $Arguments) {
                 $record = Get-Content -LiteralPath (Join-Path $source 'result.json') -Raw | ConvertFrom-Json -AsHashtable
                 $identity = $record['buildIdentity']
                 if (!$identity -or !$identity['argumentsSha256'] -or !$identity['dependenciesSha256']) { continue }
                 Assert-ReleaseUiCompilerIdentity $identity (Get-ReleaseUiCompilerIdentity)
+                if (!(Test-ReleaseAllExtendedCompilerEnvironment $identity.compilerEnvironment)) { continue }
+                if ($identity.ContainsKey('runtimeEnvironment')) {
+                    $envNow = @(Get-ChildItem Env:NR_NEXUS_TEST_* | Where-Object Name -NotIn @('NR_NEXUS_TEST_RETENTION','NR_NEXUS_TEST_KEEP_RAW') |
+                        Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" })
+                    if ((ConvertTo-Json -Compress -InputObject $envNow) -cne (ConvertTo-Json -Compress -InputObject @($identity.runtimeEnvironment))) { continue }
+                }
                 $argPath = Join-Path $source 'arguments.json'
                 $depPath = Join-Path $source 'dependencies.json'
                 if ((Get-FileHash -LiteralPath $argPath).Hash -ine $identity.argumentsSha256 -or
                     (Get-FileHash -LiteralPath $depPath).Hash -ine $identity.dependenciesSha256) { continue }
                 $oldArgs = Get-Content -LiteralPath $argPath -Raw | ConvertFrom-Json
                 if (!(Test-ReleaseAllArguments @($oldArgs) $source $Arguments $Directory)) { continue }
-                if ($Cases -and (ConvertTo-Json -Compress -InputObject @($Cases)) -cne
-                    (ConvertTo-Json -Compress -InputObject @($identity.cases))) { continue }
+                if ($Cases -and @($Cases | Where-Object { $_ -cnotin @($identity.cases) }).Count) { continue }
                 $dependencies = (Get-Content -LiteralPath $depPath -Raw | ConvertFrom-Json).Data
                 $closure = @($dependencies.Source) + @($dependencies.Includes)
                 if (@($closure | Where-Object { $_ -and $_ -notin $entryPaths }).Count) { continue }
