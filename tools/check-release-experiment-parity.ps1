@@ -102,8 +102,23 @@ function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [s
         foreach ($input in $inputs) {
             $pairReader = ($input.path -ieq (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1') -and
                 $input.sha256 -in $PriorPairReaderHashes)
-            if (!$pairReader -and (Get-FileHash -LiteralPath $input.path).Hash -cne $input.sha256) { throw "Test input changed: $($input.path)" }
-            $currentInputs.Add($input.path, $input.sha256)
+            $currentHash = (Get-FileHash -LiteralPath $input.path).Hash
+            $sameRunnerExecution = $false
+            if ($currentHash -cne $input.sha256 -and $input.path -ieq (Join-Path $PSScriptRoot 'run-tests.ps1')) {
+                if (!(Get-Command Test-ReleaseAllRunnerExecution -ErrorAction SilentlyContinue)) {
+                    . (Join-Path $PSScriptRoot 'release-all-resume.ps1')
+                }
+                # Raw receipt hashes above stay bound to the actual build.
+                # Reused ordinary/DEV inputs only share the verified invocation,
+                # not a rewritten source identity.
+                $sameRunnerExecution = Test-ReleaseAllRunnerExecution @{
+                    repository=(Split-Path $PSScriptRoot -Parent);commit=$identity.source.commit;allowRunnerExecution=$true
+                } $input.path $input.sha256
+            }
+            if (!$pairReader -and !$sameRunnerExecution -and $currentHash -cne $input.sha256) {
+                throw "Test input changed: $($input.path)"
+            }
+            $currentInputs.Add($input.path, $(if ($pairReader -or $sameRunnerExecution) { $currentHash } else { $input.sha256 }))
         }
         $closure = (Get-Content -LiteralPath $dependenciesPath -Raw | ConvertFrom-Json).Data
         foreach ($file in @($closure.Source) + @($closure.Includes)) {

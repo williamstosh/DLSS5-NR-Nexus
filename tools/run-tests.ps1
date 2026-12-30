@@ -439,6 +439,7 @@ if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
 $partialAll = $null
 $partialVerified = @{}
 $partialSuites = [ordered]@{}
+$partialProofs = [ordered]@{}
 if ($ResumeSoftwareAll) {
     if (!$isAllRequest -or !$SoftwareOnly -or $DevControlMode -cne 'Off' -or $BuildOnly -or
         $UiPreview -cne 'None' -or $RetentionMode -cne 'Standard' -or $NativeCase.Count -or $BridgeCase.Count -or
@@ -515,7 +516,9 @@ function Use-CompletedReleaseSuite([string]$Name, [string[]]$Arguments, [string]
     $source = Read-ReleaseAllPassedSuite $partialAll $Name $partialVerified @request
     if (!$source) { return $false }
     $partialSuites[$Name] = $source
-    @{checkpoint=$ResumeSoftwareAll[0];checkpoints=@($ResumeSoftwareAll);suites=$partialSuites} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'resumed-suites.json') -Encoding utf8
+    $partialProofs[$Name] = @{arguments=@($Arguments);directory=$Directory;inputPaths=@($InputPaths);cases=@($Cases)
+        dispatchInputs=@($DispatchInputs);origin=$source}
+    @{checkpoint=$ResumeSoftwareAll[0];checkpoints=@($ResumeSoftwareAll);suites=$partialSuites;proofs=$partialProofs} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'resumed-suites.json') -Encoding utf8
     Write-Host "Software All reused previously passed $Name from $source"
     return $true
 }
