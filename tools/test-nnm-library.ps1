@@ -79,7 +79,7 @@ class Harness {
     $wpf=Join-Path (Split-Path $csc -Parent) 'WPF'
     $src=Join-Path $repo 'distribution/installer'
     $files=@('Catalog.cs','CatalogSteamTypes.cs','CatalogSteamLabels.cs','GameSelection.cs','NnmLibrary.cs','NnmLanguage.cs','NnmManifest.cs','NnmFeedback.cs','config/NnmGeneratedContract.cs','config/NnmConfigService.cs')|ForEach-Object {Join-Path $src $_}
-    $arguments=@('/nologo','/platform:x64','/target:exe','/langversion:5','/codepage:65001',('/out:'+$exe),'/r:System.Xaml.dll','/r:System.Web.Extensions.dll','/r:System.Xml.Linq.dll',('/r:'+$wpf+'/WindowsBase.dll'),('/r:'+$wpf+'/PresentationCore.dll'),('/resource:'+$src+'/data/NnmStrings.tsv,NNM.Strings'))
+    $arguments=@('/nologo','/platform:x64','/target:exe','/langversion:5','/codepage:65001',('/out:'+$exe),'/r:System.Xaml.dll','/r:System.Web.Extensions.dll','/r:System.Xml.Linq.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll',('/r:'+$wpf+'/WindowsBase.dll'),('/r:'+$wpf+'/PresentationCore.dll'),('/resource:'+$src+'/data/NnmStrings.tsv,NNM.Strings'))
     foreach($lang in Get-ChildItem (Join-Path $repo 'ui/lang') -Filter '*.hpp'){$arguments+=('/resource:'+$lang.FullName+',NNM.Lang.'+$lang.BaseName)}
     & $csc @arguments @files $harness
     if($LASTEXITCODE){throw 'Compilation failed'}
