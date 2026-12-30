@@ -29,16 +29,16 @@ Use Windows x64 and check the [GPU and driver requirements](https://github.com/w
 
 #### 1. Install and update with RHI (recommended)
 
-1. On Windows 10 or 11 x64, download and run `RHI-Setup.exe` from [RHI Releases](https://github.com/RankFTW/RHI/releases/latest). Use RHI 2.9.7.2 or newer. If prompted, install the [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) or Windows App Runtime 2.5. In RHI's first-run ReShade setup, choose **Manage it for me** if you want RHI to install and maintain ReShade.
-2. Close the game and select it in RHI. Verify the game's graphics API in its settings if it offers both DirectX and Vulkan. If ReShade is missing, click **Install** on the **ReShade** card; RHI installs the full Add-on build for the selected API. Keep a compatible full Add-on host if you manage it yourself.
-3. In **Neural Rendering**, choose **NR Nexus** under **Method**. Leave **NR Nexus Version** on **Latest** and click **Install**. If you're replacing another NR method or an old manual copy, back it up and remove it before installing.
+1. On Windows 10 or 11 x64, download and run `RHI-Setup.exe` from [RHI Releases](https://github.com/RankFTW/RHI/releases/latest). We recommend the latest beta channel: open **Settings → General → Updates → Get beta updates → On** and confirm installation when offered. Enabling it checks for updates immediately; the channel remains subscribed after a beta becomes stable. See [beta releases](https://github.com/RankFTW/rhi-beta/releases). Stable RHI 2.9.7.2+ remains suitable for supported native 64-bit DX11/DX12/Vulkan games. If prompted, install [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) or Windows App Runtime 2.5.
+2. Close the game and select it in RHI. Verify the game’s actual graphics API if it offers multiple renderers. RHI installs full Add-on ReShade automatically if needed when installing NR Nexus; keep a compatible full Add-on host if you manage it yourself.
+3. Under **Neural Rendering → Method**, select **NR Nexus**, leave **NR Nexus Version** on **Latest**, and click **Install Neural Rendering**. If replacing another NR method or manual copy, back it up and remove it first.
 4. For automatic updates, keep **Latest** and enable **Automatic updates → Components** in RHI settings. For a manual version change, exit the game and pick the desired release in **NR Nexus Version**; RHI replaces both the add-on and its companion folder. A numbered release stays pinned until you return to **Latest**. For RHI-managed removal or rollback, use the same game's RHI controls. [Official RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
 RHI 2.9.7.2 or later uses the full package for a cold install and reuses matching runtime files for smaller Core updates. It also supports installing `NR Nexus.fx`. If RHI leaves an existing player-managed shader folder unchanged, the optional manual step below installs the effect. For Vulkan games installed through RHI, skip the ZIP's Vulkan scripts.
 
 #### 2. Install and configure with NR Nexus Manager (v3.0.0+)
 
-RHI is recommended for its supported native routes; NNM is the independent portable option for native and suitable Bridge routes. Download the matching Manager EXE from a release that includes it. Open it, select the game (or the actual game EXE), choose a renderer only if required, and review the components and download size. The library uses optional public RHI hints to help locate the game EXE and identify likely graphics APIs; the actual executable and renderer remain authoritative. Click **Install** and confirm. If the detected add-on directory may be shared with other games, review that specific path and confirm separately. NNM prepares the correct official host, Nexus runtime and, when needed, the converter and Bridge. Use **Launch** for the manager's normal or private-layer startup method. Exact availability depends on the installed version and verified route.
+RHI is recommended for its supported native routes; NNM is the second official installation method, a portable manager for native and suitable Bridge routes. Download the matching Manager EXE from a release that includes it. Open it, select the game (or the actual game EXE), choose a renderer only if required, and review the components and download size. The library uses optional public RHI hints to help locate the game EXE and identify likely graphics APIs; the actual executable and renderer remain authoritative. Click **Install** and confirm. If the detected add-on directory may be shared with other games, review that specific path and confirm separately. NNM prepares the correct official host, Nexus runtime and, when needed, the converter and Bridge. Use **Launch** for the manager's normal or private-layer startup method. Exact availability depends on the installed version and verified route.
 
 Use **Settings and presets** to edit the selected game's supported parameters. Save changes for the next startup; an uninstalled game's draft remains pending until the real version and owner are confirmed. If the game has changed the same setting, compare the values before saving.
 
@@ -50,7 +50,7 @@ NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall*
 
 NNM checks the official stable Release for a newer Manager when opened. Choose **Update Manager** when it appears, review the version and download size, and confirm. NNM verifies the published SHA-256, replaces only its own executable, then restarts. A failed download or replacement preserves the prior Manager and your per-game files and settings. You can also check manually in **Settings**.
 
-The Release includes the standalone portable Manager EXE and its matching `.exe.sha256` file. The footer Wiki and Discord icons open the official help and community. In **Feedback**, edit the report and preview and select any relevant log or configuration attachments. **Save ZIP** exports the redacted bundle locally; attach it yourself to GitHub or Discord. Nothing is uploaded automatically.
+Download only the standalone portable Manager EXE from the official release. The Manager verifies downloads against GitHub's published SHA-256 digest. The footer Wiki and Discord icons open the official help and community. In **Feedback**, edit the report and preview and select any relevant log or configuration attachments. **Save ZIP** exports the redacted bundle locally; attach it yourself to GitHub or Discord. Nothing is uploaded automatically.
 
 #### 3. Install, upgrade or remove manually (alternative)
 
@@ -122,7 +122,7 @@ Support is experimental and varies by game. Open the [runtime monitor](#en-captu
 
 DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain single-sample depth before the game clears it. v3.0.0 does the same automatically on compatible DX9Ex paths.
 
-**RHI installation (upcoming).** Public RHI 2.9.7.6 predates the Bridge integration. Use NNM or the manual installation below. The pending RHI integration is designed to select the appropriate converter when needed and install it with NR Nexus from the same **Neural Rendering → NR Nexus** entry. Verify the actual game EXE; no separate API Upgrades step is needed for the recommended route. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
+**RHI installation.** [RHI 2.9.7.7 Beta 3](https://github.com/RankFTW/rhi-beta/releases/tag/RHI-2.9.7.7-beta.3) and newer match supported Bridge and converter routes in the same **Neural Rendering → Method** workflow, prompting for any needed converter and reusing compatible existing components. Stable 2.9.7.6 does not yet include this integration; use the current beta, NNM or the manual steps below. Verify the actual game EXE; no separate API Upgrades step is required for the matched route. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
 
 **Manual installation.** Close the game and Carrier, back up existing files and extract the same build's **Full** and **Bridge-Nexus** ZIPs together outside the game folder. Core alone lacks the runtimes. Open PowerShell 7.1+ there and enter the full path to the actual game EXE.
 
@@ -194,7 +194,7 @@ Bridge looks for matching renderer modules beside the EXE, in `bin` and, for 64-
 <a id="en-uiux"></a>
 ### New settings center · v3.0.0
 
-The next version reorganizes NR Nexus into six pages. It keeps the same saved settings in the ReShade Add-ons panel and the new in-game floating window; open either view to adjust them.
+v3.0.0 reorganizes NR Nexus into six pages. It keeps the same saved settings in the ReShade Add-ons panel and the new in-game floating window; open either view to adjust them.
 
 | Page | Main settings |
 | --- | --- |
@@ -205,10 +205,28 @@ The next version reorganizes NR Nexus into six pages. It keeps the same saved se
 | **General** | Scene Feed, motion estimation, HDR, display mode, driver, interface, shortcuts, monitor and updates |
 | **Diagnostics** | Actual input sources, processing chain, compatibility, Layer View and feedback |
 
+
+
+![Actual v3.0.0 Stray overview](images/releases/v3.0.0/expanded/overview-f10-en.webp)
+
+![Eight themes](images/releases/v3.0.0/expanded/themes-en.png)
+
+![Eight themes: actual rendered interface preview, synthetic inputs](images/releases/v3.0.0/expanded/themes-rendered.webp)
+
 - **Open:** press Ctrl+F12 (floating window) or Home → Add-ons → NR Nexus (ReShade). Controller default: hold Start+Back. Bridge uses the same floating-window and controller bindings; pressing the binding again closes the window and returns control to the game. Ctrl+Shift+Home remains a compatibility shortcut. The unified Bridge focus behavior has been verified in a Vulkan-to-DX12 Carrier game. Edit the bindings, controller symbols, window size and interface in General. The ReShade Overview shows the current keyboard and controller shortcuts for opening the floating window. You can disable the short interface animations; Windows reduced-motion preferences are also respected. The same six pages automatically wrap onto two rows in a narrow panel.
 - **First visit:** the Overview introduces NR, SR, FG, Scene Feed and SDR to HDR, recommends Balanced and shows your actual shortcuts. Select **Start playing** to dismiss it across games, without changing any rendering settings. Open **General → Quick start** to read it again. Previously dismissed guides stay dismissed.
 - **Controller:** LB/RB switches pages, D-pad or left stick moves and adjusts controls, the bottom face button confirms, the right face button goes back or closes by default, and the right stick scrolls with the focused control. Help appears after the focused control is held still briefly. When Nexus holds focus, XInput controls stay in its menu; closing it returns control to the game. While the menu is closed, the game may also receive the opening combination, so choose a binding that does not conflict with your game. General → Controller lets you record LT/RT (L2/R2 or ZL/ZR) together or with digital buttons; press the triggers about halfway, then release the combination to save it. Menu+View remains the default. The other seven actions can be bound to separate controller combinations in General → Hotkeys; hints follow the last input device. General → Controller shows the matching Kenney controller outline and lets you choose Kenney or Nexus button icons or swap confirm/back without changing game controls. Switch 2 Pro is a separate controller layout. GameInput 4.1 identifies supported devices and exposes their available named extra buttons, with XInput as the normal fallback. Physical extra-button and multi-controller acceptance are still pending. For preset names, feedback reports and paths, the controller opens an on-screen editor in the same host; mouse and keyboard retain the native IME and file dialogs. Native non-XInput controller paths still need compatibility testing.
+
+
+![Controller layouts / engineering preview](images/releases/v3.0.0/expanded/controller-layouts-preview.png)
+
 - **Runtime monitor:** F10 on a new installation; existing custom bindings remain intact. It is passive during gameplay. Choose minimal, compact, details or trends in General. Minimal displays FPS, effective FG multiplier, latency (PCL), 1% Low, P99 display frame time and measured total board power when available, in two rows of three at normal widths. Use **Edit monitor layout** to select metrics, drag cards or their handles, rename or hide titles, and adjust window position, size and opacity. On a controller, focus a card and use X to resize or Y to move (equivalent physical buttons on other layouts); confirm or cancel with the configured menu keys. Save a named layout for reuse across games; Restore default layout restores the default cards without modifying rendering settings. Minimal shows NR/SR/FG status icons (green check: confirmed running; gray dash: off; question mark: pending; yellow triangle: needs attention; red cross: failure). See Diagnostics for details. Overview shows FPS, observed FG multiplier and **Latency (PCL)**; the FPS tooltip distinguishes its actual timing source; base FPS remains available in other monitor layouts and as a custom metric. The text link at the top of Overview shows both valid keyboard and controller bindings. Hover the readings, or focus that link with a controller, for their timing definitions. A dash means no valid reading. PCL combines average game input-to-simulation and simulation-to-OS-display time, not the display panel response. Reflex or XeLL mode is shown separately in Frame Gen. Private Streamline pacing keeps Reflex On, with optional Boost; a game-owned mode is preserved.
+
+
+![Actual F10 in game](images/releases/v3.0.0/expanded/monitor-f10-en.webp)
+
+![Custom monitor layout engineering preview](images/releases/v3.0.0/expanded/monitor-diy-edit-wide.png)
+
 - **Fullscreen:** Auto, the new-install default, converts detected exclusive fullscreen to borderless. Ordinary windowed and already-borderless games keep their original mode. Follow game and Force borderless remain available, and an explicit old choice keeps its value. In legacy OpenGL games, changing a running exclusive window to Auto can restore borderless mode while keeping the original rendering. If the existing OpenGL context uses the exchange swap format, restart the game or let it recreate its context normally to enable the Carrier's copy-format display path.
 - **Layer View:** choose NR, SR or FG under Diagnostics, then Depth, Motion, Vector Check or All. Motion shows the vectors that consumer actually used. If it used optical flow, the full-screen view shows that flow without running a second estimate. For NR, the first logical pass is the reference and the output preview is bound to that pass's actual preview resource. Without a bound consumer, the inspector labels the latest session-level record instead of presenting it as a current-frame input. Yellow/warm depth is near, blue/cool is far, stripes mean missing data; motion hue and brightness encode direction and magnitude. Vector Check compares current and previous color when matching history is available. A color-only model has no motion/depth input. Open **Actual input details** for the observed source, dimensions, scale and jitter. Choose Off to stop the diagnostic overlay.
 
@@ -394,6 +412,10 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 #### Use game motion and depth with Nexus Scene Feed
 
 **v3.0.0.** Open **General → Scene data**. **Scene Feed** starts on. It looks for usable game resources and can reconstruct motion or [replace compatible TAA or embedded FSR 2 passes](#en-unified-sr). Turning it off stops discovery, including [Bridge game depth](#en-bridge-preview), stops reconstruction, releases the active scene data and returns those passes to the game. Direct game and mod inputs, color transfer and supported estimation remain available.
+
+![Nexus knowledge pipeline](images/releases/v3.0.0/expanded/knowledge-pipeline-en.png)
+
+The shipped v8 catalog has 294 game profiles, 623 rules, 1,163 fields and 42 reports. Per-field confidence and evidence preserve applicability and uncertainty; matching calibration can be reused. Explicit anonymous, redacted contributions are reviewed for shared knowledge updates.
 
 | Step | What Nexus uses |
 | --- | --- |
@@ -1275,16 +1297,16 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 #### 1. 通过 RHI 安装和更新（首选）
 
-1. 在 Windows 10／11 x64 打开 [RHI 官方发行页](https://github.com/RankFTW/RHI/releases/latest)，下载并运行 `RHI-Setup.exe`，使用 2.9.7.2 或更新版本。若提示缺少组件，安装 [.NET 10 桌面运行时（x64）](https://dotnet.microsoft.com/download/dotnet/10.0)或 Windows App Runtime 2.5。RHI 首次询问 ReShade 管理方式时，选择**自动管理**，即可交给 RHI 安装和维护 ReShade。
-2. 退出游戏，在 RHI 选中游戏。如果游戏同时有 DirectX 和 Vulkan 版本，先在游戏设置中核对图形 API。尚无 ReShade 时，在 **ReShade** 卡片点**安装**，RHI 会按所选 API 安装完整 Add-on 版；若由你自行管理，则可保留已兼容的完整 Add-on 版。
-3. 打开**神经渲染**，在**方案**中选择 **NR Nexus**，将 **NR Nexus Version** 保持为 **Latest**，点击**安装**。如要替换其他 NR 方案或原有手动安装，先备份并移除旧插件。
-4. 自动更新：保持 **Latest**，在 RHI 设置开启**自动更新 → 组件**。手动换版：退出游戏，在 **NR Nexus Version** 选择目标版本，RHI 会一并替换插件和配套文件夹。手选具体版本会锁定，直到切回 **Latest**。需要卸载或回退时，用同一游戏的 RHI 管理选项。[RHI 官方指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
+1. 在 Windows 10／11 x64 打开 [RHI 官方发行页](https://github.com/RankFTW/RHI/releases/latest)，下载并运行 `RHI-Setup.exe`。推荐最新测试版渠道：打开**设置 → 常规 → 更新 → 接收测试版更新 → 开启**，收到更新提示后确认安装。开启会立即检查测试版，测试版转为正式版后仍保持订阅。参见 [RHI 测试版发布页](https://github.com/RankFTW/rhi-beta/releases)。稳定版 2.9.7.2+ 仍适用于受支持的原生 64 位 DX11／DX12／Vulkan 游戏。若提示缺少组件，安装 [.NET 10 桌面运行时（x64）](https://dotnet.microsoft.com/download/dotnet/10.0)或 Windows App Runtime 2.5。
+2. 退出游戏，在 RHI 选中该游戏。如果游戏提供多种渲染器，核对实际图形 API。安装 NR Nexus 时，缺少完整 Add-on 版 ReShade 会由 RHI 自动安装；自行维护兼容的完整 Add-on 版 ReShade 则可保留。
+3. 在**神经渲染 → 方案**中选择 **NR Nexus**，将 **NR Nexus 版本**保持为 **Latest**，点击**安装神经渲染**。如要替换其他 NR 方案或原有手动安装，先备份并移除旧插件。
+4. 自动更新：保持 **Latest**，在 RHI 设置开启**自动更新 → 组件**。手动换版：退出游戏，在 **NR Nexus 版本**选择目标版本，RHI 会一并替换插件和配套文件夹。手选具体版本会锁定，直到切回 **Latest**。需要卸载或回退时，用同一游戏的 RHI 管理选项。[RHI 官方指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)
 
 RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹配运行库并下载较小 Core 包，也支持安装 `NR Nexus.fx`。如果 RHI 保留了已有的玩家管理着色器文件夹，可按下方手动步骤安装该效果。Vulkan 游戏使用 RHI 安装时，无需运行主包里的 Vulkan 脚本。
 
 #### 2. 使用 NR Nexus Manager 安装与设置（v3.0.0 起）
 
-首选 RHI；NNM 是独立第二入口。从包含 Manager 的对应发行版本下载 EXE 并打开。选中游戏（或实际游戏 EXE），只在需要时选择渲染接口，核对组件及下载体积。游戏库利用可选的 RHI 公开提示帮助寻找游戏 EXE 和可能使用的图形 API，以本机实际 EXE 和渲染器为准。点击**安装**并确认；若检测到插件目录可能与其他游戏共用，再核对具体路径并单独确认。NNM 准备正确的官方宿主、Nexus 运行库，按需安装兼容层和 Bridge。点击**启动游戏**可使用正常或私有 Vulkan 层启动方式；具体能力取决于已安装版本和实际验证路线。
+首选 RHI；NNM 是第二种正式安装方式。从包含 Manager 的对应发行版本下载 EXE 并打开。选中游戏（或实际游戏 EXE），只在需要时选择渲染接口，核对组件及下载体积。游戏库利用可选的 RHI 公开提示帮助寻找游戏 EXE 和可能使用的图形 API，以本机实际 EXE 和渲染器为准。点击**安装**并确认；若检测到插件目录可能与其他游戏共用，再核对具体路径并单独确认。NNM 准备正确的官方宿主、Nexus 运行库，按需安装兼容层和 Bridge。点击**启动游戏**可使用正常或私有 Vulkan 层启动方式；具体能力取决于已安装版本和实际验证路线。
 
 通过**设置与预设**在游戏启动前编辑适用参数。保存后下次启动生效；未安装游戏的草稿在核对实际版本和配置归属后等待应用。游戏内同一参数发生变化时，比较当前值和本轮设置后再保存。
 
@@ -1296,9 +1318,9 @@ NNM 不接管 RHI 管理的安装。退出游戏后，可管理本次安装的**
 
 NNM 打开时会检查 GitHub 官方稳定版本中是否有新版管理器。出现**更新管理器**后核对版本及下载大小，确认即可；NNM 核验发布资产的 SHA-256，仅更新管理器 EXE 并重新启动。下载或替换失败时保留原管理器，同时保留游戏文件和设置。也可在**设置**中手动检查管理器更新。
 
-发布页同时提供独立便携管理器 EXE 和同名 `.exe.sha256` 校验文件。管理器底部的 Wiki 与 Discord 图标可打开官方帮助与社区。选择**反馈**，编辑报告，并逐个预览、勾选需要的日志或配置附件；点击**保存 ZIP**只在本地导出脱敏包，手动在 GitHub 或 Discord 附加提交。不会自动上传。
+从官方发布页下载独立便携管理器 EXE 即可。管理器会按 GitHub 公布的 SHA-256 自动校验下载内容。管理器底部的 Wiki 与 Discord 图标可打开官方帮助与社区。选择**反馈**，编辑报告，并逐个预览、勾选需要的日志或配置附件；点击**保存 ZIP**只在本地导出脱敏包，手动在 GitHub 或 Discord 附加提交。不会自动上传。
 
-#### 3. 手动安装、升级或卸载（备选）
+#### 3. 手动安装、升级或卸载（高级）
 
 1. 退出游戏，备份已有插件、设置和 DLL，下载并解压 [Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。找到游戏实际运行的 EXE，可能在 `Binaries/Win64`。
 2. **DX11／DX12。** 游戏没有 DXGI 加载器时，将随包的 ReShade 6.9.1 完整 Add-on 版（`dxgi.dll`）放在游戏 EXE 旁；自编 DLL 启动时可能显示 `UNOFFICIAL`。如已有旧版 ReShade，或所用版本不支持完整 Add-on，只更新实际加载的 ReShade DLL，保留原文件名。保留 OptiScaler、其他加载器和游戏自带 DLL。将 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 一起复制到 ReShade 实际使用的插件目录（通常在游戏 EXE 旁；设了 `AddonPath` 时以该路径为准）。升级时一起替换两者；卸载或回退时，仅移除已安装的插件或恢复匹配的备份。保留其他模组、设置、方案和许可。
@@ -1369,7 +1391,7 @@ v2.3.0 可在**画质 → 源端兼容选项（实验性）→ 游戏深度**选
 
 DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设备上下文，功能级别 10.1 及以上还支持质量级别为 0 的 2×、4×、8× MSAA。DX11 可在游戏清除单采样深度图前保留匹配数据。开发版还支持在兼容的 DX9Ex 路径上自动保留。
 
-**RHI 安装（待上游发行）。** 支持 Bridge 的 RHI 公开发行前，请先按下方手动安装。新集成将在同一游戏卡片的**神经渲染 → NR Nexus**中按需推荐兼容层，并与 NR Nexus 一次安装；核对实际游戏 EXE，无需另外到 API Upgrades 操作推荐路线。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
+**RHI 安装。** [RHI 2.9.7.7 Beta 3](https://github.com/RankFTW/rhi-beta/releases/tag/RHI-2.9.7.7-beta.3) 及更新版本已在同一游戏的**神经渲染 → 方案**安装流程自动匹配受支持的 Bridge 路线，按需提示安装兼容层，可复用已有兼容组件。稳定版 2.9.7.6 尚未包含该集成，可使用当前测试版、NNM 或下方手动步骤。核对实际游戏 EXE，匹配路线无需另外打开 API Upgrades。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
 
 **手动安装。** 退出游戏和 Carrier，备份现有文件。将同一构建的 **Full** 和 **Bridge-Nexus** 两个 ZIP 解压到游戏目录外的同一文件夹。仅有 Core 包会缺少运行库。在该文件夹打开 PowerShell 7.1 或更高版本，按提示输入实际游戏 EXE 的完整路径。
 
@@ -1452,14 +1474,32 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 | **通用** | 场景感知、运动估算、HDR、显示模式、驱动、界面、快捷键、监视器及更新 |
 | **诊断** | 实际输入来源、处理链、兼容回退、图层查看及问题反馈 |
 
+
+
+![正式 3.0.0《迷失》实机概览](images/releases/v3.0.0/expanded/overview-f10-en.webp)
+
+![八主题](images/releases/v3.0.0/expanded/themes-zh.png)
+
+![八套主题实际界面渲染预览（合成场景）](images/releases/v3.0.0/expanded/themes-rendered.webp)
+
 - **打开：** Ctrl+F12 打开悬浮窗口，Home → Add-ons → NR Nexus 打开 ReShade 内嵌界面；手柄默认 Start+Back。Bridge 同样使用这一悬浮窗口和手柄绑定，再按一次关闭窗口并将控制归还游戏。Ctrl+Shift+Home 仍作为兼容快捷键。这项 Bridge 统一焦点行为已在 Vulkan 转 DX12 Carrier 游戏中实测。ReShade 内嵌概览页会提示当前用于打开独立窗的键盘和手柄快捷键。通用页可调整快捷键、手柄图标、窗口尺寸及界面设置（可关闭短动效，同时遵循 Windows 动画偏好），窄版自动将相同的六个页签重排为两行。
 - **首次使用：** 概览页介绍 NR、SR、FG、场景感知和 SDR 转 HDR，推荐均衡方案并显示当前实际快捷键。点击**开始体验**后跨游戏不再重复显示，也不会改变渲染设置。可在**通用 → 快速入门**重新查看。此前已关闭过引导的用户无需再次确认。
 - **手柄：** LB/RB 切换页签，方向键或左摇杆导航与调值，默认下方动作键确认、右侧动作键返回或关闭，右摇杆滚动时焦点同步。焦点短暂停留后显示操作说明。Nexus 菜单取得焦点时，XInput 操作留在界面内，关闭后将控制归还游戏。菜单关闭时，游戏也可能收到打开菜单的按键组合，建议选择与游戏不冲突的绑定。在通用页的手柄设置，可录制 LT/RT（L2/R2 或 ZL/ZR）组合或与普通按键混合组合；扳机按到约一半，松开组合即保存，默认仍为 Menu+View。其他七项快捷动作可在通用 → 快捷键中分别绑定手柄组合，提示随最近输入设备变化；通用 → 手柄展示匹配的 Kenney 整手柄示意图，可切换 Kenney／Nexus 键帽外观及交换确认／返回，不改变游戏按键。Switch 2 Pro 为独立图标布局。GameInput 4.1 支持可识别的设备及其实际暴露的命名扩展按键，XInput 仍作为常规回退；实体扩展键及多手柄验收待完成。手柄可使用同一宿主内的屏幕编辑器录入预设名称、反馈报告及路径；键鼠仍使用原生输入法及文件对话框。非 XInput 原生手柄路线仍待兼容性验证。
+
+
+![手柄布局工程预览](images/releases/v3.0.0/expanded/controller-layouts-preview.png)
+
 - **运行监视器：** 新安装默认 F10，已保存的自定义快捷键保持不变。游戏时默认被动显示。在通用页选择精简、紧凑、详情或趋势。精简默认显示帧率、实际补帧倍率、延迟（PCL）、1% Low、P99 实显帧时间及可用的实测整卡功耗，正常宽度下两行三列。通过**编辑监视器布局**选择指标、拖动卡片或边缘、修改或隐藏名称，并调整窗口位置、尺寸及透明度。手柄聚焦卡片时按 X 调整大小、Y 移动（其他布局对应物理按键），用配置的确认／返回键提交或取消。保存命名布局可跨游戏选择；恢复默认布局只重置卡片，不改变渲染设置。精简模式的 NR/SR/FG 图标表示实际状态（绿勾：已确认运行，灰横：已关闭，问号：待确认，黄三角：需关注，红叉：失败）；具体原因见诊断页。概览显示帧率、已观测补帧倍率和**延迟（PCL）**，帧率提示注明实际计量来源；基础帧率可在其他监视器布局中查看，也可加入自定义卡片。概览顶部文字链接同时显示有效的键盘和手柄绑定。鼠标悬停指标或手柄聚焦该链接可查看各自口径。— 表示无有效读数。PCL 合计游戏输入到模拟及模拟到系统显示的平均时间，不含显示器面板响应；Reflex／XeLL 实际模式在帧生成页另外显示。私有 Streamline 送显默认 Reflex On，可选 Boost，保留游戏自身的模式。
+
+
+![实际独立 F10](images/releases/v3.0.0/expanded/monitor-f10-en.webp)
+
+![自定义监视器布局工程预览](images/releases/v3.0.0/expanded/monitor-diy-edit-wide.png)
+
 - **全屏：** 新安装默认自动，仅将检测到的独占全屏转换为无边框；普通窗口和已经无边框的游戏保持原状。仍可选择跟随游戏或强制无边框，旧版明确保存的选择不变。旧 OpenGL 游戏从独占热切到自动可能已恢复无边框并保留原游戏画面；若当前 OpenGL 上下文为交换型像素格式，要重启游戏或等游戏正常重建上下文，才可启用 Carrier 的复制型送显路线。
 - **图层查看：** 在诊断选择 NR、SR 或 FG，再选择深度、运动、矢量检查或全部。「运动」显示所选功能实际使用的运动矢量；如果用的是光流估算，这里全屏显示的就是那份光流，不会为预览再算一遍。NR 以第一个逻辑 Pass 为参考，输出预览绑定该 Pass 的实际预览资源；未绑定消费者时，界面标记当前会话中最近的记录，不将其标作当前帧输入。深度暖色为近、冷色为远，条纹为缺失；运动颜色和亮度表示方向和大小。矢量检查在获得匹配的连续颜色画面时对比当前帧和上一帧。仅使用颜色的模型没有 M/D 输入。展开**实际输入详情**可核对来源、尺寸、缩放、Jitter；选择关闭停止诊断图层。
 
-新版设置中心、手柄交互、自动全屏和图层查看已经进入开发分支，已在实机核验双宿主菜单、虚拟 XInput 手柄交互及游戏归还、实际原生／重建／光流图层和同条件 4K120 显示帧时间。实体手柄、人工视觉、部分送显路径及直接 UI GPU 计时仍待验。已发布的 v2.3.0 请仍参照下文对应菜单及全屏选项。
+新版设置中心、手柄交互、自动全屏和图层查看已随 v3.0.0 正式发布，已在实机核验双宿主菜单、虚拟 XInput 手柄交互及游戏归还、实际原生／重建／光流图层和同条件 4K120 显示帧时间。实体手柄、人工视觉、部分送显路径及直接 UI GPU 计时仍待验。已发布的 v2.3.0 请仍参照下文对应菜单及全屏选项。
 
 <a id="zh-start"></a>
 ### 快速上手
@@ -1641,6 +1681,10 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 #### 使用场景感知获取游戏运动与深度
 
 **v3.0.0。** 打开**通用 → 场景数据**。**场景感知（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管兼容的 TAA 或内嵌 FSR 2](#zh-unified-sr)。关闭后停止发现和重建，包括 [Bridge 游戏深度](#zh-bridge-preview)采集，释放当前的场景数据，将对应的处理交回游戏。游戏和模组直接提供的输入、颜色传输及受支持的估算仍可用。
+
+![Nexus 自研知识流水线](images/releases/v3.0.0/expanded/knowledge-pipeline-zh.png)
+
+随包 v8 知识库含 294 游戏档案、623 条规则、1,163 个字段、42 份报告。逐字段证据与置信度保留适用范围和不确定性，匹配的校准结果可复用；玩家主动匿名贡献脱敏数据，经审核更新共享知识库。
 
 | 步骤 | Nexus 如何处理 |
 | --- | --- |

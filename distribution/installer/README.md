@@ -8,11 +8,11 @@ The Manager uses the Windows .NET Framework WPF stack. It discovers the local ga
 
 At startup NNM checks the latest stable official GitHub Release. When **Update Manager** appears, review the target version and size, then confirm. The Manager downloads the separately published `NR-Nexus-Manager-v<version>-<source8>.exe`, verifies its official SHA-256 and size, and replaces only the current portable EXE before restarting. It retains the previous executable on failure and does not modify games, settings or cached runtimes. A manual check is also available in **Settings**. Game add-on updates remain separate.
 
-The Release includes the standalone portable Manager EXE and its matching `.exe.sha256` file. The footer Wiki and Discord icons open the official help and community. In **Feedback**, edit the report and preview and select any relevant log or configuration attachments. **Save ZIP** exports the redacted bundle locally; attach it yourself to GitHub or Discord. Nothing is uploaded automatically.
+Download only the standalone portable Manager EXE from the official release. The Manager verifies downloads against GitHub's published SHA-256 digest. The footer Wiki and Discord icons open the official help and community. In **Feedback**, edit the report and preview and select any relevant log or configuration attachments. **Save ZIP** exports the redacted bundle locally; attach it yourself to GitHub or Discord. Nothing is uploaded automatically.
 
 NNM 启动时检查 GitHub 官方最新稳定版本，出现**更新管理器**时，核对版本和下载大小后确认。管理器下载官方独立 EXE，核验 SHA-256 与文件大小，仅替换当前便携管理器并重新启动；失败保留旧版，不影响游戏、配置及已缓存运行库。也可在**设置**中手动检查。游戏插件更新与管理器自身更新相互独立。
 
-发布页同时提供独立便携管理器 EXE 和同名 `.exe.sha256` 校验文件。管理器底部的 Wiki 与 Discord 图标可打开官方帮助与社区。选择**反馈**，编辑报告，并逐个预览、勾选需要的日志或配置附件；点击**保存 ZIP**只在本地导出脱敏包，手动在 GitHub 或 Discord 附加提交。不会自动上传。
+从官方发布页下载独立便携管理器 EXE 即可。管理器会按 GitHub 公布的 SHA-256 自动校验下载内容。管理器底部的 Wiki 与 Discord 图标可打开官方帮助与社区。选择**反馈**，编辑报告，并逐个预览、勾选需要的日志或配置附件；点击**保存 ZIP**只在本地导出脱敏包，手动在 GitHub 或 Discord 附加提交。不会自动上传。
 
 ## Community contributions / 社区贡献
 
