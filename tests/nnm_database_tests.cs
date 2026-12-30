@@ -462,7 +462,7 @@ namespace NexusSetup
                 "Game ID (e.g. the-forest)", "Works", "Partly works", "Does not work", "Off", "Include local rules",
                 "Notes (optional, no personal details)", "Import report", "Route", "Preview report", "Save JSON locally", "Open GitHub draft",
                 "Opening a draft sends its contents to GitHub. You decide whether to publish it.", "Database licenses", "Render resolution", "You can make Nexus smarter, too!", "Contribute my game results", "No new results to contribute.",
-                "Results received for private review.", "Saved locally. Online intake is not configured.", "Contribution details",
+                "Results received. Awaiting review.", "Saved locally. Online intake is not configured.", "Contribution details",
                 "Cancel pending upload", "Export pending results", "Manual report options", "Calibration events", "Historical results waiting for game identity" };
             foreach (string code in NnmLanguage.Codes) {
                 var language = new NnmLanguage(code);
@@ -585,7 +585,7 @@ namespace NexusSetup
                 submit.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, submit));
                 AwaitUi(() => calls > 0 && store.Preview().Received == 2 && !submit.IsEnabled);
                 var language = (NnmLanguage)typeof(NnmWindow).GetField("lang", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(manager);
-                AwaitUi(() => status.Text == language.T("Results received for private review."));
+                AwaitUi(() => status.Text == language.T("Results received. Awaiting review."));
                 Check(calls == 1 && store.Preview().Records == 0 && store.Preview().Pending == 0,
                     "one actual WPF command receives both games through the shared queue");
                 Check(!submit.IsEnabled, "no duplicate send of already received results");
@@ -779,7 +779,7 @@ namespace NexusSetup
                 Check(preview.Summaries.All(x => NnmDatabase.Features.All(f => x.Obj("report").Obj("results").Obj(f).Str("status") == "unknown")),
                     "historical candidates do not fabricate consumer success");
                 submit.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, submit));
-                AwaitUi(() => status.Text == language.T("Results received for private review."));
+                AwaitUi(() => status.Text == language.T("Results received. Awaiting review."));
                 Check(store.Preview().Records == 0 && store.Preview().Received == 6 && sent != null &&
                     !sent.Contains("proof-000000000000") && !sent.Contains("tuple") &&
                     original.All(p => File.ReadAllBytes(p.Key).SequenceEqual(p.Value)),

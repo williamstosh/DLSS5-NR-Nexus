@@ -206,7 +206,7 @@ namespace NexusSetup
             var title = Label(T("You can make Nexus smarter, too!"), 22);
             title.FontWeight = FontWeights.SemiBold;
             body.Children.Add(title);
-            var description = Label(T("Send new results from this and previously played games to the private review inbox. No account, logs or screenshots."), 14, Muted);
+            var description = Label(T("Submit new results from this and previously played games. Results stay private pending review. No account, logs or screenshots."), 14, Muted);
             description.Margin = new Thickness(0, 6, 0, 6);
             body.Children.Add(description);
             body.Children.Add(Label(T("The submission includes technical data such as game and graphics hardware versions, but not textures, paths or device identifiers. New results require another click."), 13, Muted));
@@ -258,7 +258,7 @@ namespace NexusSetup
                     } else if (value.Pending != 0 || value.State == "failed") {
                         status.Text = T("Some results are still pending. You can retry or export them.");
                     } else if (value.State == "received" && value.Received != 0) {
-                        status.Text = T("Results received for private review.");
+                        status.Text = T("Results received. Awaiting review.");
                     } else if (value.Records == 0) {
                         status.Text = T("No new results to contribute.");
                     } else {

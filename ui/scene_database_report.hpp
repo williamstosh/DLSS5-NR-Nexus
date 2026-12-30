@@ -465,7 +465,7 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_ent
   ui::SectionCaption("You can make Nexus smarter, too!", nullptr, false);
   if (!editor.manual) {
     const auto& info = editor.inventory;
-    ImGui::TextWrapped("%s", ui::Tr("Send new results from this and previously played games to the private review inbox. No account, logs or screenshots."));
+    ImGui::TextWrapped("%s", ui::Tr("Submit new results from this and previously played games. Results stay private pending review. No account, logs or screenshots."));
     ImGui::TextWrapped("%s: %zu   %s: %zu", ui::Tr("Games"), info.games, ui::Tr("Observations and candidates"), info.records);
     ImGui::BeginDisabled(info.records == 0 && info.pending == 0);
     const bool send = ui::ActionButton(ui::Tr("Contribute my game results"), "community_send_all");
@@ -492,7 +492,7 @@ inline void Draw(reshade::api::effect_runtime* runtime, Step step, bool show_ent
       if (ui::ActionButton(ui::Tr("Export pending results"), "community_export")) { Start(Action::EXPORT_PENDING); return; }
       if (ui::ActionButton(ui::Tr("Cancel pending upload"), "community_cancel")) { Start(Action::CANCEL); return; }
     } else if (info.state == "received") {
-      ImGui::TextWrapped("%s", ui::Tr("Results received for private review."));
+      ImGui::TextWrapped("%s", ui::Tr("Results received. Awaiting review."));
     } else if (info.state == "failed") {
       ImGui::TextWrapped("%s", ui::Tr("Could not prepare the contribution. Try again."));
     } else if (!info.records) {
