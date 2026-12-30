@@ -2801,8 +2801,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         frame(); frame();
         const auto expected = expected_hint();
         const auto* body = menu_settings_window();
-        const auto marker=expected.find(ui::kShortcutGlyphMarker);
-        const std::array<std::string,2> parts{expected.substr(0,marker),marker==std::string::npos?std::string{}:expected.substr(marker+1)};
+        const auto parts=ui::ShortcutSentenceParts(expected);
         for(const auto& part:parts){
           if(part.empty()) continue;
           const auto actual=std::ranges::find_if(rendered_text,[&](const auto& item){return item.window==body&&item.text==part;});
@@ -2829,8 +2828,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "monitor has exactly one interactive action");
         if (scenario.id == "overview-window-hint-wide-en") {
           const auto statement=expected_hint();
-          const auto marker=statement.find(ui::kShortcutGlyphMarker);
-          const auto first=statement.substr(0,marker);
+          const auto parts=ui::ShortcutSentenceParts(statement);
+          const auto first=parts[0];
           const auto opening=std::ranges::find_if(rendered_text,[&](const auto& text){
             return text.window==menu_settings_window()&&text.text==first;
           });
@@ -2842,7 +2841,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           check(title!=rendered_text.end() && title->rect.Max.x<opening->rect.Min.x &&
                 title->rect.Min.y<monitor.rect.Max.y && monitor.rect.Min.y<title->rect.Max.y,
               "the actual wide Overview places its title left and both shortcut guides on the same right-aligned row");
-          const auto tail=marker==std::string::npos?first:statement.substr(marker+1);
+          const auto tail=parts[1].empty()?first:parts[1];
           const auto ending=std::ranges::find_if(rendered_text,[&](const auto& text){
             return text.window==menu_settings_window()&&text.text==tail;
           });
@@ -3048,8 +3047,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                       runtime::VirtualKeyName(runtime::floating_menu_key.load()).c_str(),
                       ui::kShortcutGlyphMarker);
         const std::string hint(guidance);
-        const auto marker=hint.find(ui::kShortcutGlyphMarker);
-        check(!shows_temporal_text(hint.substr(0,marker)), "the independent floating window does not present its own opening instructions");
+        const auto parts=ui::ShortcutSentenceParts(hint);
+        check(!shows_temporal_text(std::string(parts[0])), "the independent floating window does not present its own opening instructions");
         const auto* window = ImGui::FindWindowByName(NR_NEXUS_ADDON_NAME "###nr_nexus_floating");
         const auto background = ui::ToU32(ui::CurrentTheme().PanelBackground());
         check(window && std::ranges::any_of(window->DrawList->VtxBuffer, [&](const auto& vertex) {

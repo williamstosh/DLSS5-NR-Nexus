@@ -46532,7 +46532,7 @@ inline float MenuOpenHintWidth(std::string_view message,ui::controller::ChordGly
     return text.empty()?0.f:ImGui::CalcTextSize(text.data(),text.data()+text.size()).x;
   };
   if(!chord || marker==std::string_view::npos)return width(message);
-  const auto prefix=message.substr(0,marker),suffix=message.substr(marker+1);
+  const auto [prefix, suffix] = ui::ShortcutSentenceParts(message);
   const auto gap=ImGui::GetStyle().ItemSpacing.x;
   return width(prefix)+width(suffix)+ui::controller::ChordGlyphWidth(chord.buttons,ImGui::GetFontSize()*1.05f)
       +(prefix.empty()?0.f:gap)+(suffix.empty()?0.f:gap);

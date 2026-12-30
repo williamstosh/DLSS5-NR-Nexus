@@ -114,25 +114,41 @@ inline bool ShortcutGlyphButton(const char* id, controller::ChordGlyph glyph, fl
   return clicked;
 }
 inline constexpr char kShortcutGlyphMarker[] = "\x1f";
+// The icon is a separate item: SameLine already supplies the inter-item gap.
+// Do not measure separator spaces as part of a line at its wrap boundary.
+inline std::array<std::string_view, 2> ShortcutSentenceParts(std::string_view sentence) {
+  const auto marker = sentence.find(kShortcutGlyphMarker);
+  if (marker == std::string_view::npos) return {sentence, {}};
+  auto prefix = sentence.substr(0, marker);
+  auto suffix = sentence.substr(marker + 1);
+  while (!prefix.empty() && prefix.back() == ' ') prefix.remove_suffix(1);
+  while (!suffix.empty() && suffix.front() == ' ') suffix.remove_prefix(1);
+  return {prefix, suffix};
+}
 inline void DrawShortcutSentence(std::string_view sentence, controller::ChordGlyph glyph) {
-  const auto marker=sentence.find(kShortcutGlyphMarker);
-  if (!glyph || marker==std::string_view::npos) {
-    ImGui::TextWrapped("%.*s",static_cast<int>(sentence.size()),sentence.data());
+  const auto draw_wrapped = [](std::string_view words) {
+    const float width = (std::max)(1.f, ImGui::GetContentRegionAvail().x - 1.f);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+    ImGui::TextWrapped("%.*s", static_cast<int>(words.size()), words.data());
+    ImGui::PopTextWrapPos();
+  };
+  if (!glyph || sentence.find(kShortcutGlyphMarker) == std::string_view::npos) {
+    draw_wrapped(sentence);
     return;
   }
-  const auto prefix=sentence.substr(0,marker),suffix=sentence.substr(marker+1);
+  const auto [prefix, suffix] = ShortcutSentenceParts(sentence);
   const auto same_line=[&](float needed) {
     const float right=ImGui::GetCursorScreenPos().x+ImGui::GetContentRegionAvail().x;
     if(ImGui::GetItemRectMax().x+ImGui::GetStyle().ItemSpacing.x+needed<=right) ImGui::SameLine();
   };
   if(!prefix.empty()) {
-    ImGui::TextWrapped("%.*s",static_cast<int>(prefix.size()),prefix.data());
+    draw_wrapped(prefix);
     same_line(controller::ChordGlyphWidth(glyph.buttons,ImGui::GetFontSize()*1.05f));
   }
   DrawShortcutGlyph(glyph);
   if(!suffix.empty()) {
     same_line(ImGui::CalcTextSize(suffix.data(),suffix.data()+suffix.size()).x);
-    ImGui::TextWrapped("%.*s",static_cast<int>(suffix.size()),suffix.data());
+    draw_wrapped(suffix);
   }
 }
 
