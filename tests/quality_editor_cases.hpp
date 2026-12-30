@@ -140,7 +140,12 @@
       check(find(id).id != 0, "r7 narrow quality retains all common resolution controls");
     }
     if (resolution_dropdown) {
-      click(Item{.rect = core.rect, .window = core.window});
+      // The old heading rectangle may have scrolled offscreen when opening
+      // the combo. Close the actual popup through its normal Escape input.
+      io.AddKeyEvent(ImGuiKey_Escape, true);
+      frame();
+      io.AddKeyEvent(ImGuiKey_Escape, false);
+      frame(); frame();
     }
     // The chain is now above this editor. Bring the actual resolution row into
     // the viewport instead of requiring an off-screen native slider label.
