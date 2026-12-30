@@ -392,31 +392,6 @@ function Resume-CoreParityFinalization {
     }
 }
 try {
-    $candidateReceiptChecks = @(& (Join-Path $repo 'tests/candidate_acceptance_tests.ps1'))
-    $candidateReceipt = @($candidateReceiptChecks | Where-Object {
-        $_ -is [string] -and $_ -cmatch '^PASS candidate acceptance: [1-9][0-9]* receipt negatives, input drift and preflight integration\.$'
-    })
-    if ($candidateReceipt.Count -ne 1) { throw 'Candidate receipt validation contracts did not complete.' }
-    $summary['candidateReceiptContracts'] = @{status='Passed'; evidence='CPU'; receipt=$candidateReceipt[0]}
-
-    # Both ordinary and DEV use the same metrics implementation. Exercise the
-    # collector record/aggregation contract independently of GPU and ETW access.
-    $monitorMetricsOutput = Join-Path $OutputDirectory 'presentmon-metrics'
-    $monitorMetricsChecks = @(& (Join-Path $repo 'tests/run-presentmon-metrics.ps1') -OutputDirectory $monitorMetricsOutput)
-    $monitorMetricReceipt = @($monitorMetricsChecks | Where-Object {
-        $_ -is [string] -and $_ -cmatch '^PASS: [1-9][0-9]* checks$'
-    })
-    if ($monitorMetricReceipt.Count -ne 1) { throw 'PresentMon CPU metric contracts did not complete.' }
-    $summary['presentMonMetrics'] = @{status='Passed'; evidence='CPU'; receipt=$monitorMetricReceipt[0]}
-    $monitorSessionOutput = Join-Path $OutputDirectory 'presentmon-session'
-    $monitorSessionChecks = @(& (Join-Path $repo 'tests/run-presentmon-session.ps1') -OutputDirectory $monitorSessionOutput)
-    $monitorSessionReceipt = @($monitorSessionChecks | Where-Object {
-        $_ -is [string] -and $_ -ceq 'PRESENTMON_SESSION: scoped helper transport, measured FPS, denied state, repeat toggle, non-overlapping providers and EOF shutdowns passed.'
-    })
-    if ($monitorSessionReceipt.Count -ne 1) { throw 'PresentMon CPU helper lifecycle contracts did not complete.' }
-    $summary['presentMonSession'] = @{status='Passed'; evidence='CPU+MOCK'; receipt=$monitorSessionReceipt[0]}
-    $summary['crossApiDisplayInputs'] = Test-CrossApiDisplayInputs $OutputDirectory $ReShadeArchivePath $ReShadeV3Directory $ReShadeV4Directory $ReShadeV5Directory $ReShadeV6Directory $ReShadeUnmodifiedDirectory
-
     $registration = Get-ReleaseParityRegistration -SourceRoot $repo -AllowPending
     $summary['releaseParity'] = [ordered]@{ status='Running'; pending=$registration.pending; rows=@(); builds=@{} }
     if ($registration.pending.Count) {
@@ -425,8 +400,8 @@ try {
     }
     $hostRoot = Join-Path $repo '.local/renodx'
     $buildContext = Get-ReleaseParityBuildContext $repo $hostRoot
-    $summary['crossApiComponents'] = Test-CrossApiComponentPairs $OutputDirectory $registration
-    $summary['sceneDatabase'] = Test-CoreSceneDatabase (Join-Path $OutputDirectory 'scene-database')
+
+
     $parityCases = @($registration.rows | ForEach-Object { $_.cases })
     $pairedFgCases = @($parityCases | Where-Object suite -CEQ 'fg-native' | ForEach-Object name | Select-Object -Unique)
     $pairedBridgeCases = @($parityCases | Where-Object suite -CEQ 'bridge-motion' | ForEach-Object name | Select-Object -Unique)
@@ -555,6 +530,15 @@ try {
     # rather than requiring the old, complete Core proof to remain equivalent.
     $finalization = if (!$RefreshChangedInputs) { try { Resume-CoreParityFinalization $ResumeFrom $repo $buildContext $registration $partialAll $compileInputs } catch { Write-Host "Using per-case parity evidence: $($_.Exception.Message)" } }
     if ($finalization) {
+        foreach ($name in 'candidateReceiptContracts','presentMonMetrics','presentMonSession','crossApiDisplayInputs',
+            'crossApiComponents','sceneDatabase','nativeSlHdrFrontend','fgHdrTransport','hdrHostGuiFrontend','presentFrameTrace') {
+            if (!$finalization.prior[$name]) { throw "Missing completed Core evidence: $name" }
+            $summary[$name] = $finalization.prior[$name]
+        }
+        foreach ($name in 'candidateReceiptContracts','presentMonMetrics','presentMonSession','crossApiComponents','sceneDatabase',
+            'nativeSlHdrFrontend','fgHdrTransport','hdrHostGuiFrontend') {
+            if ($summary[$name].status -cne 'Passed') { throw "Prior Core evidence failed: $name" }
+        }
         $summary['finalizationOrigin'] = @{directory=$ResumeFrom;sourceCommit=$finalization.previous}
         $summary['reusedSuites'] = $finalization.ordinary
         $summary['reusedDevSuites'] = $finalization.dev
@@ -588,6 +572,33 @@ try {
         Write-Host 'Finalized the prior Core builds and cases after rechecking their inputs and receipts.'
         return
     }
+    $candidateReceiptChecks = @(& (Join-Path $repo 'tests/candidate_acceptance_tests.ps1'))
+    $candidateReceipt = @($candidateReceiptChecks | Where-Object {
+        $_ -is [string] -and $_ -cmatch '^PASS candidate acceptance: [1-9][0-9]* receipt negatives, input drift and preflight integration\.$'
+    })
+    if ($candidateReceipt.Count -ne 1) { throw 'Candidate receipt validation contracts did not complete.' }
+    $summary['candidateReceiptContracts'] = @{status='Passed'; evidence='CPU'; receipt=$candidateReceipt[0]}
+
+    # Both ordinary and DEV use the same metrics implementation. Exercise the
+    # collector record/aggregation contract independently of GPU and ETW access.
+    $monitorMetricsOutput = Join-Path $OutputDirectory 'presentmon-metrics'
+    $monitorMetricsChecks = @(& (Join-Path $repo 'tests/run-presentmon-metrics.ps1') -OutputDirectory $monitorMetricsOutput)
+    $monitorMetricReceipt = @($monitorMetricsChecks | Where-Object {
+        $_ -is [string] -and $_ -cmatch '^PASS: [1-9][0-9]* checks$'
+    })
+    if ($monitorMetricReceipt.Count -ne 1) { throw 'PresentMon CPU metric contracts did not complete.' }
+    $summary['presentMonMetrics'] = @{status='Passed'; evidence='CPU'; receipt=$monitorMetricReceipt[0]}
+    $monitorSessionOutput = Join-Path $OutputDirectory 'presentmon-session'
+    $monitorSessionChecks = @(& (Join-Path $repo 'tests/run-presentmon-session.ps1') -OutputDirectory $monitorSessionOutput)
+    $monitorSessionReceipt = @($monitorSessionChecks | Where-Object {
+        $_ -is [string] -and $_ -ceq 'PRESENTMON_SESSION: scoped helper transport, measured FPS, denied state, repeat toggle, non-overlapping providers and EOF shutdowns passed.'
+    })
+    if ($monitorSessionReceipt.Count -ne 1) { throw 'PresentMon CPU helper lifecycle contracts did not complete.' }
+    $summary['presentMonSession'] = @{status='Passed'; evidence='CPU+MOCK'; receipt=$monitorSessionReceipt[0]}
+    $summary['crossApiDisplayInputs'] = Test-CrossApiDisplayInputs $OutputDirectory $ReShadeArchivePath $ReShadeV3Directory $ReShadeV4Directory $ReShadeV5Directory $ReShadeV6Directory $ReShadeUnmodifiedDirectory
+
+    $summary['crossApiComponents'] = Test-CrossApiComponentPairs $OutputDirectory $registration
+    $summary['sceneDatabase'] = Test-CoreSceneDatabase (Join-Path $OutputDirectory 'scene-database')
     $accumulation = Join-Path $OutputDirectory 'look-accumulation'
     & (Join-Path $repo 'tests/run-look-accumulation-tests.ps1') -OutputDirectory $accumulation
     $accumulationResult = Get-Content -LiteralPath (Join-Path $accumulation 'result.json') -Raw | ConvertFrom-Json -AsHashtable
