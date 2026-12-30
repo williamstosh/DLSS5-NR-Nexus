@@ -81,4 +81,3 @@ if ($Mode -eq 'Discord') {
     return
 }
 [pscustomobject]@{ Path=$path; Version=$Version; Locales=$data.locales }
-

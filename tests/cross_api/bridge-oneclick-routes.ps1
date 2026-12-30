@@ -229,4 +229,3 @@ try {
     }
     Complete-TestOutput $output $outcome
 }
-

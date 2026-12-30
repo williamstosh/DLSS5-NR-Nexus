@@ -434,4 +434,3 @@ inline void DestroyGui(reshade::api::effect_runtime* runtime) {
 }
 
 }  // namespace renodx::addons::dlss5::ui::layer_view
-

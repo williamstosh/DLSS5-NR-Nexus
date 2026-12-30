@@ -601,4 +601,3 @@ struct MenuInput {
 inline MenuInput state;
 
 }  // namespace renodx::addons::dlss5::ui::controller
-
