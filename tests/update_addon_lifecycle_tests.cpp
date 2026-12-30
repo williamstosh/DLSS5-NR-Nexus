@@ -235,9 +235,34 @@ void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
           && host.events[Event::reshade_overlay].size() == 1
           && host.overlays.size() == 1,
       "expected the device, runtime, present and permanent host GUI callbacks");
+  // The two permanent Scene Feed observers are registered, but safe mode
+  // must not reach the native dispatch recording or replace the game pass.
+  struct DispatchDevice final : nr::test::vk::DeviceApiStubs {
+    explicit DispatchDevice(reshade::api::device_api type) : api(type) {}
+    reshade::api::device_api get_api() const override { return api; }
+    reshade::api::device_api api;
+  };
+  struct DispatchList final : nr::test::vk::CommandListApiStubs {
+    explicit DispatchList(reshade::api::device* value) : device(value) {}
+    reshade::api::device* get_device() override { return device; }
+    reshade::api::device* device;
+  };
   const auto dispatch = host.events.find(Event::dispatch);
-  Check(dispatch == host.events.end() || dispatch->second.empty(),
-      "safe mode registered a compute dispatch hook");
+  Check(dispatch != host.events.end() && dispatch->second.size() == 2,
+      "expected two permanent Scene Feed dispatch observers in safe mode");
+  for (auto* callback : dispatch->second) {
+    Check(std::count(dispatch->second.begin(), dispatch->second.end(), callback) == 1,
+        "a permanent Scene Feed dispatch observer was registered twice");
+    const auto invoke = reinterpret_cast<reshade::addon_event_traits<Event::dispatch>::decl>(callback);
+    for (const auto api : {reshade::api::device_api::d3d11, reshade::api::device_api::d3d12}) {
+      DispatchDevice device(api);
+      DispatchList commands(&device);
+      // Only get_device/get_api are provided. Native-resource or recording
+      // access throws through the existing fixture stubs.
+      Check(!invoke(&commands, 8, 8, 1), "safe mode replaced a compute dispatch");
+    }
+  }
+  std::puts("safe mode: two distinct Scene Feed observers, no DX11/DX12 dispatch replacement or native access");
   uint64_t before = 0;
   Check(addon.read_callbacks(&before) == 0, "previous runtime still registered");
   const auto device_baseline = host.events;
