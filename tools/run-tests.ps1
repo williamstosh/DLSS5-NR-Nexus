@@ -636,8 +636,8 @@ foreach ($item in $Suite) {
             . (Join-Path $PSScriptRoot 'reshade-package/dx9-headers.ps1')
             $arguments += @('/bigobj', "/external:I$(Resolve-BridgeD3D9Headers -Root $SourceRoot)",
                             "/external:I$HostRoot/src", "/I$ShaderIncludeDirectory", "/I$HostRoot/external/json/include")
-            $link += @('gdi32.lib','opengl32.lib','d3d11.lib','d3d12.lib','dxgi.lib','version.lib','delayimp.lib',
-                '/DELAYLOAD:opengl32.dll','/DELAYLOAD:d3d11.dll','/DELAYLOAD:d3d12.dll','/DELAYLOAD:dxgi.dll')
+            $link += @('gdi32.lib','opengl32.lib','d3d11.lib','d3d12.lib','dxgi.lib','d3dcompiler.lib','version.lib','delayimp.lib',
+                '/DELAYLOAD:opengl32.dll','/DELAYLOAD:d3d11.dll','/DELAYLOAD:d3d12.dll','/DELAYLOAD:dxgi.dll','/DELAYLOAD:d3dcompiler_47.dll')
         }
     }
     if ($item -in @('sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')) {
