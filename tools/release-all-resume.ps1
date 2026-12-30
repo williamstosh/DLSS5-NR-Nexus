@@ -228,7 +228,13 @@ function Test-ReleaseAllManifestInputs {
             return $false
         }
         if (!$Verified.ContainsKey($path)) { $Verified[$path] = (Get-FileHash -LiteralPath $path).Hash }
-        if ($Verified[$path] -ine $entry.sha256 -and !(Test-ReleaseAllRunnerExecution $Origin $path $entry.sha256)) { return $false }
+        if ($Verified[$path] -ine $entry.sha256 -and !(Test-ReleaseAllRunnerExecution $Origin $path $entry.sha256)) {
+            # Only the final pairing reader may change without affecting the
+            # suite's compiler/build context producer.
+            if (!$Origin -or !$Origin['allowRunnerExecution'] -or
+                $path -ine (Join-Path $Origin.repository 'tools/check-release-experiment-parity.ps1') -or
+                $entry.sha256 -notin @(Get-ReleasePairReaderHashes $Origin.repository $Origin.commit)) { return $false }
+        }
     }
     return $true
 }
