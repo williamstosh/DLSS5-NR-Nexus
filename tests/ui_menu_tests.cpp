@@ -4783,7 +4783,7 @@ int main() {
       ++themed_captures;
       io.AddMousePosEvent(-100.f, -100.f);
     }
-    check(themed_captures == 196, "seven themes must each capture six pages, both widths/fold states, faults, popup and tooltip");
+    check(themed_captures == ui::kThemes.size() * (ui::menu_navigation::kPageOrder.size() * 4u + 4u), "all themes must each capture every page, both widths/fold states, faults, popup and tooltip");
     std::printf("all-theme capture scenarios=%u; persistence follows retention mode; synthetic fixture, no game/GPU/visual acceptance inferred\n", themed_captures);
     runtime::StoreUiTheme(ui::ThemeId::CYBER_NEON);
     runtime::ui_language_choice = 14;
@@ -5254,7 +5254,7 @@ int main() {
     font_size = 32.f;
     frame(); frame();
     capture("presets-4k-zh");
-    std::printf("preset modal: 7 themes, 15 languages, library/export/preview, narrow/4K captures; synthetic environment\n");
+    std::printf("preset modal: %zu themes, %d languages, library/export/preview, narrow/4K captures; synthetic environment\n", ui::kThemes.size(), ui::kLanguageCount);
     std::printf("assisted input: eight real hidden entry/Apply/Cancel flows; %u localized header layout cases passed\n", assisted_layout_cases);
     std::printf("production menu checks=%u failures=0; category/pass/model/reset/persistence/classic/language/size matrix passed\n", checks);
     std::printf("production menu CPU mean=%.3f ms, frames=%u; includes synthetic test hooks and language changes, excludes GPU rendering\n",
