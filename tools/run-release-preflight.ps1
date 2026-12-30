@@ -257,7 +257,7 @@ try {
             $partial = Get-Content -LiteralPath $partialAllRecord -Raw | ConvertFrom-Json -AsHashtable
             $partialAllSuites = $partial.suites
             $partialAllProofs = $partial['proofs']
-            $partialAllCheckpoint = $partial.checkpoint
+            $partialAllCheckpoint = if ($partial['checkpoints']) { @($partial.checkpoints) } else { @($partial.checkpoint) }
             $partialAllOrigin = Get-ReleaseAllResumeOrigin $partialAllCheckpoint $repo $setup
         }
         $uiOrigin = $null
